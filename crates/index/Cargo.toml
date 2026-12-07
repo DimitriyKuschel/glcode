@@ -1,0 +1,14 @@
+[package]
+name = "glcode-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Three-layer incremental indexer (symbols, trigrams, project metadata/endpoints/run markers), file watcher, Find/Replace in Files, and Search Everywhere engine for GLCode"
+
+[dependencies]
+glcode-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+globset.workspace = true
+rayon.workspace = true

@@ -1,0 +1,29 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Generated benchmark reports and local IDE workspace caches
+bench-report.json
+.glcode/
+.idea/
+.vscode/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Internal working documents (specification, audit reports); never published
+/internal/
+
+# Local assistant / tooling state
+.claude/
+
+# Internal GitLab mirror pipeline (the public repository uses GitHub Actions)
+/.gitlab-ci.yml
+
+# Standalone plugin repository prepared for publishing in its own GitHub repo
+/glcode-plugin-ruby-rails/

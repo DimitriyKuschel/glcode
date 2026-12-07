@@ -1,0 +1,15 @@
+id = "glcode.sample.declarative"
+name = "GLCode Sample Declarative Plugin"
+version = "0.1.0"
+api_version = "0.1.0"
+tier = "declarative"
+description = "Reference Tier-1 declarative plugin demonstrating GLCode Plugin SDK"
+author = "GLCode Contributors"
+license = "MIT"
+capabilities = []
+
+[[contributions.themes]]
+id = "midnight-mint"
+name = "Midnight Mint"
+variant = "dark"
+path = "theme.toml"

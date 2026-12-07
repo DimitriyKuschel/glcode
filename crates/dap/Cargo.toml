@@ -1,0 +1,11 @@
+[package]
+name = "glcode-dap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified Debug Adapter Protocol (DAP) client supporting Delve, CodeLLDB, debugpy, js-debug, Xdebug 3, and java-debug"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

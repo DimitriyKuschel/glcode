@@ -1,0 +1,7 @@
+{
+  "name": "sample-ts-nest",
+  "scripts": {
+    "dev": "nest start --watch",
+    "test": "vitest run"
+  }
+}

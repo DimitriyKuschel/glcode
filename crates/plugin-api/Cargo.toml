@@ -1,0 +1,16 @@
+[package]
+name = "glcode-plugin-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Versioned GLCode plugin API: WIT definitions, declarative plugin.toml manifest, UI-DSL, capability permissions, and registry schema"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+semver.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+thiserror.workspace = true

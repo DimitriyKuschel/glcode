@@ -1,0 +1,15 @@
+[package]
+name = "glcode-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Database console, SQLite/PostgreSQL/MySQL/Redis drivers, schema tree, SQL completion, transactional table editor, export, and docker-compose auto-discovery"
+
+[dependencies]
+shlex.workspace = true
+glcode-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+regex.workspace = true
+thiserror.workspace = true

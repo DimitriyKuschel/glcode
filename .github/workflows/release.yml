@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Package Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libsqlite3-dev libgtk-3-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build GUI release binary
+        run: cargo build --release --bin glcode
+      - name: Package GUI archive & SHA-256
+        run: |
+          mkdir -p dist
+          cp target/release/glcode dist/glcode
+          cp LICENSE-APACHE LICENSE-MIT README.md dist/
+          tar -czf "glcode-${GITHUB_REF_NAME}-linux-x86_64-gui.tar.gz" -C dist .
+          sha256sum "glcode-${GITHUB_REF_NAME}-linux-x86_64-gui.tar.gz" > "glcode-${GITHUB_REF_NAME}-linux-x86_64-gui.tar.gz.sha256"
+      - name: Build Headless release binary
+        run: cargo build --release --no-default-features --bin glcode
+      - name: Package Headless archive & SHA-256
+        run: |
+          rm -rf dist && mkdir -p dist
+          cp target/release/glcode dist/glcode
+          cp LICENSE-APACHE LICENSE-MIT README.md dist/
+          tar -czf "glcode-${GITHUB_REF_NAME}-linux-x86_64-headless.tar.gz" -C dist .
+          sha256sum "glcode-${GITHUB_REF_NAME}-linux-x86_64-headless.tar.gz" > "glcode-${GITHUB_REF_NAME}-linux-x86_64-headless.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            glcode-*-linux-x86_64-*.tar.gz
+            glcode-*-linux-x86_64-*.sha256
+
+  build-macos:
+    name: Package macOS (arm64, headless)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install macOS dependencies
+        run: brew install pkg-config sqlite
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Headless release binary
+        env:
+          PKG_CONFIG_PATH: /opt/homebrew/opt/sqlite/lib/pkgconfig:/usr/local/opt/sqlite/lib/pkgconfig
+        run: cargo build --release --no-default-features --bin glcode
+      - name: Package Headless archive & SHA-256
+        run: |
+          mkdir -p dist
+          cp target/release/glcode dist/glcode
+          cp LICENSE-APACHE LICENSE-MIT README.md dist/
+          tar -czf "glcode-${GITHUB_REF_NAME}-macos-arm64-headless.tar.gz" -C dist .
+          shasum -a 256 "glcode-${GITHUB_REF_NAME}-macos-arm64-headless.tar.gz" > "glcode-${GITHUB_REF_NAME}-macos-arm64-headless.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: |
+            glcode-*-macos-arm64-*.tar.gz
+            glcode-*-macos-arm64-*.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: release-assets/*

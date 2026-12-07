@@ -1,0 +1,15 @@
+[package]
+name = "glcode-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "3-tier plugin host for GLCode: declarative plugins, capability-sandboxed WASM Component/Module verifier & runtime, external JSON-RPC process plugins"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+wasmparser.workspace = true
+flate2.workspace = true
+thiserror.workspace = true
+glcode-plugin-api.workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "glcode-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GLCode desktop IDE launcher, remote workspace host, MCP server, CLI tools, and benchmark suite"
+
+[[bin]]
+name = "glcode"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["glcode-ui/gui"]
+
+[dependencies]
+glcode-common.workspace = true
+serde_json.workspace = true
+glcode-core.workspace = true
+glcode-editor.workspace = true
+glcode-index.workspace = true
+glcode-lsp.workspace = true
+glcode-vcs.workspace = true
+glcode-db.workspace = true
+glcode-docker.workspace = true
+glcode-k8s.workspace = true
+glcode-plugin-host.workspace = true
+glcode-remote.workspace = true
+glcode-ui.workspace = true

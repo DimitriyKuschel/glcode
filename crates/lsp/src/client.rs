@@ -1,0 +1,1786 @@
+//! Live LSP JSON-RPC 2.0 client over stdio for `gopls`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::json::{parse_json, JsonValue};
+use crate::registry::LspServerSpec;
+
+/// Resolved LSP source location (1-based line and column for editor display).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspLocation {
+    pub uri: String,
+    pub path: Option<PathBuf>,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+/// Workspace symbol returned by `workspace/symbol`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspSymbolInfo {
+    pub name: String,
+    pub kind: i64,
+    pub container: Option<String>,
+    pub location: LspLocation,
+}
+
+/// Completion item returned by `textDocument/completion` (LSP 3.17).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspCompletionItem {
+    pub label: String,
+    pub detail: Option<String>,
+    pub documentation: Option<String>,
+    pub kind: i64,
+    pub insert_text: Option<String>,
+    pub sort_text: Option<String>,
+    pub filter_text: Option<String>,
+    pub text_edit: Option<LspTextEdit>,
+    #[serde(default)]
+    pub additional_text_edits: Vec<LspTextEdit>,
+}
+
+/// Diagnostic published via `textDocument/publishDiagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspDiagnostic {
+    pub uri: String,
+    pub line: u32,
+    pub column: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub severity: i64,
+    pub message: String,
+    pub source: Option<String>,
+    pub code: Option<String>,
+}
+
+/// Text edit inside an LSP `WorkspaceEdit` (Rename / CodeAction / Formatting).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspTextEdit {
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub new_text: String,
+}
+
+/// Multi-file edits returned by Rename / CodeAction (supports both `changes` and `documentChanges`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspWorkspaceEdit {
+    pub changes: BTreeMap<String, Vec<LspTextEdit>>,
+}
+
+impl LspWorkspaceEdit {
+    pub fn is_empty(&self) -> bool {
+        self.changes.values().all(Vec::is_empty)
+    }
+}
+
+/// Code action returned by `textDocument/codeAction` (Extract / Inline / Optimize Imports / Quick Fix).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspCodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub edit: Option<LspWorkspaceEdit>,
+    pub command: Option<String>,
+}
+
+/// Signature help returned by `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspParameterInfo {
+    pub label: String,
+    pub documentation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspSignatureInfo {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<LspParameterInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspSignatureHelp {
+    pub signatures: Vec<LspSignatureInfo>,
+    pub active_signature: usize,
+    pub active_parameter: usize,
+}
+
+/// Range and placeholder returned by `textDocument/prepareRename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspPrepareRename {
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub placeholder: Option<String>,
+}
+
+/// Highlight occurrence returned by `textDocument/documentHighlight`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspDocumentHighlight {
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    /// 1 = Text, 2 = Read, 3 = Write.
+    pub kind: i64,
+}
+
+/// Inlay hint returned by `textDocument/inlayHint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspInlayHint {
+    pub line: u32,
+    pub column: u32,
+    pub label: String,
+    /// 1 = Type, 2 = Parameter.
+    pub kind: i64,
+}
+
+/// Options for spawning `gopls`.
+#[derive(Debug, Clone)]
+pub struct LspLaunchConfig {
+    pub binary: String,
+    /// When true, isolates Go/gopls caches inside the system temp dir (safe for sandboxes/CI).
+    pub isolated_cache: bool,
+}
+
+impl Default for LspLaunchConfig {
+    fn default() -> Self {
+        Self {
+            binary: "gopls".to_string(),
+            isolated_cache: true,
+        }
+    }
+}
+
+/// Framed JSON-RPC 2.0 LSP 3.17+ client bound to any LSP server process.
+///
+/// A dedicated reader thread consumes the server's stdout continuously: responses are routed
+/// to the waiting request by id, `publishDiagnostics` is stored as it arrives (and a hook can
+/// wake the owner), and server-to-client requests are answered. Requests time out (and are
+/// cancelled with `$/cancelRequest`) instead of blocking forever, and a crashed server is
+/// detected through [`LspClient::is_alive`].
+pub struct LspClient {
+    child: Child,
+    shared: Arc<ClientShared>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    next_id: i64,
+    workspace_root: PathBuf,
+    default_language_id: String,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+}
+
+/// Default time a request may take before it is cancelled.
+pub const LSP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Largest message accepted from a server (a corrupt `Content-Length` must not allocate GiBs).
+const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+type PendingReply = mpsc::Sender<Result<JsonValue, String>>;
+
+/// State shared between the client and its reader thread.
+struct ClientShared {
+    stdin: Mutex<ChildStdin>,
+    pending: Mutex<HashMap<i64, PendingReply>>,
+    alive: AtomicBool,
+    /// Latest `publishDiagnostics` per document URI.
+    diagnostics: Mutex<BTreeMap<String, Vec<LspDiagnostic>>>,
+    /// URIs whose diagnostics changed since the last [`LspClient::take_diagnostics`] — including
+    /// URIs that were cleared with an empty list.
+    changed_diagnostics: Mutex<BTreeSet<String>>,
+    /// Text of documents opened/changed through this client, keyed by URI. Needed to convert
+    /// between the editor's character columns and LSP's UTF-16 code-unit columns.
+    doc_texts: Mutex<HashMap<String, String>>,
+    /// Called (on the reader thread) whenever diagnostics changed.
+    on_diagnostics: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Diagnostics exactly as the server sent them, per URI: `codeAction` requests must pass
+    /// them back in `context.diagnostics` for servers to offer quick fixes.
+    raw_diagnostics: Mutex<HashMap<String, Vec<JsonValue>>>,
+}
+
+impl ClientShared {
+    fn send(&self, msg: &JsonValue) -> io::Result<()> {
+        let payload = msg.to_json_string();
+        let mut stdin = self
+            .stdin
+            .lock()
+            .map_err(|_| io::Error::other("stdin poisoned"))?;
+        write!(
+            stdin,
+            "Content-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        )?;
+        stdin.flush()
+    }
+
+    fn utf16_col_to_char(&self, uri: &str, line0: u32, utf16_col0: u32) -> u32 {
+        let texts = self.doc_texts.lock().unwrap_or_else(|e| e.into_inner());
+        match texts.get(uri).and_then(|t| nth_line(t, line0 as usize)) {
+            Some(line) => utf16_to_char_col(line, utf16_col0 as usize) as u32,
+            None => utf16_col0,
+        }
+    }
+
+    /// Reader thread: routes every message from the server until it closes stdout.
+    fn read_loop(self: Arc<Self>, mut stdout: BufReader<ChildStdout>) {
+        while let Ok(incoming) = read_lsp_message(&mut stdout) {
+            let id = incoming.get("id").cloned();
+            let method = incoming
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            match (id, method) {
+                // Response to one of our requests.
+                (Some(id), None) => {
+                    let Some(id) = id.as_i64() else { continue };
+                    let waiter = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    if let Some(tx) = waiter {
+                        let reply = match incoming.get("error") {
+                            Some(err) => Err(err.to_json_string()),
+                            None => Ok(incoming.get("result").cloned().unwrap_or(JsonValue::Null)),
+                        };
+                        let _ = tx.send(reply);
+                    }
+                }
+                // Server-to-client request: answer with a result of the expected shape (ids
+                // may be numbers or strings and are echoed back unchanged).
+                (Some(id), Some(method)) => {
+                    let result = match method.as_str() {
+                        "workspace/configuration" => {
+                            let n = incoming
+                                .get("params")
+                                .and_then(|p| p.get("items"))
+                                .and_then(|i| i.as_array())
+                                .map_or(0, |a| a.len());
+                            JsonValue::Array(vec![JsonValue::Null; n])
+                        }
+                        "workspace/applyEdit" => {
+                            JsonValue::obj([("applied", JsonValue::Bool(false))])
+                        }
+                        "workspace/workspaceFolders" => JsonValue::Null,
+                        _ => JsonValue::Null,
+                    };
+                    let _ = self.send(&JsonValue::obj([
+                        ("jsonrpc", JsonValue::String("2.0".into())),
+                        ("id", id),
+                        ("result", result),
+                    ]));
+                }
+                (None, Some(method)) if method == "textDocument/publishDiagnostics" => {
+                    if let Some(params) = incoming.get("params") {
+                        self.record_published_diagnostics(params);
+                        if let Some(hook) = self
+                            .on_diagnostics
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                        {
+                            hook();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // EOF or a broken stream: the server is gone. Fail every waiting request now.
+        self.alive.store(false, Ordering::SeqCst);
+        for (_, tx) in self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            let _ = tx.send(Err("LSP server exited".into()));
+        }
+        // Wake the owner so an idle client notices the crash.
+        if let Some(hook) = self
+            .on_diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            hook();
+        }
+    }
+
+    /// Stores one `publishDiagnostics` notification: it replaces the whole set for its URI
+    /// (an empty array clears it). Columns are converted from UTF-16 to characters.
+    fn record_published_diagnostics(&self, params: &JsonValue) {
+        let uri = params
+            .get("uri")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(arr) = params.get("diagnostics").and_then(|v| v.as_array()) else {
+            return;
+        };
+        self.raw_diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uri.clone(), arr.to_vec());
+        let pos = |d: &JsonValue, which: &str| -> Option<(u32, u32)> {
+            let p = d.get("range")?.get(which)?;
+            Some((
+                p.get("line")?.as_i64()?.max(0) as u32,
+                p.get("character")?.as_i64()?.max(0) as u32,
+            ))
+        };
+        let mut list = Vec::with_capacity(arr.len());
+        for d in arr {
+            let (l0, c16) = pos(d, "start").unwrap_or((0, 0));
+            let (el0, ec16) = pos(d, "end").unwrap_or((l0, c16));
+            let code = d.get("code").and_then(|c| match c {
+                JsonValue::String(s) => Some(s.clone()),
+                JsonValue::Number(n) => Some(format!("{}", *n as i64)),
+                _ => None,
+            });
+            list.push(LspDiagnostic {
+                uri: uri.clone(),
+                line: l0 + 1,
+                column: self.utf16_col_to_char(&uri, l0, c16) + 1,
+                end_line: el0 + 1,
+                end_col: self.utf16_col_to_char(&uri, el0, ec16) + 1,
+                severity: d.get("severity").and_then(|v| v.as_i64()).unwrap_or(1),
+                message: d
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                source: d.get("source").and_then(|v| v.as_str()).map(String::from),
+                code,
+            });
+        }
+        {
+            let mut diags = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+            if list.is_empty() {
+                diags.remove(&uri);
+            } else {
+                diags.insert(uri.clone(), list);
+            }
+        }
+        self.changed_diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uri);
+    }
+}
+
+/// Reads one `Content-Length`-framed message.
+fn read_lsp_message(stdout: &mut BufReader<ChildStdout>) -> io::Result<JsonValue> {
+    let mut content_length: Option<usize> = None;
+    let mut header_line = String::new();
+    loop {
+        header_line.clear();
+        if stdout.read_line(&mut header_line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "LSP server closed stdout",
+            ));
+        }
+        let trimmed = header_line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let len = content_length
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing LSP Content-Length"))?;
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LSP message of {len} bytes exceeds the limit"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    stdout.read_exact(&mut body)?;
+    let text =
+        String::from_utf8(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    parse_json(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// Diagnostics for one document, as replaced by a single `publishDiagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedDiagnostics {
+    pub uri: String,
+    pub diagnostics: Vec<LspDiagnostic>,
+}
+
+/// Resolves an LSP server executable on `PATH` or common user toolchain directories.
+pub fn resolve_server_binary(binary: &str) -> Option<PathBuf> {
+    // Toolchain directories that are often missing from a desktop session's PATH.
+    let mut extra = Vec::new();
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+        extra.extend([
+            h.join("go/bin"),
+            h.join(".cargo/bin"),
+            h.join(".local/bin"),
+            h.join(".composer/vendor/bin"),
+            h.join(".config/composer/vendor/bin"),
+        ]);
+    }
+    extra.extend([
+        PathBuf::from("/usr/local/go/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    glcode_common::find_executable(binary, &extra)
+}
+
+impl LspClient {
+    /// Spawns any LSP server defined by [`LspServerSpec`] (gopls, rust-analyzer, tsserver, phpactor, basedpyright, etc.).
+    pub fn start_server(
+        workspace_root: &Path,
+        spec: &LspServerSpec,
+        isolated_cache: bool,
+    ) -> io::Result<Self> {
+        let canonical = fs::canonicalize(workspace_root)?;
+        let exe =
+            resolve_server_binary(&spec.binary).unwrap_or_else(|| PathBuf::from(&spec.binary));
+        let mut cmd = Command::new(exe);
+        cmd.args(&spec.args)
+            .current_dir(&canonical)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        if isolated_cache && spec.id == "gopls" {
+            let tmp_base = std::env::temp_dir().join("glcode-gopls-cache");
+            let gocache = tmp_base.join("go-build");
+            let gomod = tmp_base.join("gomod");
+            let xdg = tmp_base.join("xdg");
+            let _ = fs::create_dir_all(&gocache);
+            let _ = fs::create_dir_all(&gomod);
+            let _ = fs::create_dir_all(&xdg);
+            cmd.env("GOCACHE", &gocache)
+                .env("GOMODCACHE", &gomod)
+                .env("XDG_CACHE_HOME", &xdg);
+        }
+
+        let mut child = cmd.spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("failed to capture LSP stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("failed to capture LSP stdout"))?;
+
+        let shared = Arc::new(ClientShared {
+            stdin: Mutex::new(stdin),
+            pending: Mutex::new(HashMap::new()),
+            alive: AtomicBool::new(true),
+            diagnostics: Mutex::new(BTreeMap::new()),
+            changed_diagnostics: Mutex::new(BTreeSet::new()),
+            doc_texts: Mutex::new(HashMap::new()),
+            on_diagnostics: Mutex::new(None),
+            raw_diagnostics: Mutex::new(HashMap::new()),
+        });
+        let reader_shared = Arc::clone(&shared);
+        let reader = std::thread::Builder::new()
+            .name(format!("glcode-lsp-read-{}", spec.id))
+            .spawn(move || reader_shared.read_loop(BufReader::new(stdout)))?;
+        let mut client = Self {
+            child,
+            shared,
+            reader: Some(reader),
+            next_id: 1,
+            workspace_root: canonical,
+            default_language_id: spec
+                .languages
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "plaintext".into()),
+            server_name: None,
+            server_version: None,
+        };
+
+        client.initialize()?;
+        Ok(client)
+    }
+
+    /// Spawns `gopls`, runs the `initialize` / `initialized` handshake, and returns a live client.
+    pub fn start_gopls(workspace_root: &Path, cfg: &LspLaunchConfig) -> io::Result<Self> {
+        let spec = LspServerSpec {
+            id: "gopls".into(),
+            display_name: "gopls".into(),
+            binary: cfg.binary.clone(),
+            args: vec!["serve".into()],
+            languages: vec!["go".into()],
+            priority: 100,
+            license: "BSD-3-Clause".into(),
+            sha256_checksum: None,
+        };
+        Self::start_server(workspace_root, &spec, cfg.isolated_cache)
+    }
+
+    fn initialize(&mut self) -> io::Result<()> {
+        let root_uri = path_to_file_uri(&self.workspace_root);
+        let root_name = self
+            .workspace_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+
+        let params = JsonValue::obj([
+            ("processId", JsonValue::Number(std::process::id() as f64)),
+            (
+                "clientInfo",
+                JsonValue::obj([
+                    ("name", JsonValue::String("GLCode".into())),
+                    ("version", JsonValue::String("0.1.0".into())),
+                ]),
+            ),
+            ("rootUri", JsonValue::String(root_uri.clone())),
+            (
+                "workspaceFolders",
+                JsonValue::Array(vec![JsonValue::obj([
+                    ("uri", JsonValue::String(root_uri)),
+                    ("name", JsonValue::String(root_name)),
+                ])]),
+            ),
+            (
+                "capabilities",
+                JsonValue::obj([
+                    (
+                        "textDocument",
+                        JsonValue::obj([
+                            (
+                                "synchronization",
+                                JsonValue::obj([
+                                    ("didSave", JsonValue::Bool(true)),
+                                    ("willSave", JsonValue::Bool(false)),
+                                ]),
+                            ),
+                            (
+                                "definition",
+                                JsonValue::obj([("linkSupport", JsonValue::Bool(false))]),
+                            ),
+                            (
+                                "implementation",
+                                JsonValue::obj([("linkSupport", JsonValue::Bool(false))]),
+                            ),
+                            (
+                                "typeDefinition",
+                                JsonValue::obj([("linkSupport", JsonValue::Bool(false))]),
+                            ),
+                            (
+                                "hover",
+                                JsonValue::obj([(
+                                    "contentFormat",
+                                    JsonValue::Array(vec![
+                                        JsonValue::String("markdown".into()),
+                                        JsonValue::String("plaintext".into()),
+                                    ]),
+                                )]),
+                            ),
+                            (
+                                "completion",
+                                JsonValue::obj([(
+                                    "completionItem",
+                                    JsonValue::obj([
+                                        ("snippetSupport", JsonValue::Bool(false)),
+                                        ("deprecatedSupport", JsonValue::Bool(true)),
+                                        (
+                                            "documentationFormat",
+                                            JsonValue::Array(vec![
+                                                JsonValue::String("markdown".into()),
+                                                JsonValue::String("plaintext".into()),
+                                            ]),
+                                        ),
+                                    ]),
+                                )]),
+                            ),
+                            (
+                                "signatureHelp",
+                                JsonValue::obj([(
+                                    "signatureInformation",
+                                    JsonValue::obj([(
+                                        "documentationFormat",
+                                        JsonValue::Array(vec![
+                                            JsonValue::String("markdown".into()),
+                                            JsonValue::String("plaintext".into()),
+                                        ]),
+                                    )]),
+                                )]),
+                            ),
+                            (
+                                "rename",
+                                JsonValue::obj([("prepareSupport", JsonValue::Bool(true))]),
+                            ),
+                            (
+                                "codeAction",
+                                JsonValue::obj([(
+                                    "codeActionLiteralSupport",
+                                    JsonValue::obj([(
+                                        "codeActionKind",
+                                        JsonValue::obj([(
+                                            "valueSet",
+                                            JsonValue::Array(vec![
+                                                JsonValue::String("quickfix".into()),
+                                                JsonValue::String("refactor".into()),
+                                                JsonValue::String("refactor.extract".into()),
+                                                JsonValue::String("refactor.inline".into()),
+                                                JsonValue::String("refactor.rewrite".into()),
+                                                JsonValue::String("source".into()),
+                                                JsonValue::String("source.organizeImports".into()),
+                                            ]),
+                                        )]),
+                                    )]),
+                                )]),
+                            ),
+                            ("inlayHint", JsonValue::obj([])),
+                            ("formatting", JsonValue::obj([])),
+                            ("documentHighlight", JsonValue::obj([])),
+                            ("publishDiagnostics", JsonValue::obj([])),
+                        ]),
+                    ),
+                    (
+                        "workspace",
+                        JsonValue::obj([
+                            (
+                                "symbol",
+                                JsonValue::obj([("dynamicRegistration", JsonValue::Bool(false))]),
+                            ),
+                            (
+                                "workspaceEdit",
+                                JsonValue::obj([("documentChanges", JsonValue::Bool(true))]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+
+        let result = self.request("initialize", params)?;
+        if let Some(info) = result.get("serverInfo") {
+            self.server_name = info.get("name").and_then(|v| v.as_str()).map(String::from);
+            self.server_version = info.get("version").and_then(|v| v.as_str()).map(|raw| {
+                // gopls encodes full Go buildinfo JSON inside serverInfo.version; extract clean Version if present.
+                if raw.starts_with('{') {
+                    if let Ok(parsed) = parse_json(raw) {
+                        if let Some(ver) = parsed.get("Version").and_then(|v| v.as_str()) {
+                            return ver.to_string();
+                        }
+                    }
+                }
+                raw.to_string()
+            });
+        }
+
+        self.notify("initialized", JsonValue::obj([]))?;
+        Ok(())
+    }
+
+    /// Sends `textDocument/didOpen` with explicit in-memory `text` and `language_id`.
+    pub fn did_open_text(
+        &mut self,
+        file_path: &Path,
+        language_id: &str,
+        version: i64,
+        text: &str,
+    ) -> io::Result<String> {
+        let uri = self.resolve_uri(file_path)?;
+        let lang = if language_id.is_empty() {
+            self.default_language_id.as_str()
+        } else {
+            language_id
+        };
+        let params = JsonValue::obj([(
+            "textDocument",
+            JsonValue::obj([
+                ("uri", JsonValue::String(uri.clone())),
+                ("languageId", JsonValue::String(lang.to_string())),
+                ("version", JsonValue::Number(version as f64)),
+                ("text", JsonValue::String(text.to_string())),
+            ]),
+        )]);
+        self.notify("textDocument/didOpen", params)?;
+        self.shared
+            .doc_texts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uri.clone(), text.to_string());
+        Ok(uri)
+    }
+
+    /// Sends `textDocument/didOpen` for `file_path` (absolute or relative to workspace root).
+    pub fn did_open(&mut self, file_path: &Path) -> io::Result<String> {
+        let abs = if file_path.is_absolute() {
+            fs::canonicalize(file_path)?
+        } else {
+            fs::canonicalize(self.workspace_root.join(file_path))?
+        };
+        let text = fs::read_to_string(&abs)?;
+        let lang = self.default_language_id.clone();
+        self.did_open_text(&abs, &lang, 1, &text)
+    }
+
+    pub fn did_change(
+        &mut self,
+        file_path: &Path,
+        version: i64,
+        full_text: &str,
+    ) -> io::Result<()> {
+        let uri = self.resolve_uri(file_path)?;
+        self.shared
+            .doc_texts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uri.clone(), full_text.to_string());
+        let params = JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([
+                    ("uri", JsonValue::String(uri)),
+                    ("version", JsonValue::Number(version as f64)),
+                ]),
+            ),
+            (
+                "contentChanges",
+                JsonValue::Array(vec![JsonValue::obj([(
+                    "text",
+                    JsonValue::String(full_text.to_string()),
+                )])]),
+            ),
+        ]);
+        self.notify("textDocument/didChange", params)
+    }
+
+    pub fn did_save(&mut self, file_path: &Path) -> io::Result<()> {
+        let uri = self.resolve_uri(file_path)?;
+        self.notify(
+            "textDocument/didSave",
+            JsonValue::obj([(
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            )]),
+        )
+    }
+
+    pub fn did_close(&mut self, file_path: &Path) -> io::Result<()> {
+        let uri = self.resolve_uri(file_path)?;
+        self.shared
+            .doc_texts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&uri);
+        self.notify(
+            "textDocument/didClose",
+            JsonValue::obj([(
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            )]),
+        )
+    }
+
+    pub fn goto_implementation(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Vec<LspLocation>> {
+        let params = self.pos_params(file_path, line_1based, col_1based)?;
+        let res = self.request("textDocument/implementation", params)?;
+        Ok(parse_locations(&res))
+    }
+
+    pub fn goto_type_definition(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Vec<LspLocation>> {
+        let params = self.pos_params(file_path, line_1based, col_1based)?;
+        let res = self.request("textDocument/typeDefinition", params)?;
+        Ok(parse_locations(&res))
+    }
+
+    pub fn references(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+        include_declaration: bool,
+    ) -> io::Result<Vec<LspLocation>> {
+        let uri = self.resolve_uri(file_path)?;
+        let params = JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            ),
+            (
+                "position",
+                JsonValue::obj([
+                    (
+                        "line",
+                        JsonValue::Number(line_1based.saturating_sub(1) as f64),
+                    ),
+                    (
+                        "character",
+                        JsonValue::Number(col_1based.saturating_sub(1) as f64),
+                    ),
+                ]),
+            ),
+            (
+                "context",
+                JsonValue::obj([("includeDeclaration", JsonValue::Bool(include_declaration))]),
+            ),
+        ]);
+        let res = self.request("textDocument/references", params)?;
+        Ok(parse_locations(&res))
+    }
+
+    pub fn completion(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Vec<LspCompletionItem>> {
+        let params = self.pos_params(file_path, line_1based, col_1based)?;
+        let res = self.request("textDocument/completion", params)?;
+        let arr = res
+            .get("items")
+            .and_then(|v| v.as_array())
+            .or_else(|| res.as_array());
+        let mut items = Vec::new();
+        if let Some(list) = arr {
+            for item in list {
+                if let Some(label) = item.get("label").and_then(|v| v.as_str()) {
+                    let documentation = item.get("documentation").and_then(extract_markup_string);
+                    let text_edit = item.get("textEdit").and_then(parse_text_edit);
+                    let additional_text_edits = item
+                        .get("additionalTextEdits")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(parse_text_edit).collect())
+                        .unwrap_or_default();
+                    items.push(LspCompletionItem {
+                        label: label.to_string(),
+                        detail: item
+                            .get("detail")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                        documentation,
+                        kind: item.get("kind").and_then(|v| v.as_i64()).unwrap_or(0),
+                        insert_text: item
+                            .get("insertText")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                        sort_text: item
+                            .get("sortText")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                        filter_text: item
+                            .get("filterText")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                        text_edit,
+                        additional_text_edits,
+                    });
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn signature_help(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Option<LspSignatureHelp>> {
+        let params = self.pos_params(file_path, line_1based, col_1based)?;
+        let res = self.request("textDocument/signatureHelp", params)?;
+        let Some(sigs_arr) = res.get("signatures").and_then(|v| v.as_array()) else {
+            return Ok(None);
+        };
+        if sigs_arr.is_empty() {
+            return Ok(None);
+        }
+        let mut signatures = Vec::new();
+        for s in sigs_arr {
+            let Some(label) = s.get("label").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let documentation = s.get("documentation").and_then(extract_markup_string);
+            let mut parameters = Vec::new();
+            if let Some(params_arr) = s.get("parameters").and_then(|v| v.as_array()) {
+                for p in params_arr {
+                    let p_label = if let Some(str_l) = p.get("label").and_then(|v| v.as_str()) {
+                        str_l.to_string()
+                    } else if let Some(pair) = p.get("label").and_then(|v| v.as_array()) {
+                        let a = pair.first().and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
+                        let b = pair.get(1).and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
+                        label.chars().skip(a).take(b.saturating_sub(a)).collect()
+                    } else {
+                        String::new()
+                    };
+                    parameters.push(LspParameterInfo {
+                        label: p_label,
+                        documentation: p.get("documentation").and_then(extract_markup_string),
+                    });
+                }
+            }
+            signatures.push(LspSignatureInfo {
+                label: label.to_string(),
+                documentation,
+                parameters,
+            });
+        }
+        if signatures.is_empty() {
+            return Ok(None);
+        }
+        let active_signature = res
+            .get("activeSignature")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0) as usize;
+        let active_parameter = res
+            .get("activeParameter")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0) as usize;
+        Ok(Some(LspSignatureHelp {
+            signatures,
+            active_signature,
+            active_parameter,
+        }))
+    }
+
+    pub fn prepare_rename(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Option<LspPrepareRename>> {
+        let params = self.pos_params(file_path, line_1based, col_1based)?;
+        let res = self.request("textDocument/prepareRename", params)?;
+        if matches!(res, JsonValue::Null) {
+            return Ok(None);
+        }
+        let range = res.get("range").unwrap_or(&res);
+        let Some(start) = range.get("start") else {
+            return Ok(None);
+        };
+        let Some(end) = range.get("end") else {
+            return Ok(None);
+        };
+        Ok(Some(LspPrepareRename {
+            start_line: start.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+            start_col: start.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+            end_line: end.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+            end_col: end.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+            placeholder: res
+                .get("placeholder")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        }))
+    }
+
+    pub fn rename(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+        new_name: &str,
+    ) -> io::Result<BTreeMap<String, Vec<LspTextEdit>>> {
+        Ok(self
+            .rename_workspace(file_path, line_1based, col_1based, new_name)?
+            .changes)
+    }
+
+    pub fn rename_workspace(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+        new_name: &str,
+    ) -> io::Result<LspWorkspaceEdit> {
+        let uri = self.resolve_uri(file_path)?;
+        let params = JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            ),
+            (
+                "position",
+                JsonValue::obj([
+                    (
+                        "line",
+                        JsonValue::Number(line_1based.saturating_sub(1) as f64),
+                    ),
+                    (
+                        "character",
+                        JsonValue::Number(col_1based.saturating_sub(1) as f64),
+                    ),
+                ]),
+            ),
+            ("newName", JsonValue::String(new_name.to_string())),
+        ]);
+        let res = self.request("textDocument/rename", params)?;
+        Ok(parse_workspace_edit(&res))
+    }
+
+    pub fn code_actions(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Vec<LspCodeAction>> {
+        self.code_actions_range(file_path, line_1based, col_1based, line_1based, col_1based)
+    }
+
+    pub fn code_actions_range(
+        &mut self,
+        file_path: &Path,
+        start_line: u32,
+        start_col: u32,
+        end_line: u32,
+        end_col: u32,
+    ) -> io::Result<Vec<LspCodeAction>> {
+        let uri = self.resolve_uri(file_path)?;
+        let (l0, l1) = (start_line.saturating_sub(1), end_line.saturating_sub(1));
+        let start = JsonValue::obj([
+            ("line", JsonValue::Number(l0 as f64)),
+            (
+                "character",
+                JsonValue::Number(
+                    self.char_col_to_utf16(&uri, l0, start_col.saturating_sub(1)) as f64,
+                ),
+            ),
+        ]);
+        let end = JsonValue::obj([
+            ("line", JsonValue::Number(l1 as f64)),
+            (
+                "character",
+                JsonValue::Number(
+                    self.char_col_to_utf16(&uri, l1, end_col.saturating_sub(1)) as f64
+                ),
+            ),
+        ]);
+        // Diagnostics touching the requested lines, as the server published them: quick fixes
+        // (gopls, ruff, pyright, rust-analyzer) are derived from this list.
+        let overlapping: Vec<JsonValue> = self
+            .shared
+            .raw_diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&uri)
+            .map(|list| {
+                list.iter()
+                    .filter(|d| {
+                        let line_of = |which: &str| {
+                            d.get("range")
+                                .and_then(|r| r.get(which))
+                                .and_then(|p| p.get("line"))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(-1)
+                        };
+                        let (ds, de) = (line_of("start"), line_of("end"));
+                        ds <= i64::from(l1) && de >= i64::from(l0)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let params = JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            ),
+            ("range", JsonValue::obj([("start", start), ("end", end)])),
+            (
+                "context",
+                JsonValue::obj([("diagnostics", JsonValue::Array(overlapping))]),
+            ),
+        ]);
+        let res = self.request("textDocument/codeAction", params)?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.as_array() {
+            for item in arr {
+                if let Some(title) = item.get("title").and_then(|v| v.as_str()) {
+                    let edit = item
+                        .get("edit")
+                        .map(parse_workspace_edit)
+                        .filter(|e| !e.is_empty());
+                    let command = item
+                        .get("command")
+                        .and_then(|c| c.get("command").or(Some(c)))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let is_preferred =
+                        matches!(item.get("isPreferred"), Some(JsonValue::Bool(true)));
+                    out.push(LspCodeAction {
+                        title: title.to_string(),
+                        kind: item.get("kind").and_then(|v| v.as_str()).map(String::from),
+                        is_preferred,
+                        edit,
+                        command,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn document_highlight(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Vec<LspDocumentHighlight>> {
+        let params = self.pos_params(file_path, line_1based, col_1based)?;
+        let res = self.request("textDocument/documentHighlight", params)?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.as_array() {
+            for item in arr {
+                let Some(range) = item.get("range") else {
+                    continue;
+                };
+                let Some(start) = range.get("start") else {
+                    continue;
+                };
+                let Some(end) = range.get("end") else {
+                    continue;
+                };
+                out.push(LspDocumentHighlight {
+                    start_line: start.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+                    start_col: start.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32
+                        + 1,
+                    end_line: end.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+                    end_col: end.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+                    kind: item.get("kind").and_then(|v| v.as_i64()).unwrap_or(1),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn inlay_hints(
+        &mut self,
+        file_path: &Path,
+        start_line: u32,
+        end_line: u32,
+    ) -> io::Result<Vec<LspInlayHint>> {
+        let uri = self.resolve_uri(file_path)?;
+        let hint_uri = uri.clone();
+        let params = JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            ),
+            (
+                "range",
+                JsonValue::obj([
+                    (
+                        "start",
+                        JsonValue::obj([
+                            (
+                                "line",
+                                JsonValue::Number(start_line.saturating_sub(1) as f64),
+                            ),
+                            ("character", JsonValue::Number(0.0)),
+                        ]),
+                    ),
+                    (
+                        "end",
+                        JsonValue::obj([
+                            ("line", JsonValue::Number(end_line.saturating_sub(1) as f64)),
+                            ("character", JsonValue::Number(0.0)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let res = self.request("textDocument/inlayHint", params)?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.as_array() {
+            for item in arr {
+                let Some(pos) = item.get("position") else {
+                    continue;
+                };
+                let label = if let Some(s) = item.get("label").and_then(|v| v.as_str()) {
+                    s.to_string()
+                } else if let Some(parts) = item.get("label").and_then(|v| v.as_array()) {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("value").and_then(|v| v.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("")
+                } else {
+                    continue;
+                };
+                let line0 = pos.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32;
+                let u16col = pos.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32;
+                out.push(LspInlayHint {
+                    line: line0 + 1,
+                    column: self.utf16_col_to_char(&hint_uri, line0, u16col) + 1,
+                    label,
+                    kind: item.get("kind").and_then(|v| v.as_i64()).unwrap_or(1),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn formatting(
+        &mut self,
+        file_path: &Path,
+        tab_size: usize,
+        insert_spaces: bool,
+    ) -> io::Result<Vec<LspTextEdit>> {
+        let uri = self.resolve_uri(file_path)?;
+        let params = JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            ),
+            (
+                "options",
+                JsonValue::obj([
+                    ("tabSize", JsonValue::Number(tab_size.max(1) as f64)),
+                    ("insertSpaces", JsonValue::Bool(insert_spaces)),
+                ]),
+            ),
+        ]);
+        let res = self.request("textDocument/formatting", params)?;
+        let edits = res
+            .as_array()
+            .map(|a| a.iter().filter_map(parse_text_edit).collect())
+            .unwrap_or_default();
+        Ok(edits)
+    }
+
+    /// Returns the full diagnostic set of every document whose diagnostics changed since the
+    /// previous call. A document whose problems were all fixed is reported with an empty list,
+    /// so the caller can clear it.
+    pub fn take_diagnostics(&mut self) -> Vec<PublishedDiagnostics> {
+        let changed = std::mem::take(
+            &mut *self
+                .shared
+                .changed_diagnostics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let diags = self
+            .shared
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        changed
+            .into_iter()
+            .map(|uri| PublishedDiagnostics {
+                diagnostics: diags.get(&uri).cloned().unwrap_or_default(),
+                uri,
+            })
+            .collect()
+    }
+
+    /// Registers a callback run (on the reader thread) whenever new diagnostics arrive, so the
+    /// owner can publish them without waiting for its next request.
+    pub fn set_diagnostics_hook(&self, hook: Box<dyn Fn() + Send>) {
+        *self
+            .shared
+            .on_diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// `false` once the server process closed its output (crashed or exited).
+    pub fn is_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::SeqCst)
+    }
+
+    /// Converts a 0-based character column on `line0` of `uri` into LSP UTF-16 code units.
+    fn char_col_to_utf16(&self, uri: &str, line0: u32, char_col0: u32) -> u32 {
+        let texts = self
+            .shared
+            .doc_texts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match texts.get(uri).and_then(|t| nth_line(t, line0 as usize)) {
+            Some(line) => line
+                .chars()
+                .take(char_col0 as usize)
+                .map(char::len_utf16)
+                .sum::<usize>() as u32,
+            None => char_col0,
+        }
+    }
+
+    /// Converts a 0-based LSP UTF-16 column on `line0` of `uri` into a character column.
+    fn utf16_col_to_char(&self, uri: &str, line0: u32, utf16_col0: u32) -> u32 {
+        self.shared.utf16_col_to_char(uri, line0, utf16_col0)
+    }
+
+    fn resolve_uri(&self, file_path: &Path) -> io::Result<String> {
+        let abs = if file_path.is_absolute() {
+            fs::canonicalize(file_path)?
+        } else {
+            fs::canonicalize(self.workspace_root.join(file_path))?
+        };
+        Ok(path_to_file_uri(&abs))
+    }
+
+    fn pos_params(
+        &self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<JsonValue> {
+        let uri = self.resolve_uri(file_path)?;
+        let line0 = line_1based.saturating_sub(1);
+        let character = self.char_col_to_utf16(&uri, line0, col_1based.saturating_sub(1));
+        Ok(JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            ),
+            (
+                "position",
+                JsonValue::obj([
+                    ("line", JsonValue::Number(line0 as f64)),
+                    ("character", JsonValue::Number(character as f64)),
+                ]),
+            ),
+        ]))
+    }
+
+    /// Queries `textDocument/definition` at 1-based `(line, col)` in `file_path`.
+    pub fn goto_definition(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Vec<LspLocation>> {
+        let abs = if file_path.is_absolute() {
+            fs::canonicalize(file_path)?
+        } else {
+            fs::canonicalize(self.workspace_root.join(file_path))?
+        };
+        let uri = path_to_file_uri(&abs);
+        let params = JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            ),
+            (
+                "position",
+                JsonValue::obj([
+                    (
+                        "line",
+                        JsonValue::Number(line_1based.saturating_sub(1) as f64),
+                    ),
+                    (
+                        "character",
+                        JsonValue::Number(col_1based.saturating_sub(1) as f64),
+                    ),
+                ]),
+            ),
+        ]);
+        let res = self.request("textDocument/definition", params)?;
+        Ok(parse_locations(&res))
+    }
+
+    /// Queries `textDocument/hover` at 1-based `(line, col)` in `file_path`.
+    pub fn hover(
+        &mut self,
+        file_path: &Path,
+        line_1based: u32,
+        col_1based: u32,
+    ) -> io::Result<Option<String>> {
+        let abs = if file_path.is_absolute() {
+            fs::canonicalize(file_path)?
+        } else {
+            fs::canonicalize(self.workspace_root.join(file_path))?
+        };
+        let uri = path_to_file_uri(&abs);
+        let params = JsonValue::obj([
+            (
+                "textDocument",
+                JsonValue::obj([("uri", JsonValue::String(uri))]),
+            ),
+            (
+                "position",
+                JsonValue::obj([
+                    (
+                        "line",
+                        JsonValue::Number(line_1based.saturating_sub(1) as f64),
+                    ),
+                    (
+                        "character",
+                        JsonValue::Number(col_1based.saturating_sub(1) as f64),
+                    ),
+                ]),
+            ),
+        ]);
+        let res = self.request("textDocument/hover", params)?;
+        let text = res.get("contents").and_then(extract_hover_contents);
+        Ok(text)
+    }
+
+    /// Queries `workspace/symbol` via `gopls`.
+    pub fn workspace_symbol(&mut self, query: &str) -> io::Result<Vec<LspSymbolInfo>> {
+        let params = JsonValue::obj([("query", JsonValue::String(query.to_string()))]);
+        let res = self.request("workspace/symbol", params)?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.as_array() {
+            for item in arr {
+                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let kind = item.get("kind").and_then(|v| v.as_i64()).unwrap_or(0);
+                let container = item
+                    .get("containerName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if let Some(loc_val) = item.get("location") {
+                    if let Some(location) = parse_single_location(loc_val) {
+                        out.push(LspSymbolInfo {
+                            name: name.to_string(),
+                            kind,
+                            container,
+                            location,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Gracefully shuts down `gopls`.
+    pub fn shutdown(mut self) -> io::Result<()> {
+        if self.is_alive() {
+            let _ = self.request_with_timeout(
+                "shutdown",
+                JsonValue::Null,
+                std::time::Duration::from_secs(2),
+            );
+            let _ = self.notify("exit", JsonValue::Null);
+        }
+        // Give it a moment to exit on its own; `Drop` kills it otherwise.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, method: &str, params: JsonValue) -> io::Result<JsonValue> {
+        let timeout = if method == "initialize" {
+            std::time::Duration::from_secs(60)
+        } else {
+            LSP_REQUEST_TIMEOUT
+        };
+        self.request_with_timeout(method, params, timeout)
+    }
+
+    /// Sends a request and waits for its response; on timeout the request is cancelled with
+    /// `$/cancelRequest` and `ErrorKind::TimedOut` is returned.
+    fn request_with_timeout(
+        &mut self,
+        method: &str,
+        params: JsonValue,
+        timeout: std::time::Duration,
+    ) -> io::Result<JsonValue> {
+        if !self.is_alive() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "LSP server is not running",
+            ));
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let (tx, rx) = mpsc::channel();
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        let msg = JsonValue::obj([
+            ("jsonrpc", JsonValue::String("2.0".into())),
+            ("id", JsonValue::Number(id as f64)),
+            ("method", JsonValue::String(method.into())),
+            ("params", params),
+        ]);
+        if let Err(e) = self.shared.send(&msg) {
+            self.shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(err)) => Err(io::Error::other(format!("LSP error for {method}: {err}"))),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                let _ = self.notify(
+                    "$/cancelRequest",
+                    JsonValue::obj([("id", JsonValue::Number(id as f64))]),
+                );
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("LSP request {method} timed out"),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "LSP server exited",
+            )),
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: JsonValue) -> io::Result<()> {
+        let msg = JsonValue::obj([
+            ("jsonrpc", JsonValue::String("2.0".into())),
+            ("method", JsonValue::String(method.into())),
+            ("params", params),
+        ]);
+        self.send_message(&msg)
+    }
+
+    fn send_message(&mut self, msg: &JsonValue) -> io::Result<()> {
+        self.shared.send(msg)
+    }
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // The killed server's stdout is closed, so the reader thread finishes promptly.
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+pub fn path_to_file_uri(path: &Path) -> String {
+    // RFC 3986: keep unreserved characters and `/`; percent-encode every other byte of the
+    // UTF-8 path (`~/Документы/app` -> `file:///home/u/%D0%94...`).
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 8);
+    encoded.push_str("file://");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                encoded.push(b as char)
+            }
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    encoded
+}
+
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let stripped = uri.strip_prefix("file://")?;
+    // Optional authority (`file://localhost/...`).
+    let stripped = stripped.strip_prefix("localhost").unwrap_or(stripped);
+    let mut bytes = Vec::with_capacity(stripped.len());
+    let src = stripped.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'%' && i + 2 < src.len() {
+            let hex = std::str::from_utf8(&src[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                bytes.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(src[i]);
+        i += 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+}
+
+/// Line `n` (0-based) of `text`, without its terminator.
+fn nth_line(text: &str, n: usize) -> Option<&str> {
+    text.split('\n')
+        .nth(n)
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+}
+
+/// Character index reached after `utf16_col` UTF-16 code units of `line`.
+fn utf16_to_char_col(line: &str, utf16_col: usize) -> usize {
+    let mut units = 0usize;
+    for (idx, ch) in line.chars().enumerate() {
+        if units >= utf16_col {
+            return idx;
+        }
+        units += ch.len_utf16();
+    }
+    line.chars().count()
+}
+
+fn parse_locations(val: &JsonValue) -> Vec<LspLocation> {
+    if let Some(arr) = val.as_array() {
+        arr.iter().filter_map(parse_single_location).collect()
+    } else if let Some(loc) = parse_single_location(val) {
+        vec![loc]
+    } else {
+        Vec::new()
+    }
+}
+
+fn parse_single_location(val: &JsonValue) -> Option<LspLocation> {
+    let uri = val
+        .get("uri")
+        .or_else(|| val.get("targetUri"))
+        .and_then(|v| v.as_str())?
+        .to_string();
+    let range = val
+        .get("range")
+        .or_else(|| val.get("targetSelectionRange"))?;
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    Some(LspLocation {
+        path: file_uri_to_path(&uri),
+        uri,
+        start_line: start.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+        start_col: start.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+        end_line: end.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+        end_col: end.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+    })
+}
+
+fn parse_text_edit(val: &JsonValue) -> Option<LspTextEdit> {
+    let range = val.get("range")?;
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    let new_text = val.get("newText").and_then(|v| v.as_str())?.to_string();
+    Some(LspTextEdit {
+        start_line: start.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+        start_col: start.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+        end_line: end.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+        end_col: end.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+        new_text,
+    })
+}
+
+fn parse_workspace_edit(val: &JsonValue) -> LspWorkspaceEdit {
+    let mut changes: BTreeMap<String, Vec<LspTextEdit>> = BTreeMap::new();
+    if let Some(JsonValue::Object(map)) = val.get("changes") {
+        for (doc_uri, edits_val) in map {
+            if let Some(arr) = edits_val.as_array() {
+                let edits: Vec<LspTextEdit> = arr.iter().filter_map(parse_text_edit).collect();
+                if !edits.is_empty() {
+                    changes.entry(doc_uri.clone()).or_default().extend(edits);
+                }
+            }
+        }
+    }
+    if let Some(arr) = val.get("documentChanges").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(uri) = item
+                .get("textDocument")
+                .and_then(|td| td.get("uri"))
+                .and_then(|v| v.as_str())
+            {
+                if let Some(edits_arr) = item.get("edits").and_then(|v| v.as_array()) {
+                    let edits: Vec<LspTextEdit> =
+                        edits_arr.iter().filter_map(parse_text_edit).collect();
+                    if !edits.is_empty() {
+                        changes.entry(uri.to_string()).or_default().extend(edits);
+                    }
+                }
+            }
+        }
+    }
+    LspWorkspaceEdit { changes }
+}
+
+fn extract_markup_string(val: &JsonValue) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(s) = val.get("value").and_then(|v| v.as_str()) {
+        return Some(s.to_string());
+    }
+    None
+}
+
+fn extract_hover_contents(val: &JsonValue) -> Option<String> {
+    if let Some(s) = extract_markup_string(val) {
+        return Some(s);
+    }
+    if let Some(arr) = val.as_array() {
+        let parts: Vec<String> = arr.iter().filter_map(extract_markup_string).collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n\n"));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod uri_and_position_tests {
+    use super::*;
+
+    #[test]
+    fn file_uris_are_percent_encoded_and_round_trip() {
+        let p = Path::new("/home/u/Документы/my app#1/main.go");
+        let uri = path_to_file_uri(p);
+        assert!(uri.is_ascii(), "{uri}");
+        assert_eq!(
+            uri,
+            "file:///home/u/%D0%94%D0%BE%D0%BA%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D1%8B/my%20app%231/main.go"
+        );
+        assert_eq!(file_uri_to_path(&uri).unwrap(), p);
+        // Lower-case escapes from servers decode too.
+        assert_eq!(
+            file_uri_to_path("file:///tmp/%d0%b0.rs").unwrap(),
+            Path::new("/tmp/а.rs")
+        );
+    }
+
+    #[test]
+    fn utf16_columns_convert_to_char_columns() {
+        let line = "let s = \"😀\"; x";
+        // `x` is char column 13, but UTF-16 column 14 (the emoji is two code units).
+        assert_eq!(utf16_to_char_col(line, 14), 13);
+        assert_eq!(utf16_to_char_col(line, 0), 0);
+        assert_eq!(nth_line("a\r\nbc\n", 1), Some("bc"));
+    }
+}

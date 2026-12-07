@@ -1,0 +1,15 @@
+[package]
+name = "glcode-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rope buffer, multi-cursors, transactional undo/redo tree, crash recovery WAL, syntax highlighting, code folding, postfix/live/Emmet templates, language injections, large file & hex viewer"
+
+[dependencies]
+glcode-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true

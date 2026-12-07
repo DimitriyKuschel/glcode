@@ -1,0 +1,2308 @@
+//! Database drivers: live embedded SQLite driver via `rusqlite`, safe CLI-backed
+//! adapters for PostgreSQL (`psql`), MySQL/MariaDB (`mysql`), and Redis
+//! (`redis-cli`), plus the unified [`DatabaseManager`].
+
+use crate::connection::{
+    discover_datasources_from_workspace, load_db_password, load_db_password_at, parse_dotenv,
+    ConnectionConfig, DbEngineKind, SslMode,
+};
+use crate::editor::{CellValue, QueryResult, SingleRow, TableEditSession};
+use crate::error::{DbError, DbResult};
+use crate::schema::{ColumnSchema, ForeignKey, IndexSchema, SchemaTree, TableSchema, ViewSchema};
+use crate::sql::{
+    complete_sql, parse_explain_rows, split_sql_statements, split_sql_statements_for, ExplainNode,
+    QueryHistory, SqlCompletionItem,
+};
+use rusqlite::types::ValueRef;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+/// Live embedded SQLite connection powered by `rusqlite`.
+pub struct SqliteConnection {
+    conn: Connection,
+    database_name: String,
+}
+
+impl SqliteConnection {
+    pub fn open_in_memory() -> DbResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Ok(Self {
+            conn,
+            database_name: ":memory:".to_string(),
+        })
+    }
+
+    pub fn open_file(path: impl AsRef<Path>) -> DbResult<Self> {
+        let path_ref = path.as_ref();
+        let conn = Connection::open(path_ref)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let name = path_ref
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sqlite.db")
+            .to_string();
+        Ok(Self {
+            conn,
+            database_name: name,
+        })
+    }
+
+    pub fn from_config(config: &ConnectionConfig) -> DbResult<Self> {
+        if config.engine != DbEngineKind::Sqlite {
+            return Err(DbError::UnsupportedEngine(
+                config.engine.display_name().to_string(),
+            ));
+        }
+        let conn = match config.database.as_deref() {
+            None | Some("") | Some(":memory:") => Self::open_in_memory(),
+            Some(path) => Self::open_file(path),
+        }?;
+        if config.read_only {
+            // Enforced by SQLite itself: every write fails, whatever the SQL text looks like.
+            conn.conn.execute_batch("PRAGMA query_only = ON;")?;
+        }
+        Ok(conn)
+    }
+
+    /// Executes a single SQL statement (query or DML/DDL) and returns a [`QueryResult`].
+    pub fn execute_query(&self, sql: &str) -> DbResult<QueryResult> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidSql("empty SQL statement".to_string()));
+        }
+
+        let started = Instant::now();
+        let mut stmt = self.conn.prepare(trimmed)?;
+        let col_count = stmt.column_count();
+
+        if col_count > 0 {
+            let columns: Vec<String> = (0..col_count)
+                .map(|i| stmt.column_name(i).unwrap_or("").to_string())
+                .collect();
+
+            let mut rows_iter = stmt.query([])?;
+            let mut rows = Vec::new();
+            while let Some(row) = rows_iter.next()? {
+                let mut cells = Vec::with_capacity(col_count);
+                for idx in 0..col_count {
+                    let cell = match row.get_ref(idx)? {
+                        ValueRef::Null => CellValue::Null,
+                        ValueRef::Integer(v) => CellValue::Int(v),
+                        ValueRef::Real(v) => CellValue::Float(v),
+                        ValueRef::Text(bytes) => {
+                            CellValue::Text(String::from_utf8_lossy(bytes).into_owned())
+                        }
+                        ValueRef::Blob(bytes) => CellValue::Blob(bytes.to_vec()),
+                    };
+                    cells.push(cell);
+                }
+                rows.push(cells);
+            }
+
+            Ok(QueryResult {
+                columns,
+                rows,
+                affected_rows: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                sql: trimmed.to_string(),
+            })
+        } else {
+            let affected = stmt.execute([])? as u64;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: affected,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                sql: trimmed.to_string(),
+            })
+        }
+    }
+
+    /// Splits and executes a multi-statement SQL script, collecting all results.
+    ///
+    /// If a statement fails while the script has an explicit transaction open (`BEGIN; ...`),
+    /// that transaction is rolled back so the persistent connection is not left inside it.
+    pub fn execute_script(&self, script: &str) -> DbResult<Vec<QueryResult>> {
+        let spans = split_sql_statements(script);
+        let mut results = Vec::with_capacity(spans.len());
+        for span in spans {
+            match self.execute_query(&span.sql) {
+                Ok(r) => results.push(r),
+                Err(e) => {
+                    if !self.conn.is_autocommit() {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Introspects tables, columns, primary keys, foreign keys, indexes, and
+    /// views from `sqlite_master` and SQLite `PRAGMA`s.
+    pub fn introspect_schema(&self) -> DbResult<SchemaTree> {
+        let mut tables = Vec::new();
+        let mut views = Vec::new();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT type, name, sql FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+             ORDER BY type, name",
+        )?;
+        let objects: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (obj_type, name, ddl) in objects {
+            if obj_type == "table" {
+                let table = self.introspect_table(&name, ddl)?;
+                tables.push(table);
+            } else if obj_type == "view" {
+                let columns = self.introspect_columns(&name, ddl.as_deref())?;
+                views.push(ViewSchema {
+                    schema: "main".to_string(),
+                    name,
+                    definition: ddl.unwrap_or_default(),
+                    columns,
+                });
+            }
+        }
+
+        Ok(SchemaTree {
+            database: self.database_name.clone(),
+            schemas: vec!["main".to_string()],
+            tables,
+            views,
+        })
+    }
+
+    fn introspect_table(&self, name: &str, ddl: Option<String>) -> DbResult<TableSchema> {
+        let (columns, primary_key) = self.introspect_columns_and_pk(name, ddl.as_deref())?;
+        let foreign_keys = self.introspect_foreign_keys(name)?;
+        let indexes = self.introspect_indexes(name)?;
+        Ok(TableSchema {
+            schema: "main".to_string(),
+            name: name.to_string(),
+            columns,
+            primary_key,
+            foreign_keys,
+            indexes,
+            ddl,
+        })
+    }
+
+    fn introspect_columns(&self, name: &str, ddl: Option<&str>) -> DbResult<Vec<ColumnSchema>> {
+        let (cols, _) = self.introspect_columns_and_pk(name, ddl)?;
+        Ok(cols)
+    }
+
+    fn introspect_columns_and_pk(
+        &self,
+        table_name: &str,
+        ddl: Option<&str>,
+    ) -> DbResult<(Vec<ColumnSchema>, Vec<String>)> {
+        let quoted = table_name.replace('\'', "''");
+        let pragma = format!("PRAGMA table_info('{quoted}')");
+        let mut stmt = self.conn.prepare(&pragma)?;
+        let has_autoincrement = ddl
+            .map(|d| d.to_ascii_uppercase().contains("AUTOINCREMENT"))
+            .unwrap_or(false);
+
+        let mut cols = Vec::new();
+        let mut pk_ordered: Vec<(i64, String)> = Vec::new();
+
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            let data_type: String = row.get(2)?;
+            let notnull: i64 = row.get(3)?;
+            let dflt: Option<String> = row.get(4)?;
+            let pk_pos: i64 = row.get(5)?;
+
+            let is_pk = pk_pos > 0;
+            if is_pk {
+                pk_ordered.push((pk_pos, name.clone()));
+            }
+
+            cols.push(ColumnSchema {
+                name,
+                data_type,
+                nullable: notnull == 0 && !is_pk,
+                default_value: dflt,
+                is_primary_key: is_pk,
+                is_auto_increment: is_pk && has_autoincrement,
+                comment: None,
+            });
+        }
+
+        pk_ordered.sort_by_key(|(pos, _)| *pos);
+        let pk_names = pk_ordered.into_iter().map(|(_, n)| n).collect();
+        Ok((cols, pk_names))
+    }
+
+    fn introspect_foreign_keys(&self, table_name: &str) -> DbResult<Vec<ForeignKey>> {
+        let quoted = table_name.replace('\'', "''");
+        let pragma = format!("PRAGMA foreign_key_list('{quoted}')");
+        let mut stmt = self.conn.prepare(&pragma)?;
+
+        #[allow(clippy::type_complexity)]
+        let mut grouped: BTreeMap<i64, Vec<(i64, String, String, String, String, String)>> =
+            BTreeMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let seq: i64 = row.get(1)?;
+            let ref_table: String = row.get(2)?;
+            let from_col: String = row.get(3)?;
+            let to_col: Option<String> = row.get(4)?;
+            let on_update: String = row.get(5)?;
+            let on_delete: String = row.get(6)?;
+            grouped.entry(id).or_default().push((
+                seq,
+                ref_table,
+                from_col,
+                to_col.unwrap_or_default(),
+                on_update,
+                on_delete,
+            ));
+        }
+
+        let mut fks = Vec::new();
+        for (id, mut entries) in grouped {
+            entries.sort_by_key(|e| e.0);
+            let to_table = entries[0].1.clone();
+            let on_update = entries[0].4.clone();
+            let on_delete = entries[0].5.clone();
+            let from_columns: Vec<String> = entries.iter().map(|e| e.2.clone()).collect();
+            let to_columns: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    if e.3.is_empty() {
+                        "id".to_string()
+                    } else {
+                        e.3.clone()
+                    }
+                })
+                .collect();
+
+            fks.push(ForeignKey {
+                name: Some(format!("fk_{table_name}_{id}")),
+                from_table: table_name.to_string(),
+                from_columns,
+                to_table,
+                to_columns,
+                on_delete: Some(on_delete),
+                on_update: Some(on_update),
+            });
+        }
+
+        Ok(fks)
+    }
+
+    fn introspect_indexes(&self, table_name: &str) -> DbResult<Vec<IndexSchema>> {
+        let quoted = table_name.replace('\'', "''");
+        let pragma = format!("PRAGMA index_list('{quoted}')");
+        let mut stmt = self.conn.prepare(&pragma)?;
+
+        let idx_headers: Vec<(String, bool)> = stmt
+            .query_map([], |row| {
+                let name: String = row.get(1)?;
+                let unique: i64 = row.get(2)?;
+                Ok((name, unique != 0))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut indexes = Vec::new();
+        for (idx_name, unique) in idx_headers {
+            let idx_q = idx_name.replace('\'', "''");
+            let info_pragma = format!("PRAGMA index_info('{idx_q}')");
+            let mut info_stmt = self.conn.prepare(&info_pragma)?;
+            let mut cols: Vec<(i64, String)> = info_stmt
+                .query_map([], |row| {
+                    let seqno: i64 = row.get(0)?;
+                    let col: Option<String> = row.get(2)?;
+                    Ok((seqno, col.unwrap_or_default()))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.sort_by_key(|(s, _)| *s);
+            let columns: Vec<String> = cols
+                .into_iter()
+                .map(|(_, c)| c)
+                .filter(|c| !c.is_empty())
+                .collect();
+
+            indexes.push(IndexSchema {
+                name: idx_name,
+                table_name: table_name.to_string(),
+                columns,
+                unique,
+                where_clause: None,
+            });
+        }
+
+        Ok(indexes)
+    }
+
+    /// Applies all staged changes from a [`TableEditSession`] inside a single
+    /// atomic SQLite transaction. Any error rolls back cleanly without mutating
+    /// the session's local rows.
+    pub fn apply_table_edits(&mut self, session: &mut TableEditSession) -> DbResult<u64> {
+        let statements = session.build_dml_plan()?;
+        if statements.is_empty() {
+            return Ok(0);
+        }
+
+        // Dropping `tx` without commit rolls back every statement.
+        let tx = self.conn.transaction()?;
+        let mut total_affected = 0u64;
+        for (i, stmt) in statements.iter().enumerate() {
+            let n = tx.execute(&stmt.sql, [])? as u64;
+            if stmt.single_row != SingleRow::No && n != 1 {
+                return Err(DbError::EditError(format!(
+                    "statement {} affected {n} rows instead of 1 (the row was changed or deleted \
+                     meanwhile); nothing was saved — reload the table",
+                    i + 1
+                )));
+            }
+            total_affected += n;
+        }
+        tx.commit()?;
+
+        session.commit_local();
+        Ok(total_affected)
+    }
+
+    /// Executes `EXPLAIN QUERY PLAN` for `sql` and parses it into a tree of [`ExplainNode`]s.
+    pub fn explain_query(&self, sql: &str) -> DbResult<Vec<ExplainNode>> {
+        let trimmed = sql.trim().trim_end_matches(';');
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidSql("empty SQL for EXPLAIN".to_string()));
+        }
+        let explain_sql = format!("EXPLAIN QUERY PLAN {trimmed}");
+        let res = self.execute_query(&explain_sql)?;
+        let string_rows: Vec<Vec<String>> = res
+            .rows
+            .iter()
+            .map(|r| r.iter().map(CellValue::to_display_string).collect())
+            .collect();
+        Ok(parse_explain_rows(&string_rows))
+    }
+}
+
+/// Safe external CLI command descriptor (passwords are NEVER placed in `args`;
+/// instead `env_secret_keys` maps environment variables like `PGPASSWORD` to
+/// secret store reference keys resolved only at process spawn time).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliCommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env_secret_keys: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub stdin: Option<String>,
+}
+
+impl CliCommandSpec {
+    /// Executes the command using an optional secret resolver callback.
+    pub fn execute_with_secrets<F>(&self, resolve_secret: F) -> DbResult<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args);
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        for (env_var, secret_key) in &self.env_secret_keys {
+            if let Some(secret) = resolve_secret(secret_key) {
+                cmd.env(env_var, secret);
+            }
+        }
+        let output = cmd.output()?;
+        if !output.status.success() {
+            return Err(DbError::CommandFailed {
+                program: self.program.clone(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+/// Network connection detached from the [`DatabaseManager`] (see [`DatabaseManager::detach`]).
+/// Every method runs the engine's CLI client synchronously; call them off the UI thread.
+#[derive(Debug, Clone)]
+pub struct DetachedConnection {
+    cfg: ConnectionConfig,
+    pg: PostgresCliAdapter,
+    mysql: MySqlCliAdapter,
+    redis: RedisCliAdapter,
+    password: Option<String>,
+}
+
+impl DetachedConnection {
+    pub fn engine(&self) -> DbEngineKind {
+        self.cfg.engine
+    }
+
+    fn run(&self, mut spec: CliCommandSpec) -> DbResult<String> {
+        spec.env_secret_keys.clear();
+        if let Some(pw) = &self.password {
+            let var = match self.cfg.engine {
+                DbEngineKind::Postgres => "PGPASSWORD",
+                DbEngineKind::MySql | DbEngineKind::MariaDb => "MYSQL_PWD",
+                DbEngineKind::Redis => "REDISCLI_AUTH",
+                DbEngineKind::Sqlite => "",
+            };
+            if !var.is_empty() {
+                spec.env.insert(var.to_string(), pw.clone());
+            }
+        }
+        spec.execute_with_secrets(|_| None).map_err(|e| match e {
+            DbError::Io(ioe) if ioe.kind() == std::io::ErrorKind::NotFound => {
+                DbError::CommandFailed {
+                    program: spec.program.clone(),
+                    stderr: format!(
+                        "CLI client `{}` was not found in PATH. Install it to connect to this engine.",
+                        spec.program
+                    ),
+                }
+            }
+            other => other,
+        })
+    }
+
+    /// Loads tables and columns from `information_schema` (Redis: a key-space summary).
+    pub fn introspect(&self) -> DbResult<SchemaTree> {
+        let cfg = &self.cfg;
+        Ok(match cfg.engine {
+            DbEngineKind::Postgres => {
+                let csv = self.run(self.pg.schema_introspection_command(cfg)?)?;
+                let res = PostgresCliAdapter::parse_csv_output("introspect", &csv, 0);
+                build_schema_tree_from_info_schema(
+                    cfg.database.as_deref().unwrap_or("postgres"),
+                    &res,
+                )
+            }
+            DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                let sql = "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA \
+                           FROM information_schema.COLUMNS \
+                           WHERE TABLE_SCHEMA = DATABASE() \
+                           ORDER BY TABLE_NAME, ORDINAL_POSITION;";
+                let tsv = self.run(self.mysql.query_command(cfg, sql)?)?;
+                let res = MySqlCliAdapter::parse_tsv_output("introspect", &tsv, 0);
+                build_schema_tree_from_info_schema(cfg.database.as_deref().unwrap_or("mysql"), &res)
+            }
+            DbEngineKind::Redis => {
+                let raw = self.run(self.redis.scan_keys_command(cfg, "*", 200)?)?;
+                let key_count = raw.lines().skip(1).filter(|l| !l.is_empty()).count();
+                redis_schema_summary(cfg, key_count)
+            }
+            DbEngineKind::Sqlite => {
+                return Err(DbError::UnsupportedEngine(
+                    "SQLite is not a network engine".into(),
+                ))
+            }
+        })
+    }
+
+    /// `EXPLAIN` for `sql`, parsed into plan nodes.
+    pub fn explain(&self, sql: &str) -> DbResult<Vec<ExplainNode>> {
+        let cfg = &self.cfg;
+        let parsed = match cfg.engine {
+            DbEngineKind::Postgres => {
+                let out = self.run(self.pg.explain_command(cfg, sql)?)?;
+                PostgresCliAdapter::parse_csv_output(sql, &out, 0)
+            }
+            DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                let trimmed = sql.trim().trim_end_matches(';');
+                let out = self.run(
+                    self.mysql
+                        .query_command(cfg, &format!("EXPLAIN {trimmed};"))?,
+                )?;
+                MySqlCliAdapter::parse_tsv_output(sql, &out, 0)
+            }
+            _ => return Err(DbError::UnsupportedEngine(cfg.engine.display_name().into())),
+        };
+        let rows: Vec<Vec<String>> = parsed
+            .rows
+            .iter()
+            .map(|r| r.iter().map(CellValue::to_display_string).collect())
+            .collect();
+        Ok(parse_explain_rows(&rows))
+    }
+
+    /// Connects and asks the server for its version.
+    pub fn test(&self) -> DbResult<ConnectionTestResult> {
+        let cfg = &self.cfg;
+        let t0 = Instant::now();
+        let server_info = match cfg.engine {
+            DbEngineKind::Postgres => {
+                let out = self.run(self.pg.query_command(cfg, "SELECT version();")?)?;
+                let parsed = PostgresCliAdapter::parse_csv_output("SELECT version();", &out, 0);
+                parsed
+                    .rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .map(CellValue::to_display_string)
+                    .unwrap_or_else(|| "PostgreSQL".into())
+                    .chars()
+                    .take(72)
+                    .collect()
+            }
+            DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                let out = self.run(self.mysql.query_command(cfg, "SELECT VERSION();")?)?;
+                let parsed = MySqlCliAdapter::parse_tsv_output("SELECT VERSION();", &out, 0);
+                let ver = parsed
+                    .rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .map(CellValue::to_display_string)
+                    .unwrap_or_default();
+                format!("{} {ver}", cfg.engine.display_name())
+            }
+            DbEngineKind::Redis => {
+                let out = self.run(self.redis.ping_command(cfg)?)?;
+                format!("Redis ({})", out.trim())
+            }
+            DbEngineKind::Sqlite => {
+                return Err(DbError::UnsupportedEngine(
+                    "SQLite is not a network engine".into(),
+                ))
+            }
+        };
+        Ok(ConnectionTestResult {
+            engine: cfg.engine,
+            server_info,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Submits the session's pending edits in one checked transaction and commits them
+    /// locally on success. Returns the number of statements.
+    pub fn apply_table_edits(&self, session: &mut TableEditSession) -> DbResult<u64> {
+        if self.cfg.read_only {
+            return Err(DbError::EditError(
+                "Connection is Read-only; edits cannot be submitted.".into(),
+            ));
+        }
+        session.engine = self.cfg.engine;
+        let script = session.checked_script()?;
+        if script.is_empty() {
+            return Ok(0);
+        }
+        let spec = match self.cfg.engine {
+            DbEngineKind::Postgres => self.pg.query_command(&self.cfg, &script)?,
+            DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                self.mysql.query_command(&self.cfg, &script)?
+            }
+            _ => {
+                return Err(DbError::UnsupportedEngine(
+                    self.cfg.engine.display_name().into(),
+                ))
+            }
+        };
+        self.run(spec)?;
+        let n = session.build_dml_plan()?.len() as u64;
+        session.commit_local();
+        Ok(n)
+    }
+}
+
+fn redis_schema_summary(cfg: &ConnectionConfig, key_count: usize) -> SchemaTree {
+    SchemaTree {
+        database: format!("db{}", cfg.database.as_deref().unwrap_or("0")),
+        schemas: vec!["keys".into()],
+        tables: vec![TableSchema {
+            schema: "keys".into(),
+            name: format!("* ({key_count} keys)"),
+            columns: vec![
+                ColumnSchema {
+                    name: "key".into(),
+                    data_type: "STRING".into(),
+                    nullable: false,
+                    default_value: None,
+                    is_primary_key: true,
+                    is_auto_increment: false,
+                    comment: None,
+                },
+                ColumnSchema {
+                    name: "value".into(),
+                    data_type: "ANY".into(),
+                    nullable: true,
+                    default_value: None,
+                    is_primary_key: false,
+                    is_auto_increment: false,
+                    comment: None,
+                },
+            ],
+            primary_key: vec!["key".into()],
+            foreign_keys: vec![],
+            indexes: vec![],
+            ddl: None,
+        }],
+        views: vec![],
+    }
+}
+
+/// A prepared network-engine query that can run on any thread (see
+/// [`DatabaseManager::network_jobs`]).
+#[derive(Debug, Clone)]
+pub struct NetworkQueryJob {
+    engine: DbEngineKind,
+    sql: String,
+    spec: CliCommandSpec,
+}
+
+impl NetworkQueryJob {
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// Runs the CLI client and parses its output.
+    pub fn run(&self) -> DbResult<QueryResult> {
+        let t0 = Instant::now();
+        let out = self.spec.execute_with_secrets(|_| None).map_err(|e| match e {
+            DbError::Io(ioe) if ioe.kind() == std::io::ErrorKind::NotFound => {
+                DbError::CommandFailed {
+                    program: self.spec.program.clone(),
+                    stderr: format!(
+                        "CLI client `{}` was not found in PATH. Install it to connect to this engine.",
+                        self.spec.program
+                    ),
+                }
+            }
+            other => other,
+        })?;
+        let ms = t0.elapsed().as_millis() as u64;
+        Ok(match self.engine {
+            DbEngineKind::Postgres => PostgresCliAdapter::parse_csv_output(&self.sql, &out, ms),
+            DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                MySqlCliAdapter::parse_tsv_output(&self.sql, &out, ms)
+            }
+            _ => QueryResult {
+                columns: vec!["#".into(), "value".into()],
+                rows: out
+                    .lines()
+                    .enumerate()
+                    .map(|(i, line)| {
+                        vec![
+                            CellValue::Int((i + 1) as i64),
+                            CellValue::Text(line.to_string()),
+                        ]
+                    })
+                    .collect(),
+                affected_rows: 0,
+                elapsed_ms: ms,
+                sql: self.sql.trim().to_string(),
+            },
+        })
+    }
+}
+
+/// Safe `psql`-backed adapter for PostgreSQL connections.
+#[derive(Debug, Clone)]
+pub struct PostgresCliAdapter {
+    pub psql_bin: String,
+}
+
+impl Default for PostgresCliAdapter {
+    fn default() -> Self {
+        Self {
+            psql_bin: "psql".to_string(),
+        }
+    }
+}
+
+impl PostgresCliAdapter {
+    pub fn query_command(&self, config: &ConnectionConfig, sql: &str) -> DbResult<CliCommandSpec> {
+        if config.engine != DbEngineKind::Postgres {
+            return Err(DbError::UnsupportedEngine(
+                config.engine.display_name().to_string(),
+            ));
+        }
+        let mut args = vec![
+            "-X".to_string(),
+            // Never prompt for a password on the terminal the IDE was started from.
+            "-w".to_string(),
+            "-v".to_string(),
+            "ON_ERROR_STOP=1".to_string(),
+            "--csv".to_string(),
+        ];
+        if let Some(host) = &config.host {
+            args.push("-h".to_string());
+            args.push(host.clone());
+        }
+        if let Some(port) = config.effective_port() {
+            args.push("-p".to_string());
+            args.push(port.to_string());
+        }
+        if let Some(user) = &config.username {
+            args.push("-U".to_string());
+            args.push(user.clone());
+        }
+        if let Some(db) = &config.database {
+            // psql treats a dbname containing `=` or a URI as a full connection string, which
+            // would let a data source override host, password file, sslmode, ...
+            if db.contains('=') || db.contains("://") {
+                return Err(DbError::InvalidSql(format!(
+                    "invalid PostgreSQL database name `{db}`"
+                )));
+            }
+            args.push("-d".to_string());
+            args.push(db.clone());
+        }
+        args.push("-c".to_string());
+        args.push(sql.to_string());
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PGSSLMODE".to_string(),
+            config.ssl_mode.as_str().to_string(),
+        );
+        // libpq waits forever for an unreachable host by default.
+        env.insert("PGCONNECT_TIMEOUT".to_string(), "10".to_string());
+        if config.read_only {
+            // Server-side read-only transactions: no statement can write, however it is spelled.
+            env.insert(
+                "PGOPTIONS".to_string(),
+                "-c default_transaction_read_only=on".to_string(),
+            );
+        }
+        if let Some(ca) = &config.ssl_ca_cert {
+            env.insert("PGSSLROOTCERT".to_string(), ca.clone());
+        }
+
+        let mut env_secret_keys = BTreeMap::new();
+        if let Some(secret_key) = &config.password_secret_key {
+            env_secret_keys.insert("PGPASSWORD".to_string(), secret_key.clone());
+        }
+
+        Ok(CliCommandSpec {
+            program: self.psql_bin.clone(),
+            args,
+            env_secret_keys,
+            env,
+            stdin: None,
+        })
+    }
+
+    pub fn explain_command(
+        &self,
+        config: &ConnectionConfig,
+        sql: &str,
+    ) -> DbResult<CliCommandSpec> {
+        let trimmed = sql.trim().trim_end_matches(';');
+        self.query_command(config, &format!("EXPLAIN {trimmed}"))
+    }
+
+    pub fn schema_introspection_command(
+        &self,
+        config: &ConnectionConfig,
+    ) -> DbResult<CliCommandSpec> {
+        self.query_command(
+            config,
+            "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default \
+             FROM information_schema.columns \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY table_schema, table_name, ordinal_position",
+        )
+    }
+
+    /// Parses CSV output emitted by `psql --csv` into a [`QueryResult`].
+    ///
+    /// Quoted fields may span lines (multi-line text values). psql writes NULL as an empty
+    /// *unquoted* field and the empty string as `""`, so the two stay distinct. Every row is
+    /// padded/truncated to the header width so consumers can index cells safely.
+    pub fn parse_csv_output(sql: &str, csv: &str, elapsed_ms: u64) -> QueryResult {
+        let mut records = parse_csv_records(csv).into_iter();
+        let columns: Vec<String> = records
+            .next()
+            .map(|r| r.into_iter().map(|f| f.text).collect())
+            .unwrap_or_default();
+        let width = columns.len();
+        let rows = records
+            .filter(|r| !(r.len() == 1 && r[0].text.is_empty() && !r[0].quoted))
+            .map(|r| {
+                let mut row: Vec<CellValue> = r
+                    .into_iter()
+                    .map(|f| {
+                        if f.text.is_empty() && !f.quoted {
+                            CellValue::Null
+                        } else {
+                            infer_cell(f.text)
+                        }
+                    })
+                    .collect();
+                row.resize(width, CellValue::Null);
+                row
+            })
+            .collect();
+
+        QueryResult {
+            columns,
+            rows,
+            affected_rows: 0,
+            elapsed_ms,
+            sql: sql.to_string(),
+        }
+    }
+}
+
+/// Safe `mysql`-backed adapter for MySQL and MariaDB connections.
+#[derive(Debug, Clone)]
+pub struct MySqlCliAdapter {
+    pub mysql_bin: String,
+}
+
+impl Default for MySqlCliAdapter {
+    fn default() -> Self {
+        Self {
+            mysql_bin: "mysql".to_string(),
+        }
+    }
+}
+
+impl MySqlCliAdapter {
+    pub fn query_command(&self, config: &ConnectionConfig, sql: &str) -> DbResult<CliCommandSpec> {
+        if !matches!(config.engine, DbEngineKind::MySql | DbEngineKind::MariaDb) {
+            return Err(DbError::UnsupportedEngine(
+                config.engine.display_name().to_string(),
+            ));
+        }
+        let mut args = vec!["--batch".to_string(), "--connect-timeout=10".to_string()];
+        if let Some(host) = &config.host {
+            args.push(format!("--host={host}"));
+        }
+        if let Some(port) = config.effective_port() {
+            args.push(format!("--port={port}"));
+        }
+        if let Some(user) = &config.username {
+            args.push(format!("--user={user}"));
+        }
+        let ssl_flag = match config.ssl_mode {
+            SslMode::Disable => "DISABLED",
+            SslMode::Prefer => "PREFERRED",
+            SslMode::Require => "REQUIRED",
+            SslMode::VerifyCa => "VERIFY_CA",
+            SslMode::VerifyFull => "VERIFY_IDENTITY",
+        };
+        args.push(format!("--ssl-mode={ssl_flag}"));
+        if let Some(ca) = &config.ssl_ca_cert {
+            args.push(format!("--ssl-ca={ca}"));
+        }
+        if let Some(db) = &config.database {
+            // `--database=` binds the value: a bare positional `--plugin-dir=...` would be
+            // parsed as a client option.
+            args.push(format!("--database={db}"));
+        }
+        if config.read_only {
+            args.push("--init-command=SET SESSION TRANSACTION READ ONLY".to_string());
+        }
+        args.push("-e".to_string());
+        args.push(sql.to_string());
+
+        let mut env_secret_keys = BTreeMap::new();
+        if let Some(secret_key) = &config.password_secret_key {
+            env_secret_keys.insert("MYSQL_PWD".to_string(), secret_key.clone());
+        }
+
+        Ok(CliCommandSpec {
+            program: self.mysql_bin.clone(),
+            args,
+            env_secret_keys,
+            env: BTreeMap::new(),
+            stdin: None,
+        })
+    }
+
+    /// Parses TSV output emitted by `mysql --batch` into a [`QueryResult`],
+    /// unescaping standard MySQL batch sequences (`\t`, `\n`, `\r`, `\\`, `\0`)
+    /// so multiline or tab-containing cell values never break row boundaries.
+    pub fn parse_tsv_output(sql: &str, tsv: &str, elapsed_ms: u64) -> QueryResult {
+        let mut lines = tsv.lines();
+        let columns: Vec<String> = lines
+            .next()
+            .map(|l| l.split('\t').map(unescape_mysql_tsv_field).collect())
+            .unwrap_or_default();
+        let width = columns.len();
+        let rows = lines
+            .filter(|l| !l.is_empty())
+            .map(|line| {
+                let mut row: Vec<CellValue> = line
+                    .split('\t')
+                    .map(|val| {
+                        if val == "NULL" || val == r"\N" {
+                            CellValue::Null
+                        } else {
+                            infer_cell(unescape_mysql_tsv_field(val))
+                        }
+                    })
+                    .collect();
+                row.resize(width, CellValue::Null);
+                row
+            })
+            .collect();
+        QueryResult {
+            columns,
+            rows,
+            affected_rows: 0,
+            elapsed_ms,
+            sql: sql.to_string(),
+        }
+    }
+}
+
+/// Safe `redis-cli`-backed adapter for Redis connections.
+#[derive(Debug, Clone)]
+pub struct RedisCliAdapter {
+    pub redis_cli_bin: String,
+}
+
+impl Default for RedisCliAdapter {
+    fn default() -> Self {
+        Self {
+            redis_cli_bin: "redis-cli".to_string(),
+        }
+    }
+}
+
+impl RedisCliAdapter {
+    pub fn command_spec(
+        &self,
+        config: &ConnectionConfig,
+        redis_args: &[&str],
+    ) -> DbResult<CliCommandSpec> {
+        if config.engine != DbEngineKind::Redis {
+            return Err(DbError::UnsupportedEngine(
+                config.engine.display_name().to_string(),
+            ));
+        }
+        let mut args = vec!["--raw".to_string()];
+        if let Some(host) = &config.host {
+            args.push("-h".to_string());
+            args.push(host.clone());
+        }
+        if let Some(port) = config.effective_port() {
+            args.push("-p".to_string());
+            args.push(port.to_string());
+        }
+        if let Some(db) = &config.database {
+            if db.chars().all(|c| c.is_ascii_digit()) && !db.is_empty() {
+                args.push("-n".to_string());
+                args.push(db.clone());
+            }
+        }
+        if matches!(
+            config.ssl_mode,
+            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull
+        ) {
+            args.push("--tls".to_string());
+        }
+        for arg in redis_args {
+            args.push((*arg).to_string());
+        }
+
+        let mut env_secret_keys = BTreeMap::new();
+        if let Some(secret_key) = &config.password_secret_key {
+            env_secret_keys.insert("REDISCLI_AUTH".to_string(), secret_key.clone());
+        }
+
+        Ok(CliCommandSpec {
+            program: self.redis_cli_bin.clone(),
+            args,
+            env_secret_keys,
+            env: BTreeMap::new(),
+            stdin: None,
+        })
+    }
+
+    pub fn ping_command(&self, config: &ConnectionConfig) -> DbResult<CliCommandSpec> {
+        self.command_spec(config, &["PING"])
+    }
+
+    pub fn scan_keys_command(
+        &self,
+        config: &ConnectionConfig,
+        pattern: &str,
+        count: usize,
+    ) -> DbResult<CliCommandSpec> {
+        let count_s = count.to_string();
+        self.command_spec(config, &["SCAN", "0", "MATCH", pattern, "COUNT", &count_s])
+    }
+}
+
+/// Builds an `ssh -N -L ...` port-forwarding command spec if the connection
+/// uses an SSH tunnel.
+pub fn build_ssh_tunnel_command(config: &ConnectionConfig) -> Option<CliCommandSpec> {
+    let tunnel = config.ssh_tunnel.as_ref()?;
+    let remote_host = config.host.as_deref().unwrap_or("127.0.0.1");
+    let remote_port = config.effective_port()?;
+    let local_port = tunnel.local_bind_port.unwrap_or(remote_port);
+
+    let mut args = vec![
+        "-N".to_string(),
+        "-L".to_string(),
+        format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}"),
+        "-p".to_string(),
+        tunnel.port.to_string(),
+    ];
+    if let Some(identity) = &tunnel.identity_file {
+        args.push("-i".to_string());
+        args.push(identity.clone());
+    }
+    args.push(format!("{}@{}", tunnel.username, tunnel.host));
+
+    Some(CliCommandSpec {
+        program: "ssh".to_string(),
+        args,
+        env_secret_keys: BTreeMap::new(),
+        env: BTreeMap::new(),
+        stdin: None,
+    })
+}
+
+/// Result of testing a database connection (server info + latency).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionTestResult {
+    pub engine: DbEngineKind,
+    pub server_info: String,
+    pub elapsed_ms: u64,
+}
+
+/// Availability of an underlying database driver or CLI client tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbDriverStatus {
+    pub engine: DbEngineKind,
+    pub driver_name: String,
+    pub available: bool,
+}
+
+/// Probes availability of embedded SQLite and CLI adapters (`psql`, `mysql`, `redis-cli`).
+pub fn probe_db_drivers() -> Vec<DbDriverStatus> {
+    let has_bin = |bin: &str| -> bool { glcode_common::find_executable(bin, &[]).is_some() };
+    vec![
+        DbDriverStatus {
+            engine: DbEngineKind::Sqlite,
+            driver_name: "rusqlite (embedded)".into(),
+            available: true,
+        },
+        DbDriverStatus {
+            engine: DbEngineKind::Postgres,
+            driver_name: "psql".into(),
+            available: has_bin("psql"),
+        },
+        DbDriverStatus {
+            engine: DbEngineKind::MySql,
+            driver_name: "mysql".into(),
+            available: has_bin("mysql"),
+        },
+        DbDriverStatus {
+            engine: DbEngineKind::MariaDb,
+            driver_name: "mysql / mariadb".into(),
+            available: has_bin("mysql") || has_bin("mariadb"),
+        },
+        DbDriverStatus {
+            engine: DbEngineKind::Redis,
+            driver_name: "redis-cli".into(),
+            available: has_bin("redis-cli"),
+        },
+    ]
+}
+
+/// Unified database connection manager coordinating live SQLite sessions,
+/// CLI adapters, cached schema trees, SQL completion, and query history.
+pub struct DatabaseManager {
+    configs: BTreeMap<String, ConnectionConfig>,
+    sqlite_conns: BTreeMap<String, SqliteConnection>,
+    connected_network: BTreeSet<String>,
+    /// Transient in-memory session passwords keyed by connection_id (NEVER persisted to disk).
+    session_passwords: BTreeMap<String, String>,
+    /// Optional custom path for the user-private password vault (used in tests).
+    secret_store_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    schema_cache: BTreeMap<String, SchemaTree>,
+    history: QueryHistory,
+    pg_adapter: PostgresCliAdapter,
+    mysql_adapter: MySqlCliAdapter,
+    redis_adapter: RedisCliAdapter,
+}
+
+impl Default for DatabaseManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DatabaseManager {
+    pub fn new() -> Self {
+        Self {
+            configs: BTreeMap::new(),
+            sqlite_conns: BTreeMap::new(),
+            connected_network: BTreeSet::new(),
+            session_passwords: BTreeMap::new(),
+            secret_store_path: None,
+            workspace_root: None,
+            schema_cache: BTreeMap::new(),
+            history: QueryHistory::new(500),
+            pg_adapter: PostgresCliAdapter::default(),
+            mysql_adapter: MySqlCliAdapter::default(),
+            redis_adapter: RedisCliAdapter::default(),
+        }
+    }
+
+    pub fn set_workspace_root(&mut self, root: impl Into<PathBuf>) {
+        self.workspace_root = Some(root.into());
+    }
+
+    pub fn set_secret_store_path(&mut self, path: impl Into<PathBuf>) {
+        self.secret_store_path = Some(path.into());
+    }
+
+    pub fn add_connection(&mut self, config: ConnectionConfig) {
+        let id = config.id.clone();
+        // If connection properties changed, close any stale live SQLite handle so it reopens fresh.
+        if self.configs.get(&id).is_some_and(|prev| prev != &config) {
+            self.sqlite_conns.remove(&id);
+            self.connected_network.remove(&id);
+        }
+        self.configs.insert(id, config);
+    }
+
+    pub fn remove_connection(&mut self, id: &str) -> Option<ConnectionConfig> {
+        self.sqlite_conns.remove(id);
+        self.connected_network.remove(id);
+        self.session_passwords.remove(id);
+        self.schema_cache.remove(id);
+        self.configs.remove(id)
+    }
+
+    pub fn get_connection(&self, id: &str) -> Option<&ConnectionConfig> {
+        self.configs.get(id)
+    }
+
+    pub fn list_connections(&self) -> Vec<&ConnectionConfig> {
+        self.configs.values().collect()
+    }
+
+    /// Stores a transient in-memory password for `connection_id` (never serialized).
+    pub fn set_session_password(&mut self, connection_id: &str, password: Option<String>) {
+        match password.filter(|p| !p.is_empty()) {
+            Some(p) => {
+                self.session_passwords.insert(connection_id.to_string(), p);
+            }
+            None => {
+                self.session_passwords.remove(connection_id);
+            }
+        }
+    }
+
+    pub fn has_session_password(&self, connection_id: &str) -> bool {
+        self.session_passwords.contains_key(connection_id)
+    }
+
+    pub fn session_password(&self, connection_id: &str) -> Option<&str> {
+        self.session_passwords
+            .get(connection_id)
+            .map(String::as_str)
+    }
+
+    /// Returns `true` if `connection_id` has a persisted password stored under its `keyring:` key.
+    pub fn has_saved_password(&self, connection_id: &str) -> bool {
+        let Some(key) = self
+            .configs
+            .get(connection_id)
+            .and_then(|c| c.password_secret_key.as_deref())
+            .filter(|k| k.starts_with("keyring:"))
+        else {
+            return false;
+        };
+        match &self.secret_store_path {
+            Some(path) => load_db_password_at(path, key).is_some(),
+            None => load_db_password(key).is_some(),
+        }
+    }
+
+    pub fn is_connected(&self, connection_id: &str) -> bool {
+        self.sqlite_conns.contains_key(connection_id)
+            || self.connected_network.contains(connection_id)
+    }
+
+    pub fn disconnect(&mut self, connection_id: &str) {
+        self.sqlite_conns.remove(connection_id);
+        self.connected_network.remove(connection_id);
+    }
+
+    pub fn cached_schema(&self, connection_id: &str) -> Option<&SchemaTree> {
+        self.schema_cache.get(connection_id)
+    }
+
+    /// Scans a workspace for `compose.yaml` / `.env` / `.sqlite` datasources
+    /// and registers them in this manager.
+    pub fn discover_workspace(&mut self, root: &Path) -> Vec<ConnectionConfig> {
+        self.workspace_root = Some(root.to_path_buf());
+        let found = discover_datasources_from_workspace(root);
+        for cfg in &found {
+            self.configs
+                .entry(cfg.id.clone())
+                .or_insert_with(|| cfg.clone());
+        }
+        found
+    }
+
+    pub(crate) fn resolve_secret(&self, connection_id: &str, key: &str) -> Option<String> {
+        if let Some(p) = self.session_passwords.get(connection_id) {
+            return Some(p.clone());
+        }
+        if key.starts_with("keyring:") {
+            // Only this workspace's own vault entries: the key is derived from the workspace
+            // path, so a repository's `datasources.json` could otherwise name another
+            // project's entry (`keyring:<hash-of-that-path>/<id>`) and pull its password.
+            if let Some(root) = &self.workspace_root {
+                let own_prefix = crate::connection::db_secret_key_for(root, "");
+                if !key.starts_with(&own_prefix) {
+                    return None;
+                }
+            }
+            return match &self.secret_store_path {
+                Some(path) => load_db_password_at(path, key),
+                None => load_db_password(key),
+            };
+        }
+        if let Some(var) = key.strip_prefix("env:") {
+            if let Ok(val) = std::env::var(var) {
+                return Some(val);
+            }
+            if let Some(root) = &self.workspace_root {
+                for env_name in [".env", ".env.local", ".env.development"] {
+                    if let Ok(raw) = std::fs::read_to_string(root.join(env_name)) {
+                        let map = parse_dotenv(&raw);
+                        if let Some(v) = map.get(var) {
+                            // If the env var is a URL (e.g. DATABASE_URL), extract its password.
+                            if v.contains("://") {
+                                if let Some(pw) = v
+                                    .split_once("://")
+                                    .and_then(|(_, r)| r.split('/').next())
+                                    .and_then(|a| a.rsplit_once('@').map(|(u, _)| u))
+                                    .and_then(|ui| ui.split_once(':').map(|(_, p)| p.to_string()))
+                                    .filter(|p| !p.is_empty())
+                                {
+                                    return Some(pw);
+                                }
+                            } else {
+                                return Some(v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn run_cli_spec(&self, connection_id: &str, mut spec: CliCommandSpec) -> DbResult<String> {
+        // Ensure session password is passed via the engine's standard env var even if no secret key was set.
+        if self.session_passwords.contains_key(connection_id) && spec.env_secret_keys.is_empty() {
+            if let Some(cfg) = self.configs.get(connection_id) {
+                let env_var = match cfg.engine {
+                    DbEngineKind::Postgres => Some("PGPASSWORD"),
+                    DbEngineKind::MySql | DbEngineKind::MariaDb => Some("MYSQL_PWD"),
+                    DbEngineKind::Redis => Some("REDISCLI_AUTH"),
+                    DbEngineKind::Sqlite => None,
+                };
+                if let Some(ev) = env_var {
+                    spec.env_secret_keys
+                        .insert(ev.to_string(), format!("session:{connection_id}"));
+                }
+            }
+        }
+        spec.execute_with_secrets(|k| self.resolve_secret(connection_id, k))
+            .map_err(|e| match e {
+                DbError::Io(ioe) if ioe.kind() == std::io::ErrorKind::NotFound => {
+                    DbError::CommandFailed {
+                        program: spec.program.clone(),
+                        stderr: format!(
+                            "CLI client `{}` was not found in PATH. Install it to connect to this engine.",
+                            spec.program
+                        ),
+                    }
+                }
+                other => other,
+            })
+    }
+
+    /// Opens (or reuses) a live embedded SQLite connection for `connection_id`.
+    pub fn connect_sqlite(&mut self, connection_id: &str) -> DbResult<()> {
+        if self.sqlite_conns.contains_key(connection_id) {
+            return Ok(());
+        }
+        let cfg = self
+            .configs
+            .get(connection_id)
+            .ok_or_else(|| DbError::ConnectionNotFound(connection_id.to_string()))?;
+        let conn = SqliteConnection::from_config(cfg)?;
+        self.sqlite_conns.insert(connection_id.to_string(), conn);
+        Ok(())
+    }
+
+    /// Tests connectivity to any configured engine and returns server version/info + latency.
+    pub fn test_connection(&mut self, connection_id: &str) -> DbResult<ConnectionTestResult> {
+        match self.detach(connection_id)? {
+            None => {
+                let t0 = Instant::now();
+                self.connect_sqlite(connection_id)?;
+                let res = self
+                    .sqlite_conns
+                    .get(connection_id)
+                    .expect("connected")
+                    .execute_query("SELECT sqlite_version()")?;
+                let ver = res
+                    .rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .map(CellValue::to_display_string)
+                    .unwrap_or_else(|| "embedded".into());
+                Ok(ConnectionTestResult {
+                    engine: DbEngineKind::Sqlite,
+                    server_info: format!("SQLite {ver}"),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                })
+            }
+            Some(det) => {
+                let res = det.test()?;
+                self.connected_network.insert(connection_id.to_string());
+                Ok(res)
+            }
+        }
+    }
+
+    /// Executes a single SQL statement (or Redis command) against any supported engine.
+    pub fn execute_query(&mut self, connection_id: &str, sql: &str) -> DbResult<QueryResult> {
+        let cfg = self
+            .configs
+            .get(connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::ConnectionNotFound(connection_id.to_string()))?;
+
+        if cfg.read_only && is_mutating_statement(sql) {
+            let err = DbError::EditError(
+                "Connection is marked Read-only; mutating statements are blocked.".into(),
+            );
+            self.history
+                .record(connection_id, sql, 0, 0, false, Some(err.to_string()));
+            return Err(err);
+        }
+
+        let res = match cfg.engine {
+            DbEngineKind::Sqlite => {
+                self.connect_sqlite(connection_id)?;
+                self.sqlite_conns
+                    .get(connection_id)
+                    .expect("connected above")
+                    .execute_query(sql)
+            }
+            DbEngineKind::Postgres => {
+                let t0 = Instant::now();
+                let spec = self.pg_adapter.query_command(&cfg, sql)?;
+                self.run_cli_spec(connection_id, spec).map(|out| {
+                    self.connected_network.insert(connection_id.to_string());
+                    PostgresCliAdapter::parse_csv_output(sql, &out, t0.elapsed().as_millis() as u64)
+                })
+            }
+            DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                let t0 = Instant::now();
+                let spec = self.mysql_adapter.query_command(&cfg, sql)?;
+                self.run_cli_spec(connection_id, spec).map(|out| {
+                    self.connected_network.insert(connection_id.to_string());
+                    MySqlCliAdapter::parse_tsv_output(sql, &out, t0.elapsed().as_millis() as u64)
+                })
+            }
+            DbEngineKind::Redis => {
+                let t0 = Instant::now();
+                let parts: Vec<&str> = sql.split_whitespace().collect();
+                if parts.is_empty() {
+                    return Err(DbError::InvalidSql("empty Redis command".into()));
+                }
+                let spec = self.redis_adapter.command_spec(&cfg, &parts)?;
+                self.run_cli_spec(connection_id, spec).map(|out| {
+                    self.connected_network.insert(connection_id.to_string());
+                    let rows: Vec<Vec<CellValue>> = out
+                        .lines()
+                        .enumerate()
+                        .map(|(i, line)| {
+                            vec![
+                                CellValue::Int((i + 1) as i64),
+                                CellValue::Text(line.to_string()),
+                            ]
+                        })
+                        .collect();
+                    QueryResult {
+                        columns: vec!["#".into(), "value".into()],
+                        rows,
+                        affected_rows: 0,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        sql: sql.trim().to_string(),
+                    }
+                })
+            }
+        };
+
+        match &res {
+            Ok(qr) => {
+                self.history
+                    .record(connection_id, sql, qr.elapsed_ms, qr.rows.len(), true, None);
+            }
+            Err(err) => {
+                self.history
+                    .record(connection_id, sql, 0, 0, false, Some(err.to_string()));
+            }
+        }
+
+        res
+    }
+
+    /// Prepares the CLI invocations for `script` on a network engine (PostgreSQL, MySQL,
+    /// MariaDB, Redis) so they can run on a worker thread; `Ok(None)` for embedded SQLite,
+    /// which runs inline. Secrets are resolved here, on the caller's thread; the jobs are
+    /// plain data. Read-only connections are checked before anything runs.
+    ///
+    /// With `as_script` the script is split exactly like [`Self::execute_script`].
+    pub fn network_jobs(
+        &self,
+        connection_id: &str,
+        script: &str,
+        as_script: bool,
+    ) -> DbResult<Option<Vec<NetworkQueryJob>>> {
+        let cfg = self
+            .configs
+            .get(connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::ConnectionNotFound(connection_id.to_string()))?;
+        if cfg.engine == DbEngineKind::Sqlite {
+            return Ok(None);
+        }
+        if cfg.read_only && is_mutating_statement(script) {
+            return Err(DbError::EditError(
+                "Connection is marked Read-only; mutating statements are blocked.".into(),
+            ));
+        }
+        let statements: Vec<String> = if !as_script {
+            vec![script.to_string()]
+        } else if cfg.engine == DbEngineKind::Redis {
+            script
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect()
+        } else {
+            let spans = split_sql_statements_for(script, cfg.engine);
+            if spans.len() > 1 && spans.iter().any(|s| is_session_statement(&s.sql)) {
+                vec![script.to_string()]
+            } else {
+                spans.into_iter().map(|s| s.sql).collect()
+            }
+        };
+        let mut jobs = Vec::with_capacity(statements.len());
+        for sql in statements {
+            let mut spec = match cfg.engine {
+                DbEngineKind::Postgres => self.pg_adapter.query_command(&cfg, &sql)?,
+                DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                    self.mysql_adapter.query_command(&cfg, &sql)?
+                }
+                DbEngineKind::Redis => {
+                    // Quotes group words: `SET k "hello world"` is three arguments.
+                    let parts = shlex::split(&sql)
+                        .unwrap_or_else(|| sql.split_whitespace().map(str::to_string).collect());
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                    self.redis_adapter.command_spec(&cfg, &refs)?
+                }
+                DbEngineKind::Sqlite => unreachable!("handled above"),
+            };
+            self.resolve_spec_secrets(connection_id, cfg.engine, &mut spec);
+            jobs.push(NetworkQueryJob {
+                engine: cfg.engine,
+                sql,
+                spec,
+            });
+        }
+        Ok(Some(jobs))
+    }
+
+    fn resolve_spec_secrets(
+        &self,
+        connection_id: &str,
+        engine: DbEngineKind,
+        spec: &mut CliCommandSpec,
+    ) {
+        if self.session_passwords.contains_key(connection_id) && spec.env_secret_keys.is_empty() {
+            let env_var = match engine {
+                DbEngineKind::Postgres => Some("PGPASSWORD"),
+                DbEngineKind::MySql | DbEngineKind::MariaDb => Some("MYSQL_PWD"),
+                DbEngineKind::Redis => Some("REDISCLI_AUTH"),
+                DbEngineKind::Sqlite => None,
+            };
+            if let Some(ev) = env_var {
+                spec.env_secret_keys
+                    .insert(ev.to_string(), format!("session:{connection_id}"));
+            }
+        }
+        for (env_var, key) in std::mem::take(&mut spec.env_secret_keys) {
+            if let Some(secret) = self.resolve_secret(connection_id, &key) {
+                spec.env.insert(env_var, secret);
+            }
+        }
+    }
+
+    /// Records the outcome of jobs from [`Self::network_jobs`] (query history, connection
+    /// state). Call on the thread that owns the manager.
+    pub fn finish_network_jobs(
+        &mut self,
+        connection_id: &str,
+        results: &[(String, DbResult<QueryResult>)],
+    ) {
+        for (sql, res) in results {
+            match res {
+                Ok(qr) => {
+                    self.connected_network.insert(connection_id.to_string());
+                    self.history.record(
+                        connection_id,
+                        sql,
+                        qr.elapsed_ms,
+                        qr.rows.len(),
+                        true,
+                        None,
+                    );
+                }
+                Err(err) => {
+                    self.history
+                        .record(connection_id, sql, 0, 0, false, Some(err.to_string()));
+                }
+            }
+        }
+    }
+
+    pub fn execute_script(
+        &mut self,
+        connection_id: &str,
+        script: &str,
+    ) -> DbResult<Vec<QueryResult>> {
+        let engine = self
+            .configs
+            .get(connection_id)
+            .map(|c| c.engine)
+            .ok_or_else(|| DbError::ConnectionNotFound(connection_id.to_string()))?;
+        if engine == DbEngineKind::Redis {
+            let mut results = Vec::new();
+            for line in script
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            {
+                results.push(self.execute_query(connection_id, line)?);
+            }
+            return Ok(results);
+        }
+        let spans = split_sql_statements_for(script, engine);
+        // The PostgreSQL/MySQL adapters start one CLI process per call. Statements that rely
+        // on session state — explicit transactions, `SET`, temporary tables, session
+        // variables — therefore have to be sent together in a single invocation, otherwise
+        // `BEGIN; UPDATE a; UPDATE b; COMMIT;` would autocommit each UPDATE separately.
+        let needs_one_session = engine != DbEngineKind::Sqlite
+            && spans.len() > 1
+            && spans.iter().any(|s| is_session_statement(&s.sql));
+        if needs_one_session {
+            return Ok(vec![self.execute_query(connection_id, script)?]);
+        }
+        let mut results = Vec::with_capacity(spans.len());
+        for span in spans {
+            results.push(self.execute_query(connection_id, &span.sql)?);
+        }
+        Ok(results)
+    }
+
+    pub fn introspect_schema(&mut self, connection_id: &str) -> DbResult<SchemaTree> {
+        let tree = match self.detach(connection_id)? {
+            None => {
+                self.connect_sqlite(connection_id)?;
+                self.sqlite_conns
+                    .get(connection_id)
+                    .expect("connected above")
+                    .introspect_schema()?
+            }
+            Some(det) => {
+                let tree = det.introspect()?;
+                self.connected_network.insert(connection_id.to_string());
+                tree
+            }
+        };
+        self.cache_schema(connection_id, tree.clone());
+        Ok(tree)
+    }
+
+    /// Stores a schema loaded elsewhere (e.g. by a [`DetachedConnection`] on a worker thread).
+    pub fn cache_schema(&mut self, connection_id: &str, tree: SchemaTree) {
+        self.schema_cache.insert(connection_id.to_string(), tree);
+    }
+
+    /// Records that a network connection answered (status shown in the UI).
+    pub fn mark_connected(&mut self, connection_id: &str) {
+        self.connected_network.insert(connection_id.to_string());
+    }
+
+    /// Records table edits submitted through a [`DetachedConnection`] (on another thread) in
+    /// the query history, as [`Self::apply_table_edits`] does for edits it submits itself.
+    pub fn record_submitted_edits(
+        &mut self,
+        connection_id: &str,
+        preview_sql: String,
+        statements: u64,
+    ) {
+        self.connected_network.insert(connection_id.to_string());
+        self.history.record(
+            connection_id,
+            preview_sql,
+            0,
+            statements as usize,
+            true,
+            None,
+        );
+    }
+
+    /// A self-contained handle for a network connection (PostgreSQL, MySQL/MariaDB, Redis)
+    /// that can run on any thread: configuration, CLI adapters and the resolved password are
+    /// copied out, so slow or unreachable servers never block the thread owning the manager.
+    /// `Ok(None)` for embedded SQLite.
+    pub fn detach(&self, connection_id: &str) -> DbResult<Option<DetachedConnection>> {
+        let cfg = self
+            .configs
+            .get(connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::ConnectionNotFound(connection_id.to_string()))?;
+        if cfg.engine == DbEngineKind::Sqlite {
+            return Ok(None);
+        }
+        let password = self
+            .session_passwords
+            .get(connection_id)
+            .cloned()
+            .or_else(|| {
+                cfg.password_secret_key
+                    .as_deref()
+                    .and_then(|k| self.resolve_secret(connection_id, k))
+            });
+        Ok(Some(DetachedConnection {
+            cfg,
+            pg: self.pg_adapter.clone(),
+            mysql: self.mysql_adapter.clone(),
+            redis: self.redis_adapter.clone(),
+            password,
+        }))
+    }
+
+    pub fn apply_table_edits(
+        &mut self,
+        connection_id: &str,
+        session: &mut TableEditSession,
+    ) -> DbResult<u64> {
+        let cfg = self
+            .configs
+            .get(connection_id)
+            .cloned()
+            .ok_or_else(|| DbError::ConnectionNotFound(connection_id.to_string()))?;
+        if cfg.read_only {
+            return Err(DbError::EditError(
+                "Connection is Read-only; edits cannot be submitted.".into(),
+            ));
+        }
+
+        session.engine = cfg.engine;
+        let preview = session.preview_sql()?;
+        if preview.is_empty() {
+            return Ok(0);
+        }
+
+        match cfg.engine {
+            DbEngineKind::Sqlite => {
+                self.connect_sqlite(connection_id)?;
+                let affected = self
+                    .sqlite_conns
+                    .get_mut(connection_id)
+                    .expect("connected above")
+                    .apply_table_edits(session)?;
+                self.history
+                    .record(connection_id, preview, 0, affected as usize, true, None);
+                Ok(affected)
+            }
+            DbEngineKind::Postgres | DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                let det = self.detach(connection_id)?.expect("network engine");
+                let n = det.apply_table_edits(session)?;
+                self.record_submitted_edits(connection_id, preview, n);
+                Ok(n)
+            }
+            DbEngineKind::Redis => Err(DbError::UnsupportedEngine("Redis".into())),
+        }
+    }
+
+    pub fn explain_query(&mut self, connection_id: &str, sql: &str) -> DbResult<Vec<ExplainNode>> {
+        match self.detach(connection_id)? {
+            None => {
+                self.connect_sqlite(connection_id)?;
+                self.sqlite_conns
+                    .get(connection_id)
+                    .expect("connected above")
+                    .explain_query(sql)
+            }
+            Some(det) => det.explain(sql),
+        }
+    }
+
+    /// Populates a SQLite datasource with a clean sample schema (users, products, orders, view)
+    /// so users can immediately explore the schema tree, table editor, ER diagram, and SQL console.
+    pub fn seed_sample_sqlite(&mut self, connection_id: &str) -> DbResult<SchemaTree> {
+        let sample = r#"
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                active INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS products (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sku TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                price_cents INTEGER NOT NULL,
+                in_stock INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+                quantity INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'paid'
+            );
+            CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+            CREATE VIEW IF NOT EXISTS active_users AS
+                SELECT id, email, full_name, role FROM users WHERE active = 1;
+            INSERT OR IGNORE INTO users (id, email, full_name, role, active) VALUES
+                (1, 'alice@example.com', 'Alice Johnson', 'admin', 1),
+                (2, 'bob@example.com', 'Bob Smith', 'member', 1),
+                (3, 'carol@example.com', 'Carol White', 'member', 0);
+            INSERT OR IGNORE INTO products (id, sku, title, price_cents, in_stock) VALUES
+                (1, 'IDE-PRO', 'GLCode Pro License', 14900, 1),
+                (2, 'DB-PACK', 'Database Toolkit Pack', 4900, 1),
+                (3, 'CLOUD-SYNC', 'Team Sync Add-on', 2900, 1);
+            INSERT OR IGNORE INTO orders (id, user_id, product_id, quantity, status) VALUES
+                (1, 1, 1, 2, 'paid'),
+                (2, 2, 2, 1, 'pending'),
+                (3, 1, 3, 1, 'paid');
+        "#;
+        self.execute_script(connection_id, sample)?;
+        self.introspect_schema(connection_id)
+    }
+
+    pub fn complete_sql(
+        &self,
+        connection_id: &str,
+        script: &str,
+        cursor_byte: usize,
+    ) -> Vec<SqlCompletionItem> {
+        let default_schema = SchemaTree::default();
+        let schema = self
+            .schema_cache
+            .get(connection_id)
+            .unwrap_or(&default_schema);
+        complete_sql(script, cursor_byte, schema)
+    }
+
+    pub fn build_cli_query_command(
+        &self,
+        connection_id: &str,
+        query: &str,
+    ) -> DbResult<CliCommandSpec> {
+        let cfg = self
+            .configs
+            .get(connection_id)
+            .ok_or_else(|| DbError::ConnectionNotFound(connection_id.to_string()))?;
+        match cfg.engine {
+            DbEngineKind::Postgres => self.pg_adapter.query_command(cfg, query),
+            DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                self.mysql_adapter.query_command(cfg, query)
+            }
+            DbEngineKind::Redis => {
+                let parts: Vec<&str> = query.split_whitespace().collect();
+                self.redis_adapter.command_spec(cfg, &parts)
+            }
+            DbEngineKind::Sqlite => Err(DbError::UnsupportedEngine(
+                "SQLite uses embedded rusqlite driver directly".to_string(),
+            )),
+        }
+    }
+
+    pub fn history(&self) -> &QueryHistory {
+        &self.history
+    }
+}
+
+/// Client-side read-only gate (the server-side settings above are the real protection for
+/// SQLite/PostgreSQL/MySQL; Redis has no read-only session mode, so this list is all it has).
+///
+/// Deny by default: a script is allowed only if *every* statement, after leading comments,
+/// starts with a known read-only keyword. `WITH` queries are refused when they contain a
+/// data-modifying CTE.
+fn is_mutating_statement(sql: &str) -> bool {
+    const READ_ONLY: &[&str] = &[
+        "SELECT",
+        "WITH",
+        "SHOW",
+        "EXPLAIN",
+        "DESCRIBE",
+        "DESC",
+        "VALUES",
+        "TABLE",
+        "PRAGMA",
+        // Redis read commands
+        "GET",
+        "MGET",
+        "EXISTS",
+        "TYPE",
+        "TTL",
+        "PTTL",
+        "KEYS",
+        "SCAN",
+        "HGET",
+        "HGETALL",
+        "HMGET",
+        "HKEYS",
+        "HVALS",
+        "HLEN",
+        "LRANGE",
+        "LLEN",
+        "LINDEX",
+        "SMEMBERS",
+        "SCARD",
+        "SISMEMBER",
+        "ZRANGE",
+        "ZCARD",
+        "ZSCORE",
+        "STRLEN",
+        "INFO",
+        "PING",
+        "DBSIZE",
+    ];
+    let statements = crate::sql::split_sql_statements(sql);
+    if statements.is_empty() {
+        return false;
+    }
+    statements.iter().any(|stmt| {
+        let body = strip_leading_sql_comments(&stmt.sql);
+        let first = body
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if !READ_ONLY.contains(&first.as_str()) {
+            return true;
+        }
+        let upper = body.to_ascii_uppercase();
+        (first == "WITH" || first == "PRAGMA")
+            && ["INSERT", "UPDATE", "DELETE", "MERGE", "="]
+                .iter()
+                .any(|kw| {
+                    if *kw == "=" {
+                        first == "PRAGMA" && upper.contains('=')
+                    } else {
+                        upper
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .any(|w| w == *kw)
+                    }
+                })
+    })
+}
+
+fn strip_leading_sql_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(r) = rest.strip_prefix("--") {
+            rest = r
+                .split_once('\n')
+                .map(|(_, t)| t)
+                .unwrap_or("")
+                .trim_start();
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r
+                .split_once("*/")
+                .map(|(_, t)| t)
+                .unwrap_or("")
+                .trim_start();
+        } else if let Some(r) = rest.strip_prefix('#') {
+            rest = r
+                .split_once('\n')
+                .map(|(_, t)| t)
+                .unwrap_or("")
+                .trim_start();
+        } else {
+            return rest;
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_gate_is_deny_by_default() {
+        for ok in [
+            "SELECT 1",
+            "  -- c\nSELECT * FROM t",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "EXPLAIN SELECT 1",
+            "GET k",
+        ] {
+            assert!(!is_mutating_statement(ok), "{ok}");
+        }
+        for bad in [
+            "-- c\nDELETE FROM t",
+            "/*x*/DELETE FROM t",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "SELECT 1; DROP TABLE users",
+            "GRANT ALL ON t TO x",
+            "CALL p()",
+            "COPY t FROM '/tmp/x'",
+            "PRAGMA journal_mode = DELETE",
+            "HSET k f v",
+            "EVAL \"return 1\" 0",
+        ] {
+            assert!(is_mutating_statement(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sqlite_read_only_is_enforced_by_the_engine() {
+        let mut cfg = ConnectionConfig::sqlite_memory("ro", "ro");
+        cfg.read_only = true;
+        let conn = SqliteConnection::from_config(&cfg).unwrap();
+        assert!(conn.execute_query("CREATE TABLE t (x INTEGER)").is_err());
+        assert!(conn.execute_query("SELECT 1").is_ok());
+    }
+}
+
+fn build_schema_tree_from_info_schema(database: &str, res: &QueryResult) -> SchemaTree {
+    let mut schemas_set: BTreeSet<String> = BTreeSet::new();
+    let mut table_map: BTreeMap<(String, String), Vec<ColumnSchema>> = BTreeMap::new();
+
+    for row in &res.rows {
+        if row.len() < 4 {
+            continue;
+        }
+        let schema = row[0].to_display_string();
+        let table = row[1].to_display_string();
+        let col_name = row[2].to_display_string();
+        let data_type = row[3].to_display_string();
+        let nullable = row
+            .get(4)
+            .map(|c| c.to_display_string().eq_ignore_ascii_case("YES"))
+            .unwrap_or(true);
+        let default_value = row.get(5).and_then(|c| match c {
+            CellValue::Null => None,
+            other => {
+                let s = other.to_display_string();
+                (!s.is_empty()).then_some(s)
+            }
+        });
+        let is_pk = row
+            .get(6)
+            .map(|c| c.to_display_string().eq_ignore_ascii_case("PRI"))
+            .unwrap_or(false);
+        let is_auto = row
+            .get(7)
+            .map(|c| {
+                c.to_display_string()
+                    .to_ascii_lowercase()
+                    .contains("auto_increment")
+            })
+            .unwrap_or(false);
+        schemas_set.insert(schema.clone());
+        table_map
+            .entry((schema, table))
+            .or_default()
+            .push(ColumnSchema {
+                name: col_name,
+                data_type,
+                nullable,
+                default_value,
+                is_primary_key: is_pk,
+                is_auto_increment: is_auto,
+                comment: None,
+            });
+    }
+
+    let tables = table_map
+        .into_iter()
+        .map(|((schema, name), columns)| {
+            let primary_key = columns
+                .iter()
+                .filter(|c| c.is_primary_key)
+                .map(|c| c.name.clone())
+                .collect();
+            TableSchema {
+                schema,
+                name,
+                columns,
+                primary_key,
+                foreign_keys: vec![],
+                indexes: vec![],
+                ddl: None,
+            }
+        })
+        .collect();
+
+    SchemaTree {
+        database: database.to_string(),
+        schemas: schemas_set.into_iter().collect(),
+        tables,
+        views: vec![],
+    }
+}
+
+fn unescape_mysql_tsv_field(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('0') => out.push('\0'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Statements whose effect lasts for the rest of the session/connection.
+fn is_session_statement(sql: &str) -> bool {
+    let upper = sql.trim_start().to_ascii_uppercase();
+    [
+        "BEGIN",
+        "START TRANSACTION",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "SET ",
+        "LOCK ",
+        "CREATE TEMP",
+        "CREATE TEMPORARY",
+        "DECLARE ",
+        "PREPARE ",
+        "USE ",
+    ]
+    .iter()
+    .any(|k| upper.starts_with(k))
+        || upper.starts_with("SELECT") && upper.contains(" INTO @")
+}
+
+/// Maps CLI text output to a cell value without losing information: only canonical integer
+/// and float spellings become numbers (`"00123"`, `"1.50"`, `"+5"` or a 30-digit numeric stay
+/// text), so editing a row never rewrites `'00123'` as `123` or rounds a big NUMERIC.
+fn infer_cell(val: String) -> CellValue {
+    if let Ok(i) = val.parse::<i64>() {
+        if i.to_string() == val {
+            return CellValue::Int(i);
+        }
+    }
+    if val.contains('.') {
+        if let Ok(f) = val.parse::<f64>() {
+            if f.is_finite() && f.to_string() == val {
+                return CellValue::Float(f);
+            }
+        }
+    }
+    CellValue::Text(val)
+}
+
+struct CsvField {
+    text: String,
+    quoted: bool,
+}
+
+/// RFC 4180 parser: quoted fields may contain `,`, `""` and line breaks.
+fn parse_csv_records(csv: &str) -> Vec<Vec<CsvField>> {
+    let mut records = Vec::new();
+    let mut record: Vec<CsvField> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut in_quotes = false;
+    let mut chars = csv.chars().peekable();
+    let mut any = false;
+    while let Some(ch) = chars.next() {
+        any = true;
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                quoted = true;
+            }
+            ',' => record.push(CsvField {
+                text: std::mem::take(&mut field),
+                quoted: std::mem::replace(&mut quoted, false),
+            }),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' => {
+                record.push(CsvField {
+                    text: std::mem::take(&mut field),
+                    quoted: std::mem::replace(&mut quoted, false),
+                });
+                records.push(std::mem::take(&mut record));
+                any = false;
+            }
+            _ => field.push(ch),
+        }
+    }
+    if any {
+        record.push(CsvField {
+            text: field,
+            quoted,
+        });
+        records.push(record);
+    }
+    records
+}
+
+#[cfg(test)]
+mod cli_output_tests {
+    use super::*;
+
+    #[test]
+    fn psql_csv_keeps_multiline_values_null_vs_empty_and_leading_zeros() {
+        let csv =
+            "id,body,code,note\n1,\"line1\nline2\",00123,\n2,\"a,\"\"b\"\"\",42,\"\"\n3,short\n";
+        let r = PostgresCliAdapter::parse_csv_output("q", csv, 0);
+        assert_eq!(r.columns, vec!["id", "body", "code", "note"]);
+        assert_eq!(r.rows.len(), 3);
+        assert_eq!(r.rows[0][1], CellValue::Text("line1\nline2".into()));
+        assert_eq!(r.rows[0][2], CellValue::Text("00123".into()));
+        assert_eq!(r.rows[0][3], CellValue::Null);
+        assert_eq!(r.rows[1][1], CellValue::Text("a,\"b\"".into()));
+        assert_eq!(r.rows[1][2], CellValue::Int(42));
+        assert_eq!(r.rows[1][3], CellValue::Text(String::new()));
+        // Short rows are padded so cell indexing never panics.
+        assert_eq!(r.rows[2].len(), 4);
+        assert_eq!(r.rows[2][3], CellValue::Null);
+    }
+
+    #[test]
+    fn numbers_are_only_inferred_from_canonical_spellings() {
+        assert_eq!(infer_cell("7".into()), CellValue::Int(7));
+        assert_eq!(infer_cell("007".into()), CellValue::Text("007".into()));
+        assert_eq!(infer_cell("1.5".into()), CellValue::Float(1.5));
+        assert_eq!(infer_cell("1.50".into()), CellValue::Text("1.50".into()));
+        assert_eq!(infer_cell("1e3".into()), CellValue::Text("1e3".into()));
+        assert_eq!(
+            infer_cell("123456789012345678901234567890".into()),
+            CellValue::Text("123456789012345678901234567890".into())
+        );
+    }
+}
+
+#[cfg(test)]
+mod stale_edit_tests {
+    use super::*;
+    use crate::connection::DbEngineKind;
+
+    #[test]
+    fn sqlite_edit_of_a_row_deleted_meanwhile_is_rolled_back() {
+        let mut conn = SqliteConnection::open_in_memory().unwrap();
+        conn.execute_script(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1,'a'),(2,'b');",
+        )
+        .unwrap();
+        let res = conn.execute_query("SELECT * FROM t ORDER BY id").unwrap();
+        let mut session = TableEditSession::new("t", vec!["id".into()], res);
+        session
+            .stage_cell_edit(0, "v", CellValue::Text("x".into()))
+            .unwrap();
+        session
+            .stage_cell_edit(1, "v", CellValue::Text("y".into()))
+            .unwrap();
+        // Someone else deletes row 2 before we submit.
+        conn.execute_query("DELETE FROM t WHERE id = 2").unwrap();
+        assert!(conn.apply_table_edits(&mut session).is_err());
+        // Row 1 must not have been changed either (all-or-nothing).
+        let after = conn.execute_query("SELECT v FROM t WHERE id = 1").unwrap();
+        assert_eq!(after.rows[0][0], CellValue::Text("a".into()));
+    }
+
+    #[test]
+    fn sqlite_failed_script_does_not_leave_a_transaction_open() {
+        let conn = SqliteConnection::open_in_memory().unwrap();
+        conn.execute_script("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(conn
+            .execute_script("BEGIN; INSERT INTO t VALUES (1); INSERT INTO nope VALUES (1);")
+            .is_err());
+        assert!(conn.conn.is_autocommit());
+        let n = conn.execute_query("SELECT count(*) FROM t").unwrap();
+        assert_eq!(n.rows[0][0], CellValue::Int(0));
+    }
+
+    #[test]
+    fn network_scripts_verify_single_row_statements() {
+        let res = QueryResult {
+            columns: vec!["id".into(), "v".into()],
+            rows: vec![vec![CellValue::Int(1), CellValue::Text("a".into())]],
+            affected_rows: 0,
+            elapsed_ms: 0,
+            sql: String::new(),
+        };
+        let mut s =
+            TableEditSession::new("t", vec!["id".into()], res).with_engine(DbEngineKind::Postgres);
+        s.stage_cell_edit(0, "v", CellValue::Text("b".into()))
+            .unwrap();
+        let pg = s.checked_script().unwrap();
+        assert!(
+            pg.starts_with("DO $glcode$") && pg.contains("GET DIAGNOSTICS n = ROW_COUNT"),
+            "{pg}"
+        );
+        let my = s.with_engine(DbEngineKind::MySql).checked_script().unwrap();
+        assert!(
+            my.contains("ROW_COUNT() <= 1") && my.ends_with("COMMIT;"),
+            "{my}"
+        );
+    }
+}

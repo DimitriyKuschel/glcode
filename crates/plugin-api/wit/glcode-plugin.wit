@@ -1,0 +1,102 @@
+// GLCode Plugin API — WebAssembly Component Model WIT interface (TZ Sections 5.6 & 6.6)
+// Semantic versioned: old major versions remain supported for at least 2 major releases.
+
+package glcode:plugin@0.1.0;
+
+interface types {
+    enum severity {
+        error,
+        warning,
+        info,
+        hint,
+    }
+
+    enum capability {
+        fs-read,
+        fs-write,
+        network,
+        exec,
+        secrets,
+    }
+
+    record position {
+        line: u32,
+        column: u32,
+    }
+
+    record range {
+        start: position,
+        end: position,
+    }
+
+    record diagnostic {
+        rel-path: string,
+        range: range,
+        severity: severity,
+        code: option<string>,
+        source: string,
+        message: string,
+    }
+
+    record endpoint {
+        method: string,
+        path: string,
+        handler: string,
+        framework: string,
+        rel-path: string,
+        line: u32,
+    }
+
+    record ui-node {
+        kind: string,
+        id: string,
+        label: string,
+        value: option<string>,
+        action-id: option<string>,
+        children-json: string,
+    }
+}
+
+interface host {
+    use types.{diagnostic, endpoint, ui-node};
+
+    log: func(level: string, message: string);
+    read-workspace-file: func(rel-path: string) -> result<string, string>;
+    write-workspace-file: func(rel-path: string, content: string) -> result<_, string>;
+    http-fetch: func(method: string, url: string, body: option<string>) -> result<string, string>;
+    run-process: func(program: string, args: list<string>) -> result<string, string>;
+    register-panel: func(panel-id: string, title: string, root: ui-node);
+    publish-diagnostics: func(source: string, items: list<diagnostic>);
+    publish-endpoints: func(items: list<endpoint>);
+}
+
+interface commands {
+    record command-spec {
+        id: string,
+        title: string,
+        category: string,
+        shortcut: option<string>,
+    }
+
+    list-commands: func() -> list<command-spec>;
+    execute-command: func(command-id: string, args-json: string) -> result<string, string>;
+}
+
+interface inspections {
+    use types.{diagnostic};
+
+    analyze-file: func(rel-path: string, language: string, content: string) -> list<diagnostic>;
+}
+
+interface endpoints-provider {
+    use types.{endpoint};
+
+    discover-endpoints: func(rel-path: string, content: string) -> list<endpoint>;
+}
+
+world glcode-extension {
+    import host;
+    export commands;
+    export inspections;
+    export endpoints-provider;
+}

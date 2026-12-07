@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to **GLCode** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Public repository documentation: `README.md` (with an explicit list of features that are library-only), `CONTRIBUTING.md`, `MAINTAINERS.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, dual `LICENSE-APACHE` / `LICENSE-MIT`, `docs/PLATFORM_SUPPORT.md`, `docs/PLUGIN_DEVELOPMENT.md`, `docs/PLUGIN_SDK.md`, GitHub issue forms, pull request template, and CI / release workflows.
+- `glcode-common` crate with shared helpers (atomic and owner-only file writes, per-user paths, shell quoting, `PATH` lookup, `.env` parsing, process groups, startup timeline, Unicode cell widths), replacing diverging copies in several crates.
+- Instant project open: the desktop app opens a project from `.glcode/index.bin` and verifies files, Git status, and TODOs in the background after the first frame. `GLCODE_TRACE_STARTUP=1` prints every startup stage.
+- Benchmark budgets for the GUI first frame (`< 1 s`) and instant open (`< 200 ms`); the benchmark runs in an isolated profile.
+- Terminal support for wide (CJK, emoji) and combining characters.
+- `glcode plugins <dir>` validates plugins of all three tiers.
+
+### Changed
+- Startup from process launch to the first painted frame went from about 1.0 s to about 0.45 s on the reference project; the splash screen only appears for loads longer than 400 ms, and icon rasters are cached on disk.
+- Network database operations (queries, schema introspection, EXPLAIN, Test Connection, table edits), Git fetch/pull/push/clone, file paste and drag-and-drop, and Git worktree creation run off the UI thread.
+- The file watcher uses inotify events instead of polling and ignores read-only events.
+- The index cache records a fingerprint of the extractor code; caches written by another version are re-parsed in the background instead of being trusted. Each process writes its own temporary cache file.
+- The LSP client reads server messages on a background thread, times out requests with `$/cancelRequest`, and restarts crashed servers (up to 3 times).
+- Undo history is bounded (5,000 steps or 64 MiB).
+
+### Fixed
+- **Security:** GitLab tokens could be sent to a host named by a repository's `.glcode/integrations.toml`; MCP `read_file` could read files outside the workspace; Restricted Mode did not cover project settings, data sources, language servers, Compose, AI agents, and integrations; project settings could weaken user-level limits and leaked into the global config; secrets were written world-readable before `chmod`; vault keys were predictable across workspaces; shell quoting used double quotes; `glcode host` accepted paths outside the workspace; plugin `Exec` capabilities approved themselves and signatures were not verified; ZIP bombs were measured by declared sizes; read-only database connections could be bypassed; Git could block on credential prompts; secret masking missed common formats.
+- **Crashes and data loss:** `RefCell` double borrows in the table editor, export and run configurations; typing within one second after save did not mark the file dirty; closing the window did not ask about unsaved changes; non-UTF-8 files were corrupted on save; saves were not atomic; Replace All could write to the wrong file; case-only renames could overwrite another file; panics in the Go tokenizer, SQL splitter, Markdown and highlighting on non-ASCII text; terminal escape sequences could hang the UI; LSP failed in non-ASCII paths; compose bind mounts excluded every directory with the same name; regex Find in Files dropped matches.
+- **Editor:** Delete with multiple cursors removed the wrong characters; edits in the split pane were not sent to the language server; the split pane's context menu acted on the primary pane's file; one-shot popovers and dialog closures leaked for the whole session.
+
+## [0.1.0] - 2026-12-01
+
+### Added
+- Initial 15-crate Rust workspace with strict separation between the 13 UI-free backend crates and `glcode-ui`.
+- Several of the subsystems below shipped as tested library code without desktop integration (debugging, crash recovery, WASM and external-process plugins, remote development, most Kubernetes features, and others); see "Library Code, Not Yet in the Desktop App" in `README.md`.
+- **Editor (`glcode-editor`):** Rope buffer with UTF-16 LSP metrics, multi-cursors, transactional undo/redo tree, WAL crash recovery, incremental syntax highlighting, folding, postfix/live/Emmet templates, Markdown WYSIWYG/Live Split/Preview studio, and large-file & hex viewer.
+- **Indexer (`glcode-index`):** 3-layer incremental indexer (symbols, trigrams, project metadata/run markers/endpoints), binary cache `.glcode/index.bin`, Search Everywhere (CamelHump + Dumb Mode), Find/Replace in Files, and debounced file watcher.
+- **LSP & DAP (`glcode-lsp`, `glcode-dap`):** Multi-server LSP 3.17+ client, structured test runners + LCOV/Cobertura coverage, unified DAP client with Docker path mapping.
+- **VCS, Terminal, DB & DevOps (`glcode-vcs`, `glcode-terminal`, `glcode-db`, `glcode-docker`, `glcode-k8s`):** Git gutter diff, inline blame, partial staging, 3-way merge, commit graph, worktrees; Unix PTY terminal with VT100/ANSI/TrueColor & OSC 133; SQLite/PG/MySQL/Redis database console, ER diagram, and table editor; Docker/Compose & Kubernetes/Helm/Kustomize managers.
+- **Core (`glcode-core`):** Project/SDK detection, Restricted Mode, layered TOML settings & sync, 8 clean-room themes + VS Code theme import, 4 keymaps, 5 Fluent locales (`en`, `ru`, `de`, `fr`, `uk`), `.http` client, Flamegraph profiler, SARIF linters, GitLab MR/CI, AI CLI harnesses + MCP server, and `.idea` importer.
+- **Plugins (`glcode-plugin-api`, `glcode-plugin-host`):** 3-tier plugin system (Declarative, WASM WIT capability sandbox, External JSON-RPC 2.0 process), local archive installer, Plugins Manager UI, and 9 built-in plugins.
+- **Remote & UI (`glcode-remote`, `glcode-ui`, `glcode-cli`):** Versioned `bincode` RPC protocol, SSH/Dev Container/WSL2 bridges, headless snapshot renderer, native GTK3/Cairo/Pango desktop GUI, and CI performance budget benchmark suite.

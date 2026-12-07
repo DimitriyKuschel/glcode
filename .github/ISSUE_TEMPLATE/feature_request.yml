@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new feature, workflow improvement, or language/plugin capability
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **GLCode**? Remember that new languages and frameworks can often be built as standalone 3-tier plugins — see `docs/PLUGIN_DEVELOPMENT.md`.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Use Case
+      description: What workflow friction or missing capability are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the UX, CLI, configuration, or plugin API behavior you would like to see.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Suggested Implementation Scope
+      options:
+        - Core IDE crate (`crates/*`)
+        - Standalone GLCode Plugin (Tier 1 / Tier 2 WASM / Tier 3 External Process)
+        - Cross-OS / Platform Support
+        - Documentation / Developer Experience
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you evaluated.

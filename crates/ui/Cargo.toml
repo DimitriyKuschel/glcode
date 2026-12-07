@@ -1,0 +1,36 @@
+[package]
+name = "glcode-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room JetBrains-style IDE workbench model, headless snapshot renderer, and native GTK3/Cairo/Pango desktop GUI for GLCode"
+
+[features]
+default = ["gui"]
+gui = ["dep:gtk", "dep:gdk", "dep:cairo-rs", "dep:pango", "dep:glib", "dep:gio", "dep:notify"]
+
+[dependencies]
+glcode-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+glcode-core.workspace = true
+glcode-editor.workspace = true
+glcode-index.workspace = true
+glcode-lsp.workspace = true
+glcode-dap.workspace = true
+glcode-vcs.workspace = true
+glcode-terminal.workspace = true
+glcode-db.workspace = true
+glcode-docker.workspace = true
+glcode-k8s.workspace = true
+glcode-plugin-api.workspace = true
+glcode-plugin-host.workspace = true
+
+gtk = { workspace = true, optional = true }
+gdk = { workspace = true, optional = true }
+cairo-rs = { workspace = true, optional = true }
+pango = { workspace = true, optional = true }
+glib = { workspace = true, optional = true }
+gio = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }

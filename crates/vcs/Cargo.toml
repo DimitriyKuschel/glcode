@@ -1,0 +1,11 @@
+[package]
+name = "glcode-vcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Git VCS integration: gutter diff, inline blame, partial hunk/line staging, 3-way merge conflict resolver, log graph, interactive rebase, worktrees"
+
+[dependencies]
+glcode-common.workspace = true
+serde.workspace = true
+thiserror.workspace = true

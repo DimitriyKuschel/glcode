@@ -1,0 +1,12 @@
+[package]
+name = "glcode-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multi-server LSP 3.17+ JSON-RPC 2.0 client (gopls, rust-analyzer, tsserver, pyright/ruff, phpactor/intelephense, html/css, jdtls) and multi-language test runner + coverage parser"
+
+[dependencies]
+glcode-common.workspace = true
+serde.workspace = true
+regex.workspace = true
+glcode-index.workspace = true

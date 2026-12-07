@@ -1,0 +1,129 @@
+name: Bug Report
+description: Report a bug, crash, UI glitch, or performance regression in GLCode
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **GLCode**!
+        Please search existing issues first to avoid duplicates.
+        **Security note:** Do **not** post secrets, API tokens, or security vulnerabilities here — report vulnerabilities privately via GitHub Security Advisories (see `SECURITY.md`).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: A clear and concise summary of what went wrong.
+      placeholder: What happened?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to reliably reproduce the issue.
+      placeholder: |
+        1. Open project with `glcode gui fixtures/sample-go-app`
+        2. Press `Double Shift` and type `...`
+        3. Observe crash / unexpected output
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what actually happened.
+      placeholder: |
+        **Expected:** ...
+        **Actual:** ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: GLCode Version / Git Commit
+      description: Output of `glcode --help` (first line) or `git rev-parse --short HEAD`.
+      placeholder: "v0.1.0 (abc1234)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Display Server
+      description: Select the platform where the bug occurred.
+      options:
+        - Linux (Wayland)
+        - Linux (X11)
+        - Linux (Headless / SSH / Container)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Windows 10/11 (WSL2 + WSLg)
+        - Windows 10/11 (Native MSVC/GNU)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: build_mode
+    attributes:
+      label: Build Mode
+      options:
+        - Default desktop GUI (`cargo build --release`)
+        - Headless / CLI (`--no-default-features`)
+        - Prebuilt release binary
+        - Remote host (`glcode host --stdio`)
+        - MCP server (`glcode mcp`)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Area / Crate
+      options:
+        - UI / Desktop Window (`glcode-ui`)
+        - Editor / Highlighting / Postfix / Markdown (`glcode-editor`)
+        - Indexer / Search Everywhere / Find & Replace (`glcode-index`)
+        - LSP / Test Runner / Coverage (`glcode-lsp`)
+        - Debugger / DAP (`glcode-dap`)
+        - Git / VCS (`glcode-vcs`)
+        - Embedded Terminal (`glcode-terminal`)
+        - Database Tools (`glcode-db`)
+        - Docker / Kubernetes (`glcode-docker`, `glcode-k8s`)
+        - Plugins / Sandbox / Installer (`glcode-plugin-api`, `glcode-plugin-host`)
+        - Core / Settings / Keymaps / L10n / AI / GitLab (`glcode-core`)
+        - Remote / SSH / Dev Containers / WSL2 (`glcode-remote`)
+        - CLI / Build / Packaging (`glcode-cli`)
+        - Performance Regression (`glcode bench`)
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Environment & `glcode doctor` Output
+      description: Paste relevant output from `glcode doctor`, `rustc --version`, OS distro/version, and installed third-party plugins.
+      render: shell
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Backtrace, or Screenshots
+      description: Run with `RUST_BACKTRACE=1` if GLCode panicked. Scrub any tokens or private paths before pasting.
+      render: text
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I have searched existing issues and verified this is not a duplicate.
+          required: true
+        - label: I have removed any secrets, credentials, or private tokens from logs and screenshots.
+          required: true

@@ -1,0 +1,11 @@
+{
+  "name": "glcode/sample-php-ci-swoole",
+  "require": {
+    "php": "^8.3",
+    "codeigniter4/framework": "^4.5",
+    "swoole/ide-helper": "^5.1"
+  },
+  "scripts": {
+    "test": "vendor/bin/phpunit"
+  }
+}

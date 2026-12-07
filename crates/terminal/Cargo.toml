@@ -1,0 +1,13 @@
+[package]
+name = "glcode-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded PTY terminal emulator with VT100/ANSI screen buffer, OSC 133 shell integration, clickable file:line links, and Docker/K8s/SSH profiles"
+
+[dependencies]
+glcode-common.workspace = true
+serde.workspace = true
+regex.workspace = true
+nix.workspace = true
+thiserror.workspace = true

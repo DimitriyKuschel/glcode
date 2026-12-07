@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/DimitriyKuschel/glcode/security/advisories/new
+    about: Please report security vulnerabilities privately rather than opening a public issue.
+  - name: Plugin Development Guide
+    url: https://github.com/DimitriyKuschel/glcode/blob/main/docs/PLUGIN_DEVELOPMENT.md
+    about: Read the 3-tier plugin guide (Declarative, WASM WIT, External JSON-RPC) before requesting new language support.
+  - name: Cross-OS Platform Support
+    url: https://github.com/DimitriyKuschel/glcode/blob/main/docs/PLATFORM_SUPPORT.md
+    about: Check Linux, macOS, and Windows (WSL2 / Native) build instructions and troubleshooting.

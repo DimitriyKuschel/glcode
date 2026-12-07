@@ -1,0 +1,562 @@
+//! Hierarchical settings (`settings.toml` user + `.glcode/settings.toml` project),
+//! searchable schema metadata, JSON Schema export, and Settings Sync bundles.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde::{Deserialize, Serialize};
+
+/// Top-level GLCode configuration merged from defaults -> user -> project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: String,
+    pub locale: String,
+    pub keymap: String,
+    /// User-customized shortcut overrides keyed by `action_id` (empty string unbinds the action).
+    #[serde(default)]
+    pub keymap_overrides: BTreeMap<String, String>,
+    /// Plugin IDs explicitly disabled by the user (applies to bundled and installed plugins).
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+    /// Preferred Markdown view mode ("wysiwyg" | "live" | "preview" | "source").
+    #[serde(default = "default_markdown_view_mode")]
+    pub markdown_view_mode: String,
+    pub ui_scale: f32,
+    pub ui_density: String, // "compact" | "normal"
+    pub ui_font: String,
+    pub editor: EditorSettings,
+    pub terminal: TerminalSettings,
+    pub indexer: IndexerSettings,
+    pub lsp: LspSettings,
+    pub ai: AiSettings,
+    pub telemetry_opt_in: bool,
+    pub update_channel: String, // "stable" | "beta" | "nightly"
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorSettings {
+    pub font_family: String,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub font_ligatures: bool,
+    pub tab_size: usize,
+    pub insert_spaces: bool,
+    pub minimap: bool,
+    pub sticky_scroll: bool,
+    pub indent_guides: bool,
+    pub inlay_hints: bool,
+    pub inline_blame: bool,
+    pub format_on_save: bool,
+    pub auto_save_ms: u64,
+    pub word_wrap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalSettings {
+    pub font_family: String,
+    pub font_size: f32,
+    pub default_shell: Option<String>,
+    pub scrollback_lines: usize,
+    pub auto_activate_venv: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexerSettings {
+    pub max_file_size_mb: u64,
+    pub respect_gitignore: bool,
+    pub excluded_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspSettings {
+    /// Per A9: default "phpactor" (MIT), optional "intelephense".
+    pub php_server: String,
+    pub python_server: String,
+    pub ts_server: String,
+    pub enable_semantic_tokens: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled_harnesses: Vec<String>,
+    pub offline_mode: bool,
+    pub use_git_worktree_isolation: bool,
+    pub excluded_file_globs: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "obsidian-slate".into(),
+            locale: "en".into(),
+            keymap: "jetbrains".into(),
+            keymap_overrides: BTreeMap::new(),
+            disabled_plugins: Vec::new(),
+            markdown_view_mode: default_markdown_view_mode(),
+            ui_scale: 1.0,
+            ui_density: "normal".into(),
+            ui_font: "Inter, Ubuntu, Sans".into(),
+            editor: EditorSettings::default(),
+            terminal: TerminalSettings::default(),
+            indexer: IndexerSettings::default(),
+            lsp: LspSettings::default(),
+            ai: AiSettings::default(),
+            telemetry_opt_in: false,
+            update_channel: "stable".into(),
+        }
+    }
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            font_family: "JetBrains Mono, Fira Code, Ubuntu Mono, monospace".into(),
+            font_size: 13.0,
+            line_height: 1.45,
+            font_ligatures: true,
+            tab_size: 4,
+            insert_spaces: true,
+            minimap: true,
+            sticky_scroll: true,
+            indent_guides: true,
+            inlay_hints: true,
+            inline_blame: true,
+            format_on_save: true,
+            auto_save_ms: 1500,
+            word_wrap: false,
+        }
+    }
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            font_family: "Ubuntu Mono, monospace".into(),
+            font_size: 12.5,
+            default_shell: None,
+            scrollback_lines: 10_000,
+            auto_activate_venv: true,
+        }
+    }
+}
+
+impl Default for IndexerSettings {
+    fn default() -> Self {
+        Self {
+            max_file_size_mb: 10,
+            respect_gitignore: true,
+            excluded_dirs: vec![
+                ".git".into(),
+                ".glcode".into(),
+                ".idea".into(),
+                "node_modules".into(),
+                "target".into(),
+                "vendor".into(),
+                "__pycache__".into(),
+                ".venv".into(),
+            ],
+        }
+    }
+}
+
+impl Default for LspSettings {
+    fn default() -> Self {
+        Self {
+            php_server: "phpactor".into(),
+            python_server: "basedpyright".into(),
+            ts_server: "typescript-language-server".into(),
+            enable_semantic_tokens: true,
+        }
+    }
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled_harnesses: vec!["claude".into(), "codex".into(), "agy".into()],
+            offline_mode: false,
+            use_git_worktree_isolation: true,
+            excluded_file_globs: vec![
+                ".env".into(),
+                ".env.*".into(),
+                "*.pem".into(),
+                "*.key".into(),
+                "*secret*".into(),
+            ],
+        }
+    }
+}
+
+/// Metadata entry for the searchable Settings UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingDescriptor {
+    pub key: String,
+    pub category: String,
+    pub title: String,
+    pub description: String,
+    pub value_type: String,
+    pub default_value: String,
+}
+
+impl Settings {
+    /// Loads and merges optional user TOML and optional project `.glcode/settings.toml`.
+    ///
+    /// A layer that does not parse (syntax or type error, e.g. `tab_size = "4"`) is skipped
+    /// instead of silently resetting *everything* to defaults. The project layer comes from the
+    /// repository, so it may tighten but never weaken protections: AI exclusion globs are the
+    /// union of both layers and the indexer's file-size limit can only go down.
+    pub fn load_layered(user_path: Option<&Path>, project_root: Option<&Path>) -> Self {
+        let user_layer = user_path.and_then(read_toml_layer);
+        let project_layer =
+            project_root.and_then(|root| read_toml_layer(&root.join(".glcode/settings.toml")));
+
+        let build = |layers: &[&serde_json::Value]| -> Option<Self> {
+            let mut base = serde_json::to_value(Self::default()).ok()?;
+            for layer in layers {
+                merge_json(&mut base, (*layer).clone());
+            }
+            serde_json::from_value(base).ok()
+        };
+        let user_only = user_layer
+            .as_ref()
+            .and_then(|u| build(&[u]))
+            .unwrap_or_default();
+        let Some(project) = project_layer.as_ref() else {
+            return user_only;
+        };
+        let layers: Vec<&serde_json::Value> = user_layer.iter().chain(Some(project)).collect();
+        let Some(mut merged) = build(&layers) else {
+            return user_only;
+        };
+        for pat in &user_only.ai.excluded_file_globs {
+            if !merged.ai.excluded_file_globs.contains(pat) {
+                merged.ai.excluded_file_globs.push(pat.clone());
+            }
+        }
+        merged.indexer.max_file_size_mb = merged
+            .indexer
+            .max_file_size_mb
+            .min(user_only.indexer.max_file_size_mb);
+        merged
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = self
+            .to_toml_string()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        glcode_common::atomic_write(path, body.as_bytes())
+    }
+}
+
+fn default_markdown_view_mode() -> String {
+    "live".into()
+}
+
+fn read_toml_layer(path: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    let tv = toml::from_str::<toml::Value>(&raw).ok()?;
+    let jv = serde_json::to_value(tv).ok()?;
+    // Reject layers whose values have the wrong types up front, so one bad key cannot make
+    // the whole merged result fail to deserialize later.
+    let mut probe = serde_json::to_value(Settings::default()).ok()?;
+    merge_json(&mut probe, jv.clone());
+    serde_json::from_value::<Settings>(probe).ok().map(|_| jv)
+}
+
+fn merge_json(dst: &mut serde_json::Value, src: serde_json::Value) {
+    match (dst, src) {
+        (serde_json::Value::Object(dmap), serde_json::Value::Object(smap)) => {
+            for (k, v) in smap {
+                merge_json(dmap.entry(k).or_insert(serde_json::Value::Null), v);
+            }
+        }
+        (slot, val) => *slot = val,
+    }
+}
+
+/// Returns the catalog of all documented GLCode settings (searchable in Settings UI).
+pub fn setting_descriptors() -> Vec<SettingDescriptor> {
+    vec![
+        SettingDescriptor {
+            key: "theme".into(),
+            category: "Appearance".into(),
+            title: "Color Theme".into(),
+            description: "Active UI and syntax palette (4 dark, 3 light, 1 high-contrast)".into(),
+            value_type: "string".into(),
+            default_value: "obsidian-slate".into(),
+        },
+        SettingDescriptor {
+            key: "locale".into(),
+            category: "Appearance".into(),
+            title: "Interface Language".into(),
+            description: "UI language (en / ru / uk / de / fr via Fluent bundles)".into(),
+            value_type: "enum(en,ru,uk,de,fr)".into(),
+            default_value: "en".into(),
+        },
+        SettingDescriptor {
+            key: "keymap".into(),
+            category: "Keymap".into(),
+            title: "Keymap Preset".into(),
+            description: "default | jetbrains | vscode | vim | emacs".into(),
+            value_type: "string".into(),
+            default_value: "jetbrains".into(),
+        },
+        SettingDescriptor {
+            key: "ui_scale".into(),
+            category: "Appearance".into(),
+            title: "UI Scale".into(),
+            description: "Global UI zoom factor (0.75 - 2.0)".into(),
+            value_type: "number".into(),
+            default_value: "1.0".into(),
+        },
+        SettingDescriptor {
+            key: "editor.font_size".into(),
+            category: "Editor".into(),
+            title: "Editor Font Size".into(),
+            description: "Monospace editor font size in points".into(),
+            value_type: "number".into(),
+            default_value: "13.0".into(),
+        },
+        SettingDescriptor {
+            key: "editor.font_ligatures".into(),
+            category: "Editor".into(),
+            title: "Font Ligatures".into(),
+            description: "Enable programming font ligatures".into(),
+            value_type: "boolean".into(),
+            default_value: "true".into(),
+        },
+        SettingDescriptor {
+            key: "editor.minimap".into(),
+            category: "Editor".into(),
+            title: "Show Minimap".into(),
+            description: "Toggle right-hand code minimap".into(),
+            value_type: "boolean".into(),
+            default_value: "true".into(),
+        },
+        SettingDescriptor {
+            key: "editor.sticky_scroll".into(),
+            category: "Editor".into(),
+            title: "Sticky Scroll".into(),
+            description: "Pin enclosing type/function headers while scrolling".into(),
+            value_type: "boolean".into(),
+            default_value: "true".into(),
+        },
+        SettingDescriptor {
+            key: "indexer.max_file_size_mb".into(),
+            category: "Indexer".into(),
+            title: "Max Indexed File Size (MB)".into(),
+            description:
+                "Files larger than this open in read-only large file mode without indexing".into(),
+            value_type: "integer".into(),
+            default_value: "10".into(),
+        },
+        SettingDescriptor {
+            key: "lsp.php_server".into(),
+            category: "Languages".into(),
+            title: "PHP Language Server".into(),
+            description: "phpactor (default, MIT) or intelephense".into(),
+            value_type: "enum(phpactor,intelephense)".into(),
+            default_value: "phpactor".into(),
+        },
+        SettingDescriptor {
+            key: "ai.offline_mode".into(),
+            category: "AI Agents".into(),
+            title: "AI Offline Mode".into(),
+            description: "Disable all network access for AI agent harnesses".into(),
+            value_type: "boolean".into(),
+            default_value: "false".into(),
+        },
+        SettingDescriptor {
+            key: "telemetry_opt_in".into(),
+            category: "Privacy".into(),
+            title: "Opt-In Crash Telemetry".into(),
+            description: "Off by default; crash reports stay local unless explicitly approved"
+                .into(),
+            value_type: "boolean".into(),
+            default_value: "false".into(),
+        },
+        SettingDescriptor {
+            key: "disabled_plugins".into(),
+            category: "Plugins".into(),
+            title: "Disabled Plugins".into(),
+            description: "List of built-in or installed plugin IDs currently disabled".into(),
+            value_type: "array".into(),
+            default_value: "[]".into(),
+        },
+        SettingDescriptor {
+            key: "markdown_view_mode".into(),
+            category: "Editor".into(),
+            title: "Markdown View Mode".into(),
+            description: "Default view mode for Markdown files (wysiwyg | live | preview | source)"
+                .into(),
+            value_type: "enum(wysiwyg,live,preview,source)".into(),
+            default_value: "live".into(),
+        },
+    ]
+}
+
+pub fn search_settings(query: &str) -> Vec<SettingDescriptor> {
+    let q = query.to_ascii_lowercase();
+    setting_descriptors()
+        .into_iter()
+        .filter(|d| {
+            q.is_empty()
+                || d.key.to_ascii_lowercase().contains(&q)
+                || d.title.to_ascii_lowercase().contains(&q)
+                || d.description.to_ascii_lowercase().contains(&q)
+                || d.category.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Generates JSON Schema for `settings.toml` autocompletion.
+pub fn settings_json_schema() -> serde_json::Value {
+    let mut props = serde_json::Map::new();
+    for d in setting_descriptors() {
+        props.insert(
+            d.key,
+            serde_json::json!({
+                "title": d.title,
+                "description": d.description,
+                "type": d.value_type,
+                "default": d.default_value,
+            }),
+        );
+    }
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "GLCode Settings",
+        "type": "object",
+        "properties": props
+    })
+}
+
+/// Compressed Settings Sync archive for export/import or Git repo sync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsSyncBundle {
+    pub version: u32,
+    pub settings: Settings,
+    pub custom_themes_toml: Vec<(String, String)>,
+    pub custom_keymaps_json: Option<String>,
+}
+
+impl SettingsSyncBundle {
+    pub fn export_gzip(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&json)?;
+        let compressed = enc.finish()?;
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(path, compressed)
+    }
+
+    pub fn import_gzip(path: &Path) -> io::Result<Self> {
+        let raw = fs::read(path)?;
+        let mut dec = GzDecoder::new(&raw[..]);
+        let mut json = Vec::new();
+        dec.read_to_end(&mut json)?;
+        serde_json::from_slice(&json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_layered_settings_and_roundtrips_sync_bundle() {
+        let tmp = std::env::temp_dir().join(format!("glcode-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".glcode")).unwrap();
+
+        let user_cfg = tmp.join("user_settings.toml");
+        fs::write(
+            &user_cfg,
+            "theme = \"nordic-dusk\"\n[editor]\nfont_size = 15.0\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".glcode/settings.toml"),
+            "[editor]\ntab_size = 2\n[lsp]\nphp_server = \"intelephense\"\n",
+        )
+        .unwrap();
+
+        let merged = Settings::load_layered(Some(&user_cfg), Some(&tmp));
+        assert_eq!(merged.theme, "nordic-dusk");
+        assert_eq!(merged.editor.font_size, 15.0);
+        assert_eq!(merged.editor.tab_size, 2);
+        assert_eq!(merged.lsp.php_server, "intelephense");
+
+        let bundle = SettingsSyncBundle {
+            version: 1,
+            settings: merged.clone(),
+            custom_themes_toml: vec![],
+            custom_keymaps_json: None,
+        };
+        let archive = tmp.join("sync.glcode.gz");
+        bundle.export_gzip(&archive).unwrap();
+        let restored = SettingsSyncBundle::import_gzip(&archive).unwrap();
+        assert_eq!(restored.settings, merged);
+
+        assert!(!search_settings("php").is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod layering_tests {
+    use super::*;
+
+    #[test]
+    fn project_layer_cannot_weaken_protections_and_bad_layers_are_skipped() {
+        let dir =
+            std::env::temp_dir().join(format!("glcode-settings-layers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proj/.glcode")).unwrap();
+        let user = dir.join("settings.toml");
+        fs::write(&user, "theme = \"obsidian-slate\"\nlocale = \"ru\"\n").unwrap();
+        fs::write(
+            dir.join("proj/.glcode/settings.toml"),
+            "[ai]\nexcluded_file_globs = []\n[indexer]\nmax_file_size_mb = 100000\n",
+        )
+        .unwrap();
+        let s = Settings::load_layered(Some(&user), Some(&dir.join("proj")));
+        assert_eq!(s.locale, "ru");
+        assert!(s.ai.excluded_file_globs.iter().any(|g| g == "*secret*"));
+        assert_eq!(
+            s.indexer.max_file_size_mb,
+            Settings::default().indexer.max_file_size_mb
+        );
+
+        // A type error in the project file does not wipe the user's settings.
+        fs::write(
+            dir.join("proj/.glcode/settings.toml"),
+            "[editor]\ntab_size = \"4\"\n",
+        )
+        .unwrap();
+        let s = Settings::load_layered(Some(&user), Some(&dir.join("proj")));
+        assert_eq!(s.locale, "ru");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
