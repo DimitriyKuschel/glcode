@@ -1000,7 +1000,9 @@ impl TerminalGrid {
         } else {
             param_str
                 .split(';')
-                .map(|p| p.parse::<usize>().unwrap_or(0))
+                // Clamp so `cursor + param` arithmetic below can never overflow:
+                // output like `CSI 18446744073709551615 X` must not panic the GUI.
+                .map(|p| p.parse::<usize>().unwrap_or(0).min(u16::MAX as usize))
                 .collect()
         };
 
@@ -2036,6 +2038,22 @@ pub fn encode_terminal_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_csi_params_do_not_panic() {
+        let mut grid = TerminalGrid::with_scrollback(40, 4, 100);
+        grid.feed(b"abcdefgh\x1b[5G\x1b[18446744073709551615X");
+        assert_eq!(grid.cell(0, 3).unwrap().ch, 'd');
+        assert_eq!(grid.cell(0, 4).unwrap().ch, ' ');
+        for final_ch in [
+            "A", "B", "C", "D", "E", "F", "G", "H", "L", "M", "P", "S", "T", "@", "d",
+        ] {
+            grid.feed(format!("\x1b[5G\x1b[18446744073709551615{final_ch}").as_bytes());
+            grid.feed(
+                format!("\x1b[99999999999999999999;18446744073709551615{final_ch}").as_bytes(),
+            );
+        }
+    }
 
     #[test]
     fn ansi_colors_cursor_erase_alt_screen_and_scrollback_search() {
