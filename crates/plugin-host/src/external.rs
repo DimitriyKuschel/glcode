@@ -208,13 +208,15 @@ impl ExternalPluginProcess {
             });
         }
 
-        let mut child = Command::new(program)
-            .args(extra_args)
+        // Own process group: a plugin's child processes inherit its stderr pipe, so stopping
+        // only the plugin left them holding the pipe open and `shutdown` waited forever.
+        let mut cmd = Command::new(program);
+        cmd.args(extra_args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let mut child = glcode_common::process::spawn_in_new_group(&mut cmd).spawn()?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
             ExternalPluginError::Io(std::io::Error::other("failed to capture child stdin"))
@@ -327,8 +329,8 @@ impl ExternalPluginProcess {
 
     /// Gracefully terminate the child process and join the stderr log collector.
     pub fn shutdown(&mut self) -> Result<(), ExternalPluginError> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Stops the plugin and everything it started, then collects the rest of its stderr.
+        glcode_common::process::terminate_tree(&mut self.child, PLUGIN_STOP_GRACE);
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
@@ -336,13 +338,15 @@ impl ExternalPluginProcess {
     }
 }
 
+/// How long a plugin gets to exit after `SIGTERM` before its process group is killed.
+const PLUGIN_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl Drop for ExternalPluginProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
+        glcode_common::process::terminate_tree(&mut self.child, PLUGIN_STOP_GRACE);
+        // Not joined: a process that left the group (`setsid`) could keep the pipe open, and
+        // dropping must never block. The reader thread ends when the pipe closes.
+        self.stderr_thread.take();
     }
 }
 
@@ -416,6 +420,7 @@ mod tests {
         assert!(matches!(err, ExternalPluginError::PermissionDenied { .. }));
     }
 
+    #[cfg(unix)] // The responder is a POSIX `sh` script.
     #[test]
     fn external_process_roundtrip_and_stderr_capture() {
         let manifest = PluginManifest {
@@ -434,11 +439,16 @@ mod tests {
             contributions: DeclarativeContributions::default(),
         };
 
-        // Tiny POSIX sh responder that logs to stderr and answers one Content-Length JSON-RPC message.
+        // Tiny POSIX sh responder that logs to stderr and answers one Content-Length JSON-RPC
+        // message. It keeps reading stdin afterwards (until `shutdown` stops it): exiting right
+        // away raced with the host writing the request and failed with EPIPE on fast machines.
+        // `cat` runs as a child of `sh` holding the stderr pipe, so this also checks that
+        // `shutdown` stops the plugin's whole process tree instead of hanging.
         let script = r#"
 printf 'external-plugin-ready\n' >&2
 body='{"jsonrpc":"2.0","id":1,"result":{"status":"pong"}}'
 printf 'Content-Length: %d\r\n\r\n%s' "${#body}" "$body"
+cat >/dev/null
 "#;
 
         // The user approved exactly what the manifest requests.

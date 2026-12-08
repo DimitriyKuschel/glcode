@@ -944,9 +944,16 @@ mod tests {
         let frames = session.stack_trace(42, None, Some(10)).expect("stackTrace");
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].name, "computeTotal");
+        // Compared as paths: the local side is joined with the host's separator (`\` on Windows).
         assert_eq!(
-            frames[0].source.as_ref().unwrap().path.as_deref(),
-            Some("/workspace/go-app/main.go")
+            frames[0]
+                .source
+                .as_ref()
+                .unwrap()
+                .path
+                .as_deref()
+                .map(std::path::Path::new),
+            Some(std::path::Path::new("/workspace/go-app/main.go"))
         );
 
         // 7. scopes, variables & inline debug values

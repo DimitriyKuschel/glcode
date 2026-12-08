@@ -13,3 +13,4 @@ wasmparser.workspace = true
 flate2.workspace = true
 thiserror.workspace = true
 glcode-plugin-api.workspace = true
+glcode-common.workspace = true

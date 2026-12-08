@@ -75,7 +75,7 @@ jobs:
         # Note: glcode-terminal currently uses Unix PTY (`nix`); native ConPTY is tracked on the roadmap.
         # glcode-core and glcode-db link system libsqlite3; test pure-Rust cross-platform crates here.
         run: >
-          cargo test
+          cargo test --no-fail-fast
           -p glcode-editor
           -p glcode-index
           -p glcode-lsp

@@ -1139,9 +1139,7 @@ impl TerminalGrid {
                 self.wrapped_rows.resize(self.rows, false);
                 match mode {
                     0 => {
-                        for c in col..self.cols {
-                            self.cells[self.cursor_row][c] = blank.clone();
-                        }
+                        self.cells[self.cursor_row][col..].fill(blank.clone());
                         self.wrapped_rows[self.cursor_row] = false;
                         for r in (self.cursor_row + 1)..self.rows {
                             self.cells[r].fill(blank.clone());
@@ -1154,9 +1152,7 @@ impl TerminalGrid {
                             self.wrapped_rows[r] = false;
                         }
                         let end = (col + 1).min(self.cols);
-                        for c in 0..end {
-                            self.cells[self.cursor_row][c] = blank.clone();
-                        }
+                        self.cells[self.cursor_row][..end].fill(blank.clone());
                     }
                     2 => {
                         for row in &mut self.cells {
@@ -1181,16 +1177,12 @@ impl TerminalGrid {
                 self.wrapped_rows.resize(self.rows, false);
                 match mode {
                     0 => {
-                        for c in col..self.cols {
-                            self.cells[self.cursor_row][c] = blank.clone();
-                        }
+                        self.cells[self.cursor_row][col..].fill(blank.clone());
                         self.wrapped_rows[self.cursor_row] = false;
                     }
                     1 => {
                         let end = (col + 1).min(self.cols);
-                        for c in 0..end {
-                            self.cells[self.cursor_row][c] = blank.clone();
-                        }
+                        self.cells[self.cursor_row][..end].fill(blank.clone());
                     }
                     2 => {
                         self.cells[self.cursor_row].fill(blank);
@@ -1258,9 +1250,7 @@ impl TerminalGrid {
                 let col = self.cursor_col.min(self.cols - 1);
                 let end = (col + n).min(self.cols);
                 let blank = self.blank_cell();
-                for c in col..end {
-                    self.cells[self.cursor_row][c] = blank.clone();
-                }
+                self.cells[self.cursor_row][col..end].fill(blank);
             }
             's' => {
                 self.saved_cursor = Some((self.cursor_row, self.cursor_col));
