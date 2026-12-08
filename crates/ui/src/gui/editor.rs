@@ -32,6 +32,7 @@ use super::git_gutter_popup;
 use super::keymap_dialog;
 use super::popups;
 use super::refactor_ui;
+use super::scroll;
 use super::style::{add_class, set_class, Rgb};
 use super::App;
 use crate::code_sense;
@@ -2158,13 +2159,8 @@ pub(crate) fn connect(app: &Rc<App>) {
         view.split_canvas.connect_scroll_event(move |_, ev| {
             let ed = &app.editor;
             let m = ed.metrics.get();
-            let (mut dx, mut dy) = match ev.direction() {
-                gdk::ScrollDirection::Up => (0.0, -1.0),
-                gdk::ScrollDirection::Down => (0.0, 1.0),
-                gdk::ScrollDirection::Left => (-1.0, 0.0),
-                gdk::ScrollDirection::Right => (1.0, 0.0),
-                _ => ev.delta(),
-            };
+            // One notch: 6 columns horizontally, 3 lines vertically.
+            let (mut dx, mut dy) = scroll::notches(ev, (m.char_w * 6.0, m.line_h * 3.0));
             if ev.state().contains(gdk::ModifierType::SHIFT_MASK) && dx == 0.0 {
                 dx = dy;
                 dy = 0.0;
@@ -2978,13 +2974,8 @@ pub(crate) fn connect(app: &Rc<App>) {
             let ed = &app.editor;
             app.code_sense.hide_hover();
             let m = ed.metrics.get();
-            let (mut dx, mut dy) = match ev.direction() {
-                gdk::ScrollDirection::Up => (0.0, -1.0),
-                gdk::ScrollDirection::Down => (0.0, 1.0),
-                gdk::ScrollDirection::Left => (-1.0, 0.0),
-                gdk::ScrollDirection::Right => (1.0, 0.0),
-                _ => ev.delta(),
-            };
+            // One notch: 6 columns horizontally, 3 lines vertically.
+            let (mut dx, mut dy) = scroll::notches(ev, (m.char_w * 6.0, m.line_h * 3.0));
             if ev.state().contains(gdk::ModifierType::SHIFT_MASK) && dx == 0.0 {
                 dx = dy;
                 dy = 0.0;
