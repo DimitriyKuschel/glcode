@@ -19,6 +19,7 @@ use gtk::prelude::*;
 
 use super::assets::{icon_image, set_icon};
 use super::project_dnd;
+use super::scroll;
 use super::style::{add_class, set_class, Rgb};
 use super::tab_groups;
 use super::App;
@@ -123,18 +124,8 @@ impl TerminalView {
         {
             let sw = tab_scroll.clone();
             tab_scroll.connect_scroll_event(move |_, ev| {
-                let dy = match ev.direction() {
-                    gdk::ScrollDirection::Up => -1.0,
-                    gdk::ScrollDirection::Down => 1.0,
-                    _ => {
-                        let (dx, dy) = ev.delta();
-                        if dx.abs() > dy.abs() {
-                            dx
-                        } else {
-                            dy
-                        }
-                    }
-                };
+                let (dx, dy) = scroll::notches(ev, (60.0, 60.0));
+                let dy = if dx.abs() > dy.abs() { dx } else { dy };
                 let adj = sw.hadjustment();
                 adj.set_value(
                     (adj.value() + dy * 60.0)
@@ -2574,11 +2565,8 @@ pub(crate) fn connect(app: &Rc<App>) {
         let app = Rc::clone(app);
         view.canvas.connect_scroll_event(move |_, ev| {
             let t = &app.terminal;
-            let dy = match ev.direction() {
-                gdk::ScrollDirection::Up => -1.0,
-                gdk::ScrollDirection::Down => 1.0,
-                _ => ev.delta().1,
-            };
+            let (_, cell_h) = t.cell.get();
+            let (_, dy) = scroll::notches(ev, (1.0, cell_h * 3.0));
             let (px, py) = ev.position();
             let (col, row) = t.cell_at(px, py);
             let mods = gdk_mods(ev.state());

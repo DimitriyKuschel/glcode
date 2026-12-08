@@ -17,6 +17,7 @@ use glcode_core::themes::{Theme, ThemeAppearance};
 use glcode_vcs::{CommitRef, EdgeKind, GraphLayout, GraphRow, LineageHighlight, RefKind};
 use gtk::prelude::*;
 
+use super::scroll;
 use super::style::{theme_mono_family, Rgb};
 use super::App;
 
@@ -340,7 +341,9 @@ impl GitGraphCanvas {
                 let delta = match ev.direction() {
                     gdk::ScrollDirection::Up => -ROW_H * 3.0,
                     gdk::ScrollDirection::Down => ROW_H * 3.0,
-                    gdk::ScrollDirection::Smooth => ev.delta().1 * ROW_H * 2.5,
+                    gdk::ScrollDirection::Smooth => {
+                        scroll::notches(ev, (1.0, ROW_H * 2.5)).1 * ROW_H * 2.5
+                    }
                     _ => 0.0,
                 };
                 if delta.abs() > 0.01 {

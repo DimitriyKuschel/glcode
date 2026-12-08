@@ -47,6 +47,7 @@ mod prompt;
 mod refactor_preview;
 mod refactor_ui;
 mod run_config_dialog;
+mod scroll;
 mod search;
 mod style;
 mod tab_groups;
@@ -1266,18 +1267,8 @@ fn run_ide_window(
         // Vertical wheel scrolls the tab strip horizontally.
         let sw = tab_scroll.clone();
         tab_scroll.connect_scroll_event(move |_, ev| {
-            let dy = match ev.direction() {
-                gdk::ScrollDirection::Up => -1.0,
-                gdk::ScrollDirection::Down => 1.0,
-                _ => {
-                    let (dx, dy) = ev.delta();
-                    if dx.abs() > dy.abs() {
-                        dx
-                    } else {
-                        dy
-                    }
-                }
-            };
+            let (dx, dy) = scroll::notches(ev, (60.0, 60.0));
+            let dy = if dx.abs() > dy.abs() { dx } else { dy };
             let adj = sw.hadjustment();
             adj.set_value(
                 (adj.value() + dy * 60.0).clamp(adj.lower(), adj.upper() - adj.page_size()),
@@ -1335,18 +1326,8 @@ fn run_ide_window(
     {
         let sw = bottom_tabs_scroll.clone();
         bottom_tabs_scroll.connect_scroll_event(move |_, ev| {
-            let dy = match ev.direction() {
-                gdk::ScrollDirection::Up => -1.0,
-                gdk::ScrollDirection::Down => 1.0,
-                _ => {
-                    let (dx, dy) = ev.delta();
-                    if dx.abs() > dy.abs() {
-                        dx
-                    } else {
-                        dy
-                    }
-                }
-            };
+            let (dx, dy) = scroll::notches(ev, (60.0, 60.0));
+            let dy = if dx.abs() > dy.abs() { dx } else { dy };
             let adj = sw.hadjustment();
             adj.set_value(
                 (adj.value() + dy * 60.0)

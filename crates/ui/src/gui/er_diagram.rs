@@ -15,6 +15,7 @@ use crate::er_layout::{
 use crate::icons::IconId;
 
 use super::assets::icon_image;
+use super::scroll;
 use super::style::{add_class, set_class, Rgb};
 use super::App;
 
@@ -887,13 +888,7 @@ pub(crate) fn show_er_diagram_dialog(app: &App, schema: &SchemaTree) {
             let layout = Rc::clone(&layout);
             let sync_zoom_ui = Rc::clone(&sync_zoom_ui);
             area.connect_scroll_event(move |w, ev| {
-                let (mut dx, mut dy) = match ev.direction() {
-                    gdk::ScrollDirection::Up => (0.0, -1.0),
-                    gdk::ScrollDirection::Down => (0.0, 1.0),
-                    gdk::ScrollDirection::Left => (-1.0, 0.0),
-                    gdk::ScrollDirection::Right => (1.0, 0.0),
-                    _ => ev.delta(),
-                };
+                let (mut dx, mut dy) = scroll::notches(ev, (52.0, 52.0));
                 if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
                     return glib::Propagation::Stop;
                 }
