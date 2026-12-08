@@ -1172,10 +1172,12 @@ category = "Acme"
         assert_eq!(wb.plugin_counts(), (10, 10));
         let pl = wb.plugin_host.get("acme.sample.tools").unwrap();
         assert!(!pl.builtin);
+        // The installer stores canonical paths (on macOS the temp dir is a symlink).
+        let plugins_dir_canonical = std::fs::canonicalize(&plugins_dir).unwrap();
         assert!(pl
             .root_dir
             .as_ref()
-            .is_some_and(|p| p.starts_with(&plugins_dir)));
+            .is_some_and(|p| p.starts_with(&plugins_dir_canonical)));
 
         // Duplicate install without replace_existing returns AlreadyRegistered; with replace_existing updates cleanly.
         assert!(matches!(

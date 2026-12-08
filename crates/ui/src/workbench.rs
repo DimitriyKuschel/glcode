@@ -3727,9 +3727,24 @@ impl WorkbenchState {
 
     /// Workspace-relative path of `abs`, if it lives inside the workspace.
     pub fn rel_path_of(&self, abs: &Path) -> Option<String> {
-        abs.strip_prefix(&self.workspace_root)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
+        let rel = match abs.strip_prefix(&self.workspace_root) {
+            Ok(rel) => rel.to_path_buf(),
+            // The root is canonical; `abs` may be spelled through a symlink (macOS `/var` ->
+            // `/private/var`, a symlinked home or project directory, paths pasted from a file
+            // manager). Compare canonical forms; a path that no longer exists (the source of a
+            // finished move) is resolved through its parent directory.
+            Err(_) => {
+                let canonical = fs::canonicalize(abs).ok().or_else(|| {
+                    let name = abs.file_name()?;
+                    Some(fs::canonicalize(abs.parent()?).ok()?.join(name))
+                })?;
+                canonical
+                    .strip_prefix(&self.workspace_root)
+                    .ok()?
+                    .to_path_buf()
+            }
+        };
+        Some(rel.to_string_lossy().replace('\\', "/"))
     }
 
     fn name_error_message(&self, err: NameError) -> String {
@@ -5861,5 +5876,33 @@ mod transfer_job_tests {
         assert!(!dir.join("a.go").exists());
         assert!(wb.open_tabs.iter().any(|t| t.rel_path == "moved/a.go"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Paths spelled through a symlink (macOS `/var` -> `/private/var`, a symlinked home)
+    /// still map to workspace-relative paths, including a path that no longer exists.
+    #[cfg(unix)]
+    #[test]
+    fn rel_path_of_resolves_symlinked_spellings() {
+        let base = std::env::temp_dir().join(format!("glcode-relpath-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("real/src")).unwrap();
+        fs::write(base.join("real/src/a.go"), "package main\n").unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let db = WorkspaceStateDb::open_in_memory().unwrap();
+        let wb = WorkbenchState::open_workspace_with_state_db_progress(
+            &base.join("link"),
+            db,
+            |_| {},
+            false,
+        )
+        .unwrap();
+        let via_link = base.join("link/src/a.go");
+        assert_eq!(wb.rel_path_of(&via_link).as_deref(), Some("src/a.go"));
+        assert_eq!(
+            wb.rel_path_of(&base.join("link/src/gone.go")).as_deref(),
+            Some("src/gone.go")
+        );
+        assert_eq!(wb.rel_path_of(&base.join("elsewhere.go")), None);
+        let _ = fs::remove_dir_all(&base);
     }
 }

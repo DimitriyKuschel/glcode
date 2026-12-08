@@ -62,7 +62,7 @@ jobs:
       - name: Test headless workspace on macOS
         env:
           PKG_CONFIG_PATH: /opt/homebrew/opt/sqlite/lib/pkgconfig:/usr/local/opt/sqlite/lib/pkgconfig
-        run: cargo test --workspace --no-default-features
+        run: cargo test --workspace --no-default-features --no-fail-fast
 
   test-windows-portable-crates:
     name: Test (Windows Portable Crates)
