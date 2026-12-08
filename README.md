@@ -45,7 +45,7 @@ See **[docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md)** for per-OS dependen
 | Operating System | Desktop GUI (default build) | Headless / CLI (`--no-default-features`) | Notes |
 | --- | --- | --- | --- |
 | **Linux** (Wayland & X11) | Supported (primary) | Supported | Developed on `x86_64`; CI runs on `x86_64`. Requires GTK 3.24+ and SQLite development headers. |
-| **macOS** (Apple Silicon & Intel) | Expected to work with Homebrew GTK3; not tested in CI | Supported (tested in CI) | Install `gtk+3`, `pkg-config`, `sqlite` via Homebrew. |
+| **macOS** (Apple Silicon & Intel) | Expected to work with Homebrew GTK3; not tested in CI | Supported (tested in CI) | Install `gtk+3`, `librsvg`, `adwaita-icon-theme`, `pkg-config`, `sqlite` via Homebrew. |
 | **Windows 10 / 11 via WSL2 + WSLg** | Supported (recommended on Windows) | Supported | Build and run inside the Linux distribution. |
 | **Windows (native)** | Not yet | Not yet | The `glcode` binary does not build natively: the terminal needs a ConPTY backend. 13 of the 16 crates compile on Windows. |
 
@@ -72,8 +72,9 @@ See **[docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md)** for per-OS dependen
     ```
   - **macOS (Homebrew):**
     ```bash
-    brew install pkg-config sqlite gtk+3
+    brew install pkg-config sqlite gtk+3 librsvg adwaita-icon-theme
     ```
+    `librsvg` provides the SVG loader every GLCode icon needs, and `adwaita-icon-theme` the stock GTK icons used by dialogs. Homebrew's GTK3 pulls in neither; without them the UI shows no icons. `glcode doctor` checks for the SVG loader.
   - **Windows:** use **WSL2 (Ubuntu/Debian)** with the Linux commands above. On Windows 11, WSLg shows the GUI on your Windows desktop. See [Platform Support](docs/PLATFORM_SUPPORT.md#windows).
 
 > Building headless only (CI, servers, CLI tools without GTK3)? Only `pkg-config` and the SQLite development headers are needed — build with `--no-default-features`.

@@ -17,7 +17,7 @@ This guide documents how to build, install, run, and troubleshoot **GLCode** acr
 | Docker / Podman Engine API (`glcode-docker`) | **Supported** (Unix socket + CLI) | **Supported** (Docker Desktop / Colima / OrbStack socket + CLI) | **Supported** (WSL2 Docker integration) | Library compiles (CLI only; the socket client is Unix-only) |
 | Kubernetes context display (`glcode-k8s`; resources, Helm, Kustomize are library-only) | **Supported** | **Supported** | **Supported** | Library compiles |
 | Plugin manager (`glcode-plugin-host`; install, enable, disable) | **Supported** | **Supported** | **Supported** | Library compiles |
-| Process RSS Memory Telemetry | **Supported** (`/proc/self/status`) | Graceful `None` (no `/proc`) | **Supported** (`/proc/self/status`) | Graceful `None` |
+| Process RSS Memory Telemetry | **Supported** (`/proc/self/status`) | **Supported** (Mach `task_info`) | **Supported** (`/proc/self/status`) | Graceful `None` |
 
 ---
 
@@ -119,11 +119,12 @@ GLCode builds on macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`). The h
 3. Install required libraries via Homebrew:
    ```bash
    # Full desktop GUI + CLI
-   brew install pkg-config sqlite gtk+3
+   brew install pkg-config sqlite gtk+3 librsvg adwaita-icon-theme
 
    # Headless / CLI / Remote Host only
    brew install pkg-config sqlite
    ```
+   `librsvg` and `adwaita-icon-theme` are required for the GUI: Homebrew's `gtk+3` does not depend on them (Linux distributions install both with GTK). Without `librsvg`, gdk-pixbuf cannot decode SVG and no GLCode icon is drawn; without Adwaita, dialogs lack their stock icons.
 
 ### Environment Variables (Apple Silicon vs. Intel)
 
@@ -152,7 +153,7 @@ cargo build --release --no-default-features
 ### macOS Notes
 
 - **Container runtimes:** `glcode-docker` automatically probes Docker Desktop, **Colima** (`~/.colima/default/docker.sock`), **OrbStack** (`~/.orbstack/run/docker.sock`), and Podman Machine sockets.
-- **Process memory telemetry:** Linux's `/proc/self/status` does not exist on macOS; memory indicator queries cleanly return `None` without errors.
+- **Process memory telemetry:** read from the Mach kernel (`task_info` with `MACH_TASK_BASIC_INFO`): resident size, peak resident size, and virtual size. On Apple Silicon the virtual size includes the shared system region, so it is several hundred GB even for small processes; that matches Activity Monitor.
 - **Native macOS renderer roadmap:** See [ADR-0001](ADR/0001-architecture-and-ui-backend.md) for the planned GPUI renderer backend (`ui-gpui`), which will provide native Metal rendering on macOS without requiring Homebrew GTK3.
 - **Settings & Plugin directories:**
   - User config: `~/Library/Application Support/glcode/settings.toml`
@@ -231,6 +232,11 @@ Run **`glcode doctor [project_dir]`** at any time to audit which SDKs, LSP serve
 - Confirm the development headers package (not just the runtime library) is installed (`libgtk-3-dev` / `gtk3-devel` / `brew install gtk+3`, and `libsqlite3-dev` / `sqlite-devel` / `brew install sqlite`).
 - On macOS, export `PKG_CONFIG_PATH` as shown in the macOS section.
 - If you do not need the desktop GUI, build with `--no-default-features`.
+
+### The GUI shows no icons (macOS)
+
+- Run `glcode doctor`. If the **Desktop GUI** section reports `SVG icons [missing]`, run `brew install librsvg adwaita-icon-theme`. If it still reports missing, run `gdk-pixbuf-query-loaders --update-cache`.
+- GLCode also prints a one-time `gdk-pixbuf has no SVG loader` warning to stderr when it cannot draw an icon.
 
 ### GUI window fails to open over SSH or in a container
 

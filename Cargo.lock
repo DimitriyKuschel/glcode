@@ -634,6 +634,7 @@ dependencies = [
  "glcode-index",
  "globset",
  "hex",
+ "libc",
  "regex",
  "rusqlite",
  "serde",
