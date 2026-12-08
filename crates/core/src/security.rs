@@ -125,7 +125,8 @@ pub struct ProcessMemoryInfo {
     pub virtual_kb: u64,
 }
 
-/// Reads the current process memory footprint from the OS (`/proc/self/status` on Linux).
+/// Reads the current process memory footprint from the OS (`/proc/self/status` on Linux,
+/// Mach `task_info` on macOS). Returns `None` where the platform offers no source.
 pub fn current_process_memory() -> Option<ProcessMemoryInfo> {
     #[cfg(target_os = "linux")]
     {
@@ -148,10 +149,49 @@ pub fn current_process_memory() -> Option<ProcessMemoryInfo> {
         }
         (info.rss_kb > 0 || info.virtual_kb > 0).then_some(info)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_process_memory()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
+}
+
+/// macOS has no `/proc`: query the Mach kernel for this task's `MACH_TASK_BASIC_INFO`.
+#[cfg(target_os = "macos")]
+fn macos_process_memory() -> Option<ProcessMemoryInfo> {
+    // Declared locally: libc's binding is deprecated in favour of the `mach2` crate, and this is
+    // the only Mach symbol we need.
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::mach_task_basic_info>::zeroed();
+    let mut count = (std::mem::size_of::<libc::mach_task_basic_info>()
+        / std::mem::size_of::<libc::natural_t>())
+        as libc::mach_msg_type_number_t;
+    // SAFETY: `info` is a zeroed buffer of exactly `count` natural_t words, which is what
+    // `task_info(MACH_TASK_BASIC_INFO)` writes into; `mach_task_self_` is the current task port.
+    let kr = unsafe {
+        libc::task_info(
+            mach_task_self_,
+            libc::MACH_TASK_BASIC_INFO,
+            info.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+    if kr != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: the kernel filled the struct on KERN_SUCCESS (and it was zero-initialised anyway).
+    let info = unsafe { info.assume_init() };
+    let mem = ProcessMemoryInfo {
+        rss_kb: info.resident_size / 1024,
+        peak_rss_kb: info.resident_size_max / 1024,
+        virtual_kb: info.virtual_size / 1024,
+    };
+    (mem.rss_kb > 0 || mem.virtual_kb > 0).then_some(mem)
 }
 
 /// Formats a KiB memory value into a concise human-readable string (e.g. `"68.4 MB"` or `"1.12 GB"`).
@@ -274,10 +314,12 @@ mod tests {
         assert_eq!(format_memory_kb(1_572_864), "1.50 GB");
         assert_eq!(format_duration_ms(345.0), "345 ms");
         assert_eq!(format_duration_ms(1450.0), "1.45 s");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let mem = current_process_memory().expect("linux /proc/self/status");
+            let mem = current_process_memory().expect("process memory must be reported");
             assert!(mem.rss_kb > 0);
+            assert!(mem.peak_rss_kb >= mem.rss_kb);
+            assert!(mem.virtual_kb >= mem.rss_kb);
         }
     }
 

@@ -80,6 +80,7 @@ use crate::icons::IconId;
 use crate::layout::SplitOrientation;
 use crate::workbench::WorkbenchState;
 
+pub use assets::svg_icons_supported;
 use assets::{icon_image, set_icon};
 use style::{add_class, apply_theme_css, file_type_color, set_class, Rgb};
 
@@ -4224,8 +4225,8 @@ impl App {
     }
 
     fn show_startup_load_summary(self: &Rc<Self>) {
-        let mem = current_process_memory().unwrap_or_default();
-        let mem_str = format_memory_kb(mem.rss_kb);
+        let mem = current_process_memory();
+        let mem_str = fmt_mem(mem.map(|m| m.rss_kb));
         let (summary, tooltip) = {
             let wb = self.state.borrow();
             let time_str = format_duration_ms(wb.startup_load_ms);
@@ -4264,10 +4265,10 @@ impl App {
     }
 
     fn refresh_memory_indicator(&self) {
-        let mem = current_process_memory().unwrap_or_default();
-        let rss = format_memory_kb(mem.rss_kb);
-        let peak = format_memory_kb(mem.peak_rss_kb);
-        let virt = format_memory_kb(mem.virtual_kb);
+        let mem = current_process_memory();
+        let rss = fmt_mem(mem.map(|m| m.rss_kb));
+        let peak = fmt_mem(mem.map(|m| m.peak_rss_kb));
+        let virt = fmt_mem(mem.map(|m| m.virtual_kb));
         let (mem_badge, tabs_str, index_str, load_str) = {
             let wb = self.state.borrow();
             let badge = wb.l10n.t_args("status-memory", &[("mem", &rss)]);
@@ -5269,6 +5270,12 @@ fn handle_global_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
     }
 
     glib::Propagation::Proceed
+}
+
+/// Formats a memory reading, or an em dash when the platform reports none (rather than a
+/// misleading "0.0 MB").
+fn fmt_mem(kb: Option<u64>) -> String {
+    kb.map_or_else(|| "\u{2014}".to_string(), format_memory_kb)
 }
 
 #[cfg(test)]

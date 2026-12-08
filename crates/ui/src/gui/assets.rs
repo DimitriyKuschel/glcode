@@ -35,8 +35,31 @@ fn render_pixbuf(icon: IconId, color: &str, px: i32) -> Option<gdk_pixbuf::Pixbu
     Some(pb)
 }
 
+/// Whether gdk-pixbuf can decode SVG. Every GLCode icon is an SVG, so without the loader
+/// (shipped by `librsvg`) the UI renders no icons at all.
+pub fn svg_icons_supported() -> bool {
+    gdk_pixbuf::Pixbuf::formats()
+        .iter()
+        .any(|f| f.name().is_some_and(|n| n.as_str() == "svg"))
+}
+
+/// Prints a one-time hint when the SVG loader is missing instead of failing silently.
+fn warn_missing_svg_loader() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "glcode: gdk-pixbuf has no SVG loader, so icons cannot be drawn. \
+             Install librsvg (macOS: `brew install librsvg`; Debian/Ubuntu: `librsvg2-common`) \
+             and run `glcode doctor` to verify."
+        );
+    });
+}
+
 fn rasterize_svg(svg: &str, px: i32) -> Option<gdk_pixbuf::Pixbuf> {
-    let loader = gdk_pixbuf::PixbufLoader::with_type("svg").ok()?;
+    let Ok(loader) = gdk_pixbuf::PixbufLoader::with_type("svg") else {
+        warn_missing_svg_loader();
+        return None;
+    };
     loader.set_size(px, px);
     loader.write(svg.as_bytes()).ok()?;
     loader.close().ok()?;

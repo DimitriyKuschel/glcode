@@ -19,3 +19,6 @@ rusqlite.workspace = true
 flate2.workspace = true
 shlex.workspace = true
 glcode-index.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

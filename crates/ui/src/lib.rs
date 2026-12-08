@@ -26,7 +26,7 @@ pub use workbench::{
 };
 
 #[cfg(feature = "gui")]
-pub use gui::{launch_desktop_ide, launch_welcome_or_ide};
+pub use gui::{launch_desktop_ide, launch_welcome_or_ide, svg_icons_supported};
 
 #[cfg(test)]
 mod tests {
@@ -991,9 +991,9 @@ mod tests {
             );
         }
         assert!(wb.startup_load_ms >= 0.0);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let mem = current_process_memory().expect("Linux /proc/self/status must report memory");
+            let mem = current_process_memory().expect("the OS must report process memory");
             assert!(mem.rss_kb > 0);
         }
 
