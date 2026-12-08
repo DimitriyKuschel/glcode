@@ -1035,6 +1035,18 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
             sdk.version.as_deref().unwrap_or("-")
         );
     }
+    #[cfg(feature = "gui")]
+    {
+        println!("\n=== Desktop GUI ===");
+        if glcode_ui::svg_icons_supported() {
+            println!("  {:<15} [OK]", "SVG icons");
+        } else {
+            println!(
+                "  {:<15} [missing]  install librsvg (macOS: brew install librsvg adwaita-icon-theme)",
+                "SVG icons"
+            );
+        }
+    }
     println!("\n=== AI CLI Harnesses ===");
     for h in detect_ai_harnesses() {
         println!(
