@@ -58,6 +58,8 @@ fn init_temp_repo(prefix: &str) -> (TempDir, GitRepo) {
         .unwrap();
     repo.run_git(&["config", "commit.gpgsign", "false"])
         .unwrap();
+    // Git for Windows converts LF to CRLF on checkout by default; tests compare exact bytes.
+    repo.run_git(&["config", "core.autocrlf", "false"]).unwrap();
     (dir, repo)
 }
 
@@ -698,13 +700,18 @@ fn non_ascii_and_spaced_paths_survive_status_diff_and_renames() {
     repo.run_git(&["add", "-A"]).unwrap();
     repo.run_git(&["commit", "-m", "add"]).unwrap();
     fs::write(repo.root().join(name), "package a\n// more\n").unwrap();
-    repo.run_git(&["mv", "докs/мой файл.go", "докs/a => b.go"])
-        .unwrap();
+    // ` => ` is how git abbreviates renames; Windows file names cannot contain `>`.
+    let target = if cfg!(windows) {
+        "докs/a = b.go"
+    } else {
+        "докs/a => b.go"
+    };
+    repo.run_git(&["mv", "докs/мой файл.go", target]).unwrap();
     repo.run_git(&["commit", "-am", "rename"]).unwrap();
 
     let files = repo.diff_refs("HEAD~1", Some("HEAD"), None).unwrap();
     assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(files[0].path, "докs/a => b.go");
+    assert_eq!(files[0].path, target);
     assert_eq!(files[0].orig_path.as_deref(), Some(name));
     assert_eq!(files[0].additions, Some(1));
     let st = repo.status().unwrap();

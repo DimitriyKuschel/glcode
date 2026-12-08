@@ -9,7 +9,8 @@
 //! profile without touching the user's real files.
 
 use std::env;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 fn non_empty_env(name: &str) -> Option<PathBuf> {
     env::var_os(name)
@@ -44,4 +45,60 @@ pub fn config_file(name: &str) -> Option<PathBuf> {
 /// Path of a file inside [`data_dir`].
 pub fn data_file(name: &str) -> Option<PathBuf> {
     data_dir().map(|d| d.join(name))
+}
+
+/// `fs::canonicalize` without the Windows verbatim prefix (`\\?\C:\...`).
+///
+/// External tools such as `git` (MSYS) cannot open verbatim paths, so a repository root or a
+/// file under it passed to them as an argument must use the plain `C:\...` form. On other
+/// platforms this is exactly `fs::canonicalize`.
+pub fn canonicalize_plain(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_verbatim_prefix)
+}
+
+/// Turns `\\?\C:\dir` into `C:\dir` and `\\?\UNC\server\share` into `\\server\share`;
+/// other paths, and paths too long for the plain form (MAX_PATH), are returned unchanged.
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    let plain = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s
+        .strip_prefix(r"\\?\")
+        .filter(|r| r.len() >= 3 && r.as_bytes()[1] == b':' && r.as_bytes()[2] == b'\\')
+    {
+        rest.to_string()
+    } else {
+        return path;
+    };
+    if plain.len() < 260 {
+        PathBuf::from(plain)
+    } else {
+        path
+    }
+}
+
+#[cfg(test)]
+mod verbatim_tests {
+    use super::*;
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_only() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\a\repo")),
+            PathBuf::from(r"C:\Users\a\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\x")),
+            PathBuf::from(r"\\srv\share\x")
+        );
+        // Devices and non-drive verbatim paths stay as they are.
+        let dev = PathBuf::from(r"\\?\Volume{1}\x");
+        assert_eq!(strip_verbatim_prefix(dev.clone()), dev);
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/home/u/repo")),
+            PathBuf::from("/home/u/repo")
+        );
+    }
 }

@@ -210,7 +210,7 @@ pub fn compute_extended_selection(src: &str, cur: Range<usize>) -> Range<usize> 
     // 3. Inside / including enclosing quotes (`"..."`, `'...'`, `` `...` ``)
     let line_start = src[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let line_end = src[end..].find('\n').map(|i| end + i).unwrap_or(len);
-    for q in [b'"', b'\'', b'`'] {
+    for q in *b"\"'`" {
         if let (Some(lq), Some(rq)) = (
             bytes[line_start..start]
                 .iter()

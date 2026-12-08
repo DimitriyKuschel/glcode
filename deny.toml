@@ -5,9 +5,22 @@
 all-features = true
 
 [advisories]
-# Known vulnerabilities always fail the check.
+# Known vulnerabilities always fail the check, except the reviewed entries below.
 unmaintained = "workspace"
 yanked = "warn"
+ignore = [
+    # Only affects `libsqlite3-sys` built with the `bundled` feature. GLCode links the system
+    # SQLite library (no `bundled` feature anywhere in the workspace), so the fix comes from
+    # the OS package.
+    { id = "RUSTSEC-2026-0459", reason = "system SQLite is linked, the bundled copy is not built" },
+    # `glib` 0.18 is the last release of the GTK3 bindings; GLCode never iterates
+    # `glib::VariantStrIter`. Resolved by the planned move off GTK3 (see ADR-0001).
+    { id = "RUSTSEC-2024-0429", reason = "GTK3 bindings end at glib 0.18; VariantStrIter is not used" },
+    # Unmaintained, no safe upgrade published; used only for the RPC wire format
+    # (`glcode-remote`) and timestamps. Replacements are tracked as follow-up work.
+    { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained, no safe upgrade; RPC framing only" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no safe upgrade; timestamps only" },
+]
 
 [licenses]
 confidence-threshold = 0.8

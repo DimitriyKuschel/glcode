@@ -2231,7 +2231,7 @@ impl SemanticTokenOverlay {
         let mut cur_line = 0usize;
         let mut cur_char = 0usize;
 
-        for chunk in data.chunks_exact(5) {
+        for chunk in data.as_chunks::<5>().0 {
             let delta_line = chunk[0] as usize;
             let delta_start = chunk[1] as usize;
             let length = chunk[2] as usize;

@@ -289,7 +289,10 @@ impl GitRepo {
         } else {
             p
         };
-        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // Plain form on Windows: the root is passed to `git` in arguments (rebase scripts,
+        // worktree paths), and git cannot open `\\?\C:\...` verbatim paths.
+        let canonical =
+            glcode_common::paths::canonicalize_plain(dir).unwrap_or_else(|_| dir.to_path_buf());
         let mut cur: Option<&Path> = Some(&canonical);
         while let Some(c) = cur {
             let dot_git = c.join(".git");

@@ -121,9 +121,9 @@ fn decode_utf8(bytes: &[u8], encoding: TextEncoding) -> DecodedText {
 
 fn decode_utf16(bytes: &[u8], encoding: TextEncoding) -> DecodedText {
     let mut lossy = !bytes.len().is_multiple_of(2);
-    let units = bytes.chunks_exact(2).map(|c| match encoding {
-        TextEncoding::Utf16Be => u16::from_be_bytes([c[0], c[1]]),
-        _ => u16::from_le_bytes([c[0], c[1]]),
+    let units = bytes.as_chunks::<2>().0.iter().map(|&pair| match encoding {
+        TextEncoding::Utf16Be => u16::from_be_bytes(pair),
+        _ => u16::from_le_bytes(pair),
     });
     let mut text = String::with_capacity(bytes.len() / 2);
     for r in char::decode_utf16(units) {
