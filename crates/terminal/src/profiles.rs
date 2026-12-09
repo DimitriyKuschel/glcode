@@ -214,6 +214,36 @@ pub fn detect_shell_profiles() -> Vec<ShellProfile> {
         }
     }
 
+    #[cfg(windows)]
+    {
+        let windows_shells: &[(&str, &str, &[&str])] = &[
+            ("PowerShell 7", "pwsh", &["-NoLogo"]),
+            ("Windows PowerShell", "powershell", &["-NoLogo"]),
+            ("Command Prompt", "cmd", &[]),
+        ];
+        let mut native = Vec::new();
+        for (name, bin, args) in windows_shells {
+            if let Some(program) = find_in_path(bin) {
+                native.push(ShellProfile::local(
+                    ShellKind::Sh,
+                    *name,
+                    program.to_string_lossy().into_owned(),
+                    args.iter().map(|a| a.to_string()).collect(),
+                ));
+            }
+        }
+        if native.is_empty() {
+            native.push(ShellProfile::local(
+                ShellKind::Sh,
+                "Command Prompt",
+                env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string()),
+                Vec::new(),
+            ));
+        }
+        native.extend(profiles);
+        profiles = native;
+    }
+
     if let Some(ref user_shell) = default_shell {
         if let Some(pos) = profiles.iter().position(|p| p.program == *user_shell) {
             let preferred = profiles.remove(pos);
