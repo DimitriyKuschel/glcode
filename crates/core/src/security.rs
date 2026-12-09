@@ -126,7 +126,7 @@ pub struct ProcessMemoryInfo {
 }
 
 /// Reads the current process memory footprint from the OS (`/proc/self/status` on Linux,
-/// Mach `task_info` on macOS). Returns `None` where the platform offers no source.
+/// Mach `task_info` on macOS, `GetProcessMemoryInfo` on Windows). Returns `None` where the platform offers no source.
 pub fn current_process_memory() -> Option<ProcessMemoryInfo> {
     #[cfg(target_os = "linux")]
     {
@@ -153,10 +153,45 @@ pub fn current_process_memory() -> Option<ProcessMemoryInfo> {
     {
         macos_process_memory()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_process_memory()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
+}
+
+/// Windows: `GetProcessMemoryInfo` working set (RSS), peak working set, and private commit
+/// charge (reported as the virtual size, like Task Manager's "Commit size").
+#[cfg(windows)]
+fn windows_process_memory() -> Option<ProcessMemoryInfo> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: `counters` is a properly sized, writable PROCESS_MEMORY_COUNTERS_EX whose `cb`
+    // field is set; the pseudo handle from `GetCurrentProcess` needs no closing.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mem = ProcessMemoryInfo {
+        rss_kb: (counters.WorkingSetSize / 1024) as u64,
+        peak_rss_kb: (counters.PeakWorkingSetSize / 1024) as u64,
+        virtual_kb: (counters.PrivateUsage / 1024) as u64,
+    };
+    (mem.rss_kb > 0 || mem.virtual_kb > 0).then_some(mem)
 }
 
 /// macOS has no `/proc`: query the Mach kernel for this task's `MACH_TASK_BASIC_INFO`.
