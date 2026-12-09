@@ -27,7 +27,3 @@ glcode-k8s.workspace = true
 glcode-plugin-host.workspace = true
 glcode-remote.workspace = true
 glcode-ui.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-# Windows has no system libsqlite3: compile SQLite into the binary.
-rusqlite = { workspace = true, features = ["bundled"] }

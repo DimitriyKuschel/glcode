@@ -13,3 +13,7 @@ serde_json.workspace = true
 rusqlite.workspace = true
 regex.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Windows has no system libsqlite3: compile SQLite into the binary.
+rusqlite = { workspace = true, features = ["bundled"] }

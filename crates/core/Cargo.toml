@@ -24,4 +24,6 @@ glcode-index.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# Windows has no system libsqlite3: compile SQLite into the binary.
+rusqlite = { workspace = true, features = ["bundled"] }
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
