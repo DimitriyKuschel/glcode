@@ -174,7 +174,8 @@ impl ShellProfile {
     }
 }
 
-/// Detects locally installed POSIX shells (`bash`, `zsh`, `fish`, `sh`), prioritizing `$SHELL`.
+/// Detects locally installed shells, prioritizing `$SHELL`: POSIX shells (`bash`, `zsh`, `fish`,
+/// `sh`) everywhere, and on Windows also `pwsh`, `powershell` and `cmd`, listed first.
 pub fn detect_shell_profiles() -> Vec<ShellProfile> {
     let candidates: &[(&str, ShellKind, &[&str])] = &[
         ("Bash", ShellKind::Bash, &["/bin/bash", "/usr/bin/bash"]),
@@ -198,11 +199,19 @@ pub fn detect_shell_profiles() -> Vec<ShellProfile> {
             ShellKind::Sh => "sh",
             _ => continue,
         };
+        // Absolute POSIX paths mean nothing on Windows (`/bin/bash` would resolve against the
+        // current drive), so there only `PATH` is searched.
+        #[cfg(unix)]
         let found = paths
             .iter()
             .map(PathBuf::from)
             .find(|p| p.is_file())
             .or_else(|| find_in_path(bin_name));
+        #[cfg(not(unix))]
+        let found = {
+            let _ = paths;
+            find_in_path(bin_name)
+        };
 
         if let Some(program) = found {
             profiles.push(ShellProfile::local(
@@ -212,6 +221,39 @@ pub fn detect_shell_profiles() -> Vec<ShellProfile> {
                 Vec::new(),
             ));
         }
+    }
+
+    #[cfg(windows)]
+    {
+        let windows_shells: &[(&str, &str, &[&str])] = &[
+            ("PowerShell 7", "pwsh", &["-NoLogo"]),
+            ("Windows PowerShell", "powershell", &["-NoLogo"]),
+            ("Command Prompt", "cmd", &[]),
+        ];
+        let mut native = Vec::new();
+        for (name, bin, args) in windows_shells {
+            if let Some(program) = find_in_path(bin) {
+                native.push(ShellProfile::local(
+                    ShellKind::Sh,
+                    *name,
+                    program.to_string_lossy().into_owned(),
+                    args.iter().map(|a| a.to_string()).collect(),
+                ));
+            }
+        }
+        if native.is_empty() {
+            native.push(ShellProfile::local(
+                ShellKind::Sh,
+                "Command Prompt",
+                env::var("ComSpec")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "cmd.exe".to_string()),
+                Vec::new(),
+            ));
+        }
+        native.extend(profiles);
+        profiles = native;
     }
 
     if let Some(ref user_shell) = default_shell {

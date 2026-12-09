@@ -117,16 +117,17 @@ impl PerfMonitor {
 /// Snapshot of the current IDE process's OS memory footprint (in KiB).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessMemoryInfo {
-    /// Resident Set Size (`VmRSS` on Linux) in KiB.
+    /// Resident Set Size (`VmRSS` on Linux, working set on Windows) in KiB.
     pub rss_kb: u64,
-    /// Peak Resident Set Size (`VmHWM` on Linux) in KiB.
+    /// Peak Resident Set Size (`VmHWM` on Linux, peak working set on Windows) in KiB.
     pub peak_rss_kb: u64,
-    /// Virtual memory size (`VmSize` on Linux) in KiB.
+    /// Virtual memory size (`VmSize` on Linux) in KiB. On Windows this is the private commit
+    /// charge (`PrivateUsage`, Task Manager's "Commit size"), which can be smaller than `rss_kb`.
     pub virtual_kb: u64,
 }
 
 /// Reads the current process memory footprint from the OS (`/proc/self/status` on Linux,
-/// Mach `task_info` on macOS). Returns `None` where the platform offers no source.
+/// Mach `task_info` on macOS, `GetProcessMemoryInfo` on Windows). Returns `None` where the platform offers no source.
 pub fn current_process_memory() -> Option<ProcessMemoryInfo> {
     #[cfg(target_os = "linux")]
     {
@@ -153,10 +154,47 @@ pub fn current_process_memory() -> Option<ProcessMemoryInfo> {
     {
         macos_process_memory()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_process_memory()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
+}
+
+/// Windows: `GetProcessMemoryInfo` working set (RSS), peak working set, and private commit
+/// charge (reported as the virtual size, like Task Manager's "Commit size").
+#[cfg(windows)]
+fn windows_process_memory() -> Option<ProcessMemoryInfo> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: PROCESS_MEMORY_COUNTERS_EX is a plain C struct of integers, for which all-zero
+    // bytes are a valid value.
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: `counters` is a properly sized, writable PROCESS_MEMORY_COUNTERS_EX whose `cb`
+    // field is set; the pseudo handle from `GetCurrentProcess` needs no closing.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mem = ProcessMemoryInfo {
+        rss_kb: (counters.WorkingSetSize / 1024) as u64,
+        peak_rss_kb: (counters.PeakWorkingSetSize / 1024) as u64,
+        virtual_kb: (counters.PrivateUsage / 1024) as u64,
+    };
+    (mem.rss_kb > 0 || mem.virtual_kb > 0).then_some(mem)
 }
 
 /// macOS has no `/proc`: query the Mach kernel for this task's `MACH_TASK_BASIC_INFO`.
@@ -314,11 +352,16 @@ mod tests {
         assert_eq!(format_memory_kb(1_572_864), "1.50 GB");
         assert_eq!(format_duration_ms(345.0), "345 ms");
         assert_eq!(format_duration_ms(1450.0), "1.45 s");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let mem = current_process_memory().expect("process memory must be reported");
             assert!(mem.rss_kb > 0);
             assert!(mem.peak_rss_kb >= mem.rss_kb);
+            // On Windows `virtual_kb` is the private commit charge, which excludes shared DLL
+            // pages and is often smaller than the working set.
+            #[cfg(windows)]
+            assert!(mem.virtual_kb > 0);
+            #[cfg(not(windows))]
             assert!(mem.virtual_kb >= mem.rss_kb);
         }
     }
