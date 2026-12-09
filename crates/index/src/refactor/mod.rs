@@ -12,6 +12,7 @@
 //! - PHP: PSR-4 classes (`namespace`, declaration, `use`, qualified names, short-name usages)
 //!   and `require __DIR__ . '/…'` paths.
 
+mod boolean_operand;
 pub mod code_actions;
 #[cfg(test)]
 mod code_actions_tests;

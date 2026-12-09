@@ -28,6 +28,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::boolean_operand::{
+    boolean_operand_span, existing_negation, is_code_at, python_not_fits,
+};
 use super::imports::{build_code_mask, format_code_edit, optimize_imports_edit};
 use super::{ProjectSnapshot, ReferenceEdit, ReferenceKind};
 use crate::symbols::Language;
@@ -241,7 +244,7 @@ pub struct ChangeSignatureSpec {
 // Non-ASCII bytes count as identifier characters: Go, Rust, JS/TS, Python, Java and PHP all
 // allow Unicode letters in identifiers (`naïve`, `имя`), and treating them as separators would
 // make Rename operate on a fragment of the name (and slice inside a character).
-fn is_ident_byte(b: u8, lang: Language) -> bool {
+pub(super) fn is_ident_byte(b: u8, lang: Language) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80 || (lang == Language::Php && b == b'$')
 }
 
@@ -4083,7 +4086,8 @@ pub fn plan_copy_file_or_class(
 // ========================================================================================
 
 /// Inverts the boolean construct *at the caret*: a `true`/`false` literal, a comparison
-/// operator (`==` ↔ `!=`, `<` ↔ `>=`, ...), or a boolean expression identifier (`x` ↔ `!x`).
+/// operator (`==` ↔ `!=`, `<` ↔ `>=`, ...), or the operand the identifier at the caret belongs
+/// to (`cfg.enabled` ↔ `!cfg.enabled`).
 /// `&&`/`||` are not flipped on their own: that is not an inversion without negating both
 /// operands (De Morgan), so no action is offered there.
 pub fn plan_invert_boolean(content: &str, rel_path: &str, offset: usize) -> Option<RefactorPlan> {
@@ -4100,9 +4104,12 @@ pub fn plan_invert_boolean(content: &str, rel_path: &str, offset: usize) -> Opti
     let line = &content[ls..le];
     let mask = build_code_mask(content, lang);
 
+    // Words in strings and comments are not code to negate.
+    let code_ident = identifier_at(content, pos, lang).filter(|&(_, s, _)| is_code_at(&mask, s));
+
     // Boolean literal: the whole identifier at the caret must be the literal (`isTrueValue`
     // contains "True" but is not a literal).
-    if let Some((word, s, e)) = identifier_at(content, pos, lang) {
+    if let Some((word, s, e)) = code_ident.clone() {
         let swapped = match word.as_str() {
             "true" => Some("false"),
             "false" => Some("true"),
@@ -4161,62 +4168,71 @@ pub fn plan_invert_boolean(content: &str, rel_path: &str, offset: usize) -> Opti
         }
     }
 
-    // Negate boolean identifier under caret (`!x` <-> `x`, Python `not x` <-> `x`).
-    let (ident, s, e) = identifier_at(content, pos, lang)?;
-    if lang == Language::Python {
-        if s >= 4 && &content[s - 4..s] == "not " {
-            return Some(RefactorPlan {
-                title: format!("Invert Boolean 'not {ident}'"),
-                edits: vec![make_edit(
-                    rel_path,
-                    content,
-                    s - 4,
-                    e,
-                    ident,
-                    ReferenceKind::Usage,
-                )],
-                ..Default::default()
-            });
+    // Negate the operand the identifier under the caret belongs to (`x` <-> `!x`, Python
+    // `x` <-> `not x`): the whole `cfg.enabled`, never just `enabled` (issue #19).
+    let (_, s, e) = code_ident?;
+    let (start, end) = boolean_operand_span(content, &mask, s, e, lang)?;
+    let b = content.as_bytes();
+
+    // Already negated (`!x.ok`, `!(x.ok)`, `not x.ok`): drop the negation.
+    if let Some((neg, gs, ge)) = existing_negation(b, &mask, start, end, lang) {
+        return Some(RefactorPlan {
+            title: format!("Invert Boolean '{}'", operand_label(&content[neg..ge])),
+            edits: vec![make_edit(
+                rel_path,
+                content,
+                neg,
+                ge,
+                content[gs..ge].to_string(),
+                ReferenceKind::Usage,
+            )],
+            ..Default::default()
+        });
+    }
+
+    let text = &content[start..end];
+    let new_text = if lang != Language::Python {
+        format!("!{text}")
+    } else {
+        // `not` binds looser than comparisons and arithmetic: `not a.b == c` would negate
+        // the comparison and `c == not a.b` does not parse.
+        let negated = if python_not_fits(b, &mask, start, end, lang) {
+            format!("not {text}")
+        } else {
+            format!("(not {text})")
+        };
+        // `if(x).ok` -> `if not (x).ok`, not `ifnot (x).ok`.
+        let glued = start > 0 && is_ident_byte(b[start - 1], lang);
+        if glued {
+            format!(" {negated}")
+        } else {
+            negated
         }
-        return Some(RefactorPlan {
-            title: format!("Invert Boolean '{ident}'"),
-            edits: vec![make_edit(
-                rel_path,
-                content,
-                s,
-                e,
-                format!("not {ident}"),
-                ReferenceKind::Usage,
-            )],
-            ..Default::default()
-        });
-    }
-    if s > 0 && content.as_bytes()[s - 1] == b'!' {
-        return Some(RefactorPlan {
-            title: format!("Invert Boolean '!{ident}'"),
-            edits: vec![make_edit(
-                rel_path,
-                content,
-                s - 1,
-                e,
-                ident,
-                ReferenceKind::Usage,
-            )],
-            ..Default::default()
-        });
-    }
+    };
     Some(RefactorPlan {
-        title: format!("Invert Boolean '{ident}'"),
+        title: format!("Invert Boolean '{}'", operand_label(text)),
         edits: vec![make_edit(
             rel_path,
             content,
-            s,
-            e,
-            format!("!{ident}"),
+            start,
+            end,
+            new_text,
             ReferenceKind::Usage,
         )],
         ..Default::default()
     })
+}
+
+/// The operand as shown in the action title: whitespace collapsed, long chains shortened.
+fn operand_label(text: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= MAX_CHARS {
+        return compact;
+    }
+    let mut short: String = compact.chars().take(MAX_CHARS - 1).collect();
+    short.push('…');
+    short
 }
 
 pub fn plan_introduce_parameter_object(

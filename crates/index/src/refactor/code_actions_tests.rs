@@ -450,3 +450,440 @@ fn invert_boolean_acts_on_the_construct_at_the_caret() {
     let plan = plan_invert_boolean(src, "a.go", src.find("True").unwrap()).unwrap();
     assert_eq!(plan.edits[0].new_text, "!isTrueValue");
 }
+
+/// Runs Invert Boolean at the `‸` marker and returns the edited text (`None`: no action).
+fn invert_at(rel_path: &str, marked: &str) -> Option<String> {
+    let caret = marked.find('‸').expect("caret marker");
+    let src = marked.replace('‸', "");
+    let plan = plan_invert_boolean(&src, rel_path, caret)?;
+    let files = BTreeMap::from([(rel_path.to_string(), src)]);
+    Some(apply(&files, &plan).remove(rel_path).unwrap())
+}
+
+#[test]
+fn invert_boolean_negates_the_whole_operand() {
+    let cases = [
+        // Issue #19: the selector, not the field name alone.
+        ("a.go", "if cfg.en‸abled {", "if !cfg.enabled {"),
+        ("a.go", "if c‸fg.enabled {", "if !cfg.enabled {"),
+        ("a.go", "if !cfg.en‸abled {", "if cfg.enabled {"),
+        (
+            "a.go",
+            "ok := items[i].Va‸lid() && x",
+            "ok := !items[i].Valid() && x",
+        ),
+        ("a.go", "if load(p).Re‸ady {", "if !load(p).Ready {"),
+        ("a.go", "if *opts.ver‸bose {", "if !*opts.verbose {"),
+        ("a.go", "if a.\n\t‸b {", "if !a.\n\tb {"),
+        // A product is not a dereference.
+        ("a.go", "x := n * cfg.Sc‸ale", "x := n * !cfg.Scale"),
+        (
+            "a.rs",
+            "if self.items.is_em‸pty() {",
+            "if !self.items.is_empty() {",
+        ),
+        (
+            "a.rs",
+            "if !self.items.is_em‸pty() {",
+            "if self.items.is_empty() {",
+        ),
+        ("a.rs", "if *self.fl‸ag {", "if !*self.flag {"),
+        (
+            "a.rs",
+            "let e = it.collect::<Vec<_>>().is_em‸pty();",
+            "let e = !it.collect::<Vec<_>>().is_empty();",
+        ),
+        (
+            "a.rs",
+            "let e = Vec::<u8>::new().is_em‸pty();",
+            "let e = !Vec::<u8>::new().is_empty();",
+        ),
+        (
+            "a.rs",
+            "let e = foo\n    .bar()? // why\n    .is_em‸pty();",
+            "let e = !foo\n    .bar()? // why\n    .is_empty();",
+        ),
+        ("a.rs", "if Mode::On‸ {", "if !Mode::On {"),
+        ("a.rs", "if \"ab\".is_em‸pty() {", "if !\"ab\".is_empty() {"),
+        // A macro's argument list is not a redundant group around a negation.
+        ("a.rs", "assert!(cfg.o‸k);", "assert!(!cfg.ok);"),
+        ("a.rs", "if matc‸hes!(x, A) {", "if !matches!(x, A) {"),
+        (
+            "a.ts",
+            "if (this.state.load‸ing) {",
+            "if (!this.state.loading) {",
+        ),
+        ("a.ts", "if (a?.b.‸c) {", "if (!a?.b.c) {"),
+        ("a.ts", "if (a!.‸b) {", "if (!a!.b) {"),
+        ("a.ts", "if (this.#rea‸dy) {", "if (!this.#ready) {"),
+        ("a.ts", "if (!(cfg.ena‸bled)) {", "if ((cfg.enabled)) {"),
+        (
+            "a.ts",
+            "if (await api.isRe‸ady()) {",
+            "if (!await api.isReady()) {",
+        ),
+        ("a.js", "if (new Foo().o‸k) {", "if (!new Foo().ok) {"),
+        ("a.js", "f(a.‸b, c)", "f(!a.b, c)"),
+        ("a.php", "if ($this->ena‸bled) {", "if (!$this->enabled) {"),
+        ("a.php", "if (!$this->ena‸bled) {", "if ($this->enabled) {"),
+        ("a.php", "if (Config::$de‸bug) {", "if (!Config::$debug) {"),
+        ("a.php", "if ($a?->b->‸c) {", "if (!$a?->b->c) {"),
+        ("a.py", "if self.ena‸bled:", "if not self.enabled:"),
+        ("a.py", "if not self.ena‸bled:", "if self.enabled:"),
+        ("a.py", "if not(self.ena‸bled):", "if (self.enabled):"),
+        ("a.py", "return a.b‸ and c", "return not a.b and c"),
+        ("a.py", "f(x.o‸k, y)", "f(not x.ok, y)"),
+        // `not` binds looser than a comparison and cannot be its operand.
+        ("a.py", "r = a.b‸ == c", "r = (not a.b) == c"),
+        ("a.py", "r = c == a.b‸", "r = c == (not a.b)"),
+        ("a.py", "r = x is not a.b‸", "r = x is not (not a.b)"),
+        (
+            "a.py",
+            "if await svc.rea‸dy():",
+            "if not await svc.ready():",
+        ),
+        // PHP `.` concatenates; namespace paths belong to the name.
+        (
+            "a.php",
+            "return $p . $this->en‸abled;",
+            "return $p . !$this->enabled;",
+        ),
+        (
+            "a.php",
+            "if (App\\Config::$de‸bug) {",
+            "if (!App\\Config::$debug) {",
+        ),
+        (
+            "a.php",
+            "if (\\in_ar‸ray($x, $a)) {",
+            "if (!\\in_array($x, $a)) {",
+        ),
+        // Comparisons are not generic argument lists, nor a ternary a postfix `?`.
+        (
+            "a.go",
+            "if a<b && c>(cfg).en‸abled {",
+            "if a<b && c>!(cfg).enabled {",
+        ),
+        (
+            "a.ts",
+            "x = cond?(obj).o‸k:false;",
+            "x = cond?!(obj).ok:false;",
+        ),
+        (
+            "a.rs",
+            "let e = it.collect::<Vec<(u8, u8)>>().is_em‸pty();",
+            "let e = !it.collect::<Vec<(u8, u8)>>().is_empty();",
+        ),
+        (
+            "a.ts",
+            "if (get<string | null>().o‸k) {",
+            "if (!get<string | null>().ok) {",
+        ),
+        (
+            "a.java",
+            "if (new ArrayList<java.lang.String>().isEm‸pty()) {",
+            "if (!new ArrayList<java.lang.String>().isEmpty()) {",
+        ),
+        (
+            "a.java",
+            "if (outer.new Inner().isVa‸lid()) {",
+            "if (!outer.new Inner().isValid()) {",
+        ),
+        ("a.go", "if <-cfg.do‸ne {", "if !<-cfg.done {"),
+        ("a.rs", "if ::my_crate::fl‸ag {", "if !::my_crate::flag {"),
+        ("a.rs", "if r#type.en‸abled {", "if !r#type.enabled {"),
+        ("a.rs", "if cfg.r#bo‸x {", "if !cfg.r#box {"),
+        ("a.ts", "if (!(cfg.en‸abled!)) {", "if ((cfg.enabled!)) {"),
+        // `new` is also a property name in JS.
+        (
+            "a.ts",
+            "x = cfg.new\nen‸abled && run()",
+            "x = cfg.new\n!enabled && run()",
+        ),
+        (
+            "a.py",
+            "if f\"hi {name}\".starts‸with(\"h\"):",
+            "if not f\"hi {name}\".startswith(\"h\"):",
+        ),
+        (
+            "a.py",
+            "if ‸f\"hi {name}\".startswith(\"h\"):",
+            "if not f\"hi {name}\".startswith(\"h\"):",
+        ),
+        // Inside brackets the comparison continues on the next line; outside it does not.
+        (
+            "a.py",
+            "r = (\n    a.b‸\n    == c\n)",
+            "r = (\n    (not a.b)\n    == c\n)",
+        ),
+        ("a.py", "x = a.b‸\ny = 2", "x = not a.b\ny = 2"),
+        // `not` over a comparison is dropped too: that inverts the whole condition.
+        ("a.py", "if not a.b‸ in items:", "if a.b in items:"),
+        // Private and `$` names, PHP variable variables.
+        (
+            "a.ts",
+            "if (this.#cfg.en‸abled) {",
+            "if (!this.#cfg.enabled) {",
+        ),
+        (
+            "a.ts",
+            "if (this.$store.en‸abled) {",
+            "if (!this.$store.enabled) {",
+        ),
+        (
+            "a.js",
+            "if ($('#b').hasCl‸ass('on')) {",
+            "if (!$('#b').hasClass('on')) {",
+        ),
+        ("a.php", "if ($$obj->en‸abled) {", "if (!$$obj->enabled) {"),
+        // Members named like keywords are callees; `in` is a name in Go.
+        (
+            "a.rs",
+            "if opt.or(o).is_so‸me() {",
+            "if !opt.or(o).is_some() {",
+        ),
+        (
+            "a.ts",
+            "if (text.match(re).len‸gth) {",
+            "if (!text.match(re).length) {",
+        ),
+        (
+            "a.py",
+            "if re.match(p, s).gro‸up(0):",
+            "if not re.match(p, s).group(0):",
+        ),
+        (
+            "a.php",
+            "if ($q->when($c)->exi‸sts()) {",
+            "if (!$q->when($c)->exists()) {",
+        ),
+        ("a.go", "in <- cfg.do‸ne", "in <- !cfg.done"),
+        // A call with a space before its arguments.
+        ("a.py", "r = foo‸ (x) == 1", "r = (not foo (x)) == 1"),
+        (
+            "a.java",
+            "if ((boolean) map.ge‸t(k)) {",
+            "if (!(boolean) map.get(k)) {",
+        ),
+        (
+            "a.java",
+            "if (xs.stream().anyMa‸tch(String::isEmpty)) {",
+            "if (!xs.stream().anyMatch(String::isEmpty)) {",
+        ),
+        (
+            "a.ts",
+            "if (t(lang)`hi`.starts‸With(\"h\")) {",
+            "if (!t(lang)`hi`.startsWith(\"h\")) {",
+        ),
+        // After a statement header a new expression starts.
+        (
+            "a.ts",
+            "if (ok) (o as Foo).isVa‸lid();",
+            "if (ok) !(o as Foo).isValid();",
+        ),
+        (
+            "a.js",
+            "if (ok) [a, b].incl‸udes(x);",
+            "if (ok) ![a, b].includes(x);",
+        ),
+        (
+            "a.ts",
+            "export default (cfg).ena‸bled;",
+            "export default !(cfg).enabled;",
+        ),
+        ("a.py", "if(cfg).ena‸bled:", "if not (cfg).enabled:"),
+        // Out of a group that is a receiver or a prefix operand.
+        ("a.go", "if (*p‸tr).enabled {", "if !(*ptr).enabled {"),
+        (
+            "a.ts",
+            "if ((await fetchCo‸nfig()).enabled) {",
+            "if (!(await fetchConfig()).enabled) {",
+        ),
+        (
+            "a.php",
+            "if ((new Vali‸dator())->isValid()) {",
+            "if (!(new Validator())->isValid()) {",
+        ),
+        ("a.ts", "if (!(a.‸b).c) {", "if ((a.b).c) {"),
+        ("a.go", "if *(opts.ver‸bose) {", "if !*(opts.verbose) {"),
+        // Optional chaining split across lines; a Rust label.
+        (
+            "a.ts",
+            "if (user\n  ?.profile\n  ?.ena‸bled) {",
+            "if (!user\n  ?.profile\n  ?.enabled) {",
+        ),
+        (
+            "a.php",
+            "if ($u\n    ?->ena‸bled) {",
+            "if (!$u\n    ?->enabled) {",
+        ),
+        ("a.rs", "break 'l *self.fl‸ag;", "break 'l !*self.flag;"),
+        // Go, Rust and Python call or index a group after `if`; C-style headers do not.
+        (
+            "a.rs",
+            "if (self.pred‸icate)(x) {",
+            "if !(self.predicate)(x) {",
+        ),
+        (
+            "a.go",
+            "if (*items)[i].Va‸lid() {",
+            "if !(*items)[i].Valid() {",
+        ),
+        (
+            "a.py",
+            "if (a or b)[0].en‸abled:",
+            "if not (a or b)[0].enabled:",
+        ),
+        (
+            "a.ts",
+            "for await (const x of xs) (o as F).isVa‸lid();",
+            "for await (const x of xs) !(o as F).isValid();",
+        ),
+        (
+            "a.go",
+            "if (v‸.(*Config)).Enabled {",
+            "if !(v.(*Config)).Enabled {",
+        ),
+        ("a.ts", "if ((get‸?.(x)).ok) {", "if (!(get?.(x)).ok) {"),
+        (
+            "a.java",
+            "if ((boolean) (map.ge‸t(k))) {",
+            "if (!(boolean) (map.get(k))) {",
+        ),
+        (
+            "a.rs",
+            "if (it.ne‸xt()??).is_empty() {",
+            "if !(it.next()??).is_empty() {",
+        ),
+        ("a.rs", "let x = a()? * m.fl‸ag;", "let x = a()? * !m.flag;"),
+        ("a.ts", "if (of(cfg).en‸abled) {", "if (!of(cfg).enabled) {"),
+        (
+            "a.ts",
+            "if (new (getCl‸ass())().ok) {",
+            "if (!new (getClass())().ok) {",
+        ),
+        ("a.ts", "if (sql<Row>`S`.o‸k) {", "if (!sql<Row>`S`.ok) {"),
+        (
+            "a.ts",
+            "if (!`hi`.starts‸With(\"h\")) {",
+            "if (`hi`.startsWith(\"h\")) {",
+        ),
+        // The argument of an optional call is no group around the operand.
+        (
+            "a.ts",
+            "if (check?.(fl‸ag).ok) {",
+            "if (check?.(!flag).ok) {",
+        ),
+        (
+            "a.java",
+            "if (((List<?>) ob‸j).isEmpty()) {",
+            "if (!((List<?>) obj).isEmpty()) {",
+        ),
+        (
+            "a.java",
+            "if ((boolean) (Boolean) m.ge‸t(k)) {",
+            "if (!(boolean) (Boolean) m.get(k)) {",
+        ),
+        ("a.js", "if (!new.tar‸get) {", "if (new.target) {"),
+        // PHP casts and `clone` bind tighter than `!`.
+        (
+            "a.php",
+            "if ((bool) (new Vali‸dator())->isValid()) {",
+            "if (!(bool) (new Validator())->isValid()) {",
+        ),
+        (
+            "a.php",
+            "if (((object) $a‸rr)->on) {",
+            "if (!((object) $arr)->on) {",
+        ),
+        (
+            "a.php",
+            "if ((clone $o‸bj)->isValid()) {",
+            "if (!(clone $obj)->isValid()) {",
+        ),
+        (
+            "a.ts",
+            "if (u\n  ?.h()\n  ?.(a)\n  .o‸k) {",
+            "if (!u\n  ?.h()\n  ?.(a)\n  .ok) {",
+        ),
+        ("a.rs", "Mode::On => ::k::fl‸ag,", "Mode::On => !::k::flag,"),
+        (
+            "a.rs",
+            "if <T as V>::is_va‸lid(&x) {",
+            "if !<T as V>::is_valid(&x) {",
+        ),
+        (
+            "a.php",
+            "if (getType(STRING)[0]->isVa‸lid()) {",
+            "if (!getType(STRING)[0]->isValid()) {",
+        ),
+        ("a.php", "if (!@unli‸nk($p)) {", "if (@unlink($p)) {"),
+        ("a.java", "if ((cfg.fl‸ags)[i]) {", "if (!(cfg.flags)[i]) {"),
+        // A group after a block that ends on an earlier line, or inside an interpolation.
+        (
+            "a.rs",
+            "if d {\n    log();\n}\n(*ptr).en‸abled",
+            "if d {\n    log();\n}\n!(*ptr).enabled",
+        ),
+        (
+            "a.ts",
+            "const s = `${(c as C).en‸abled}`;",
+            "const s = `${!(c as C).enabled}`;",
+        ),
+        // PHP keywords are case-insensitive.
+        (
+            "a.php",
+            "if ($a OR (new V())->isVa‸lid()) {",
+            "if ($a OR !(new V())->isValid()) {",
+        ),
+    ];
+    for (path, marked, expected) in cases {
+        assert_eq!(
+            invert_at(path, marked).as_deref(),
+            Some(expected),
+            "{path}: {marked:?}"
+        );
+    }
+}
+
+#[test]
+fn invert_boolean_round_trips_and_titles_the_operand() {
+    let src = "if cfg.enabled {";
+    let plan = plan_invert_boolean(src, "a.go", src.find("enabled").unwrap()).unwrap();
+    assert_eq!(plan.title, "Invert Boolean 'cfg.enabled'");
+    let once = invert_at("a.go", "if cfg.en‸abled {").unwrap();
+    let back = plan_invert_boolean(&once, "a.go", once.find("enabled").unwrap()).unwrap();
+    assert_eq!(back.title, "Invert Boolean '!cfg.enabled'");
+    let files = BTreeMap::from([("a.go".to_string(), once)]);
+    assert_eq!(apply(&files, &back)["a.go"], src);
+}
+
+#[test]
+fn invert_boolean_offers_nothing_when_the_receiver_is_not_delimited() {
+    // A composite literal receiver: no action rather than `Config{}.!enabled`.
+    assert_eq!(
+        invert_at("a.go", "if (Config{}).enabled‸ {"),
+        Some("if !(Config{}).enabled {".into())
+    );
+    assert_eq!(invert_at("a.go", "if Config{}.enabled‸ {"), None);
+    assert_eq!(invert_at("a.py", "if {\"a\": c}[\"a\"].en‸abled:"), None);
+    assert_eq!(invert_at("a.ts", "if ({ a: c }[\"a\"].en‸abled) {"), None);
+    // A private name alone is no operand.
+    assert_eq!(invert_at("a.ts", "if (#rea‸dy in this) {"), None);
+    // A comment glued to a string literal receiver.
+    assert_eq!(invert_at("a.rs", "if /*c*/\"ab\".is_em‸pty() {"), None);
+    // An argument list after a callee that is not understood.
+    assert_eq!(
+        invert_at("a.ts", "if (parse<{ ok: boolean }>(fl‸ag).ok) {"),
+        None
+    );
+    // A regex literal is not delimited.
+    assert_eq!(invert_at("a.ts", "if (/a|b/i.te‸st(s)) {"), None);
+    // A Java method reference is no boolean.
+    assert_eq!(invert_at("a.java", "xs.filter(String::isEm‸pty)"), None);
+    // One part of an implicitly concatenated Python string is not the receiver.
+    assert_eq!(
+        invert_at("a.py", "if (\"a \"\n    \"b\".starts‸with(\"a\")):"),
+        None
+    );
+}
