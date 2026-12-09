@@ -1770,12 +1770,23 @@ mod tests {
         )
         .unwrap();
 
+        #[cfg(unix)]
+        let (shell_program, shell_args) = (
+            "/bin/sh",
+            vec!["-c".to_string(), "echo $GREETING $API_TOKEN".to_string()],
+        );
+        #[cfg(windows)]
+        let (shell_program, shell_args) = (
+            "cmd.exe",
+            vec!["/C".to_string(), "echo %GREETING% %API_TOKEN%".to_string()],
+        );
+
         let step = RunConfiguration {
             id: "echo-env".into(),
             name: "Echo Env".into(),
             kind: "shell".into(),
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), "echo $GREETING $API_TOKEN".into()],
+            program: shell_program.into(),
+            args: shell_args,
             working_dir: ".".into(),
             env: BTreeMap::new(),
             env_files: vec![".env".into()],
