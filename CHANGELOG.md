@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Native Windows build (`x86_64-pc-windows-gnu`, GTK3 from MSYS2): a ConPTY backend for the embedded terminal (with PowerShell / `cmd` shell profiles), SQLite bundled into the binary, and process memory reporting through `GetProcessMemoryInfo`.
 - Public repository documentation: `README.md` (with an explicit list of features that are library-only), `CONTRIBUTING.md`, `MAINTAINERS.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, dual `LICENSE-APACHE` / `LICENSE-MIT`, `docs/PLATFORM_SUPPORT.md`, `docs/PLUGIN_DEVELOPMENT.md`, `docs/PLUGIN_SDK.md`, GitHub issue forms, pull request template, and CI / release workflows.
 - `glcode-common` crate with shared helpers (atomic and owner-only file writes, per-user paths, shell quoting, `PATH` lookup, `.env` parsing, process groups, startup timeline, Unicode cell widths), replacing diverging copies in several crates.
 - Instant project open: the desktop app opens a project from `.glcode/index.bin` and verifies files, Git status, and TODOs in the background after the first frame. `GLCODE_TRACE_STARTUP=1` prints every startup stage.
