@@ -1,5 +1,5 @@
-//! Real Unix PTY session (`openpty`, `setsid`/`TIOCSCTTY`, non-blocking I/O,
-//! `TIOCSWINSZ` resize, clean teardown) and `TerminalManager` for tabs and split panes.
+//! Real PTY sessions (Unix `openpty` in `pty/unix.rs`, Windows ConPTY in `pty/windows.rs`)
+//! behind one `PtySession` API, and `TerminalManager` for tabs and split panes.
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -3,7 +3,7 @@
 //! Provides a clean-room VT100/ANSI/xterm screen grid with scrollback search,
 //! alternate screen buffer, and OSC 133 shell integration; clickable file:line
 //! and URL link detection; shell/container/SSH profile & venv/nvm activation;
-//! and a real Unix PTY session manager with tabs and split panes.
+//! and a real PTY session manager (Unix PTY or Windows ConPTY) with tabs and split panes.
 
 pub mod ansi;
 pub mod links;
