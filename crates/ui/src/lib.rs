@@ -991,7 +991,7 @@ mod tests {
             );
         }
         assert!(wb.startup_load_ms >= 0.0);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let mem = current_process_memory().expect("the OS must report process memory");
             assert!(mem.rss_kb > 0);

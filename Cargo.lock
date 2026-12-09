@@ -642,7 +642,6 @@ dependencies = [
  "glcode-remote",
  "glcode-ui",
  "glcode-vcs",
- "rusqlite",
  "serde_json",
 ]
 
