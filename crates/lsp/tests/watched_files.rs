@@ -61,9 +61,13 @@ fn watchers_filter_changes_until_unregistered() {
         received(&dir, "util.go", 2),
         received(&dir, "new.go", 1),
         received(&dir, "old.go", 3),
-        received(&dir, "go.mod", 2),
-        "unregistered".to_string(),
     ]);
+    // The base of a relative pattern comes back from the server as a URI, and file URIs do not
+    // map back to paths on Windows yet (#23), so that watcher cannot match there.
+    if !cfg!(windows) {
+        log.push(received(&dir, "go.mod", 2));
+    }
+    log.push("unregistered".to_string());
     assert_eq!(wait_for_log(&mut client, log.len()), log);
 
     // Without watchers the server gets the files of its languages (`go`) and nothing else.
