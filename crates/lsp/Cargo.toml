@@ -7,6 +7,12 @@ description = "Multi-server LSP 3.17+ JSON-RPC 2.0 client (gopls, rust-analyzer,
 
 [dependencies]
 glcode-common.workspace = true
+globset.workspace = true
 serde.workspace = true
 regex.workspace = true
 glcode-index.workspace = true
+
+# Plays the fake language server itself, so it cannot run under libtest.
+[[test]]
+name = "watched_files"
+harness = false

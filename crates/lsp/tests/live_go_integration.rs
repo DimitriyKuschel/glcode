@@ -177,3 +177,62 @@ fn live_lsp_manager_handles_gopls_completion_hover_rename_and_definition() {
         "gopls rename should produce workspace edits"
     );
 }
+
+/// Issue #4: an error fixed by editing a file that is not open in the editor must leave
+/// Problems once the change reaches gopls through `workspace/didChangeWatchedFiles`.
+#[test]
+fn live_gopls_clears_diagnostics_after_external_change_to_closed_file() {
+    use glcode_lsp::{FileChangeKind, WatchedFileChange};
+    use std::time::{Duration, Instant};
+    if !tool_available("go") || !tool_available("gopls") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("glcode-gopls-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(dir.join("go.mod"), "module example.com/watch\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        dir.join("main.go"),
+        "package main\n\nfunc main() { helper() }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("util.go"), "package main\n").unwrap();
+
+    /// Waits until the diagnostics gopls publishes for `uri` satisfy `done` (it may publish
+    /// several times while it loads the workspace).
+    fn wait_for_diagnostics(client: &mut LspClient, uri: &str, done: impl Fn(&[String]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last = Vec::new();
+        loop {
+            if let Some(p) = client.take_diagnostics().into_iter().find(|p| p.uri == uri) {
+                last = p.diagnostics.into_iter().map(|d| d.message).collect();
+                if done(&last) {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "diagnostics of {uri}: {last:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let mut client = LspClient::start_gopls(&dir, &LspLaunchConfig::default()).unwrap();
+    let main_uri = client.did_open(&dir.join("main.go")).unwrap();
+    wait_for_diagnostics(&mut client, &main_uri, |d| {
+        d.iter().any(|m| m.contains("undefined: helper"))
+    });
+
+    std::fs::write(dir.join("util.go"), "package main\n\nfunc helper() {}\n").unwrap();
+    // No language id: the change has to match the watchers gopls registered.
+    client
+        .did_change_watched_files(&[WatchedFileChange {
+            path: dir.join("util.go"),
+            kind: FileChangeKind::Changed,
+            language_id: String::new(),
+        }])
+        .unwrap();
+    wait_for_diagnostics(&mut client, &main_uri, |d| d.is_empty());
+
+    client.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

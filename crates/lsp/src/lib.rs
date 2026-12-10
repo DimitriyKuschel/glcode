@@ -10,10 +10,10 @@ pub mod registry;
 pub mod test_runner;
 
 pub use client::{
-    resolve_server_binary, LspClient, LspCodeAction, LspCompletionItem, LspDiagnostic,
-    LspDocumentHighlight, LspInlayHint, LspLocation, LspParameterInfo, LspPrepareRename,
-    LspSignatureHelp, LspSignatureInfo, LspSymbolInfo, LspTextEdit, LspWorkspaceEdit,
-    PublishedDiagnostics,
+    resolve_server_binary, FileChangeKind, LspClient, LspCodeAction, LspCompletionItem,
+    LspDiagnostic, LspDocumentHighlight, LspInlayHint, LspLocation, LspParameterInfo,
+    LspPrepareRename, LspSignatureHelp, LspSignatureInfo, LspSymbolInfo, LspTextEdit,
+    LspWorkspaceEdit, PublishedDiagnostics, WatchedFileChange,
 };
 pub use coverage::{parse_cobertura_xml, parse_lcov, CoverageReport, FileCoverage};
 pub use manager::{LspEvent, LspManager, ServerState, ServerStatus};

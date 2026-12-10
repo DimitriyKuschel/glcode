@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::{
     resolve_server_binary, LspClient, LspCodeAction, LspCompletionItem, LspDocumentHighlight,
     LspInlayHint, LspLocation, LspPrepareRename, LspSignatureHelp, LspTextEdit, LspWorkspaceEdit,
-    PublishedDiagnostics,
+    PublishedDiagnostics, WatchedFileChange,
 };
 use crate::registry::{servers_for_language, LspServerSpec};
 
@@ -87,6 +88,9 @@ enum WorkerCmd {
     },
     DidClose {
         abs_path: PathBuf,
+    },
+    DidChangeWatchedFiles {
+        changes: Arc<[WatchedFileChange]>,
     },
     CompletionAsync {
         request_id: u64,
@@ -432,10 +436,28 @@ impl LspManager {
     }
 
     pub fn notify_close(&mut self, abs_path: &Path, language_id: &str) {
-        self.opened_docs.remove(abs_path);
+        // `didClose` needs a matching `didOpen` (large files are never opened).
+        if self.opened_docs.remove(abs_path).is_none() {
+            return;
+        }
         self.broadcast_for_language(language_id, || WorkerCmd::DidClose {
             abs_path: abs_path.to_path_buf(),
         });
+    }
+
+    /// Tells every running server about files that changed on disk without going through the
+    /// editor; each one receives only the files it watches
+    /// ([`LspClient::did_change_watched_files`]).
+    pub fn notify_watched_files(&self, changes: Vec<WatchedFileChange>) {
+        if !self.enabled || changes.is_empty() {
+            return;
+        }
+        let changes: Arc<[WatchedFileChange]> = changes.into();
+        for srv in self.servers.values() {
+            let _ = srv.tx.send(WorkerCmd::DidChangeWatchedFiles {
+                changes: Arc::clone(&changes),
+            });
+        }
     }
 
     pub fn request_inlay_hints_async(
@@ -913,6 +935,9 @@ fn run_worker(
             }
             WorkerCmd::DidClose { abs_path } => {
                 let _ = client.did_close(&abs_path);
+            }
+            WorkerCmd::DidChangeWatchedFiles { changes } => {
+                let _ = client.did_change_watched_files(&changes);
             }
             WorkerCmd::CompletionAsync {
                 request_id,
