@@ -1,4 +1,5 @@
-//! `workspace/didChangeWatchedFiles` and `didClose` against a fake language server.
+//! The LSP client against a fake language server: `workspace/didChangeWatchedFiles`,
+//! `didClose`, and servers that hang or start processes of their own.
 //!
 //! Cargo has no test-only binaries, so this test runs without libtest (`harness = false`)
 //! and plays the server itself: the client starts this executable again with
@@ -7,6 +8,7 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use glcode_lsp::client::path_to_file_uri;
@@ -17,14 +19,39 @@ const FAKE_SERVER_ARG: &str = "--fake-lsp-server";
 /// Makes the fake server register file watchers the way gopls does (a plain pattern and a
 /// relative one), and unregister them after the first `didChangeWatchedFiles`.
 const REGISTER_ARG: &str = "--register-watchers";
+/// Makes the fake server answer `initialize` and then stop reading its input for good.
+const HANG_ARG: &str = "--hang";
+/// Makes the fake server answer no request, but log a message for each one (busy, not hung).
+const BUSY_ARG: &str = "--busy";
+/// Makes the fake server start a child process and log its pid.
+const WITH_CHILD_ARG: &str = "--with-child";
+/// The fake server's child: sleeps, then exits.
+const SLEEP_ARG: &str = "--sleep";
 const LOG_URI: &str = "file:///log";
 
 fn main() {
-    if std::env::args().any(|a| a == FAKE_SERVER_ARG) {
-        fake_server(std::env::args().any(|a| a == REGISTER_ARG));
+    let args: Vec<String> = std::env::args().collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    if has(SLEEP_ARG) {
+        std::thread::sleep(Duration::from_secs(60));
         return;
     }
-    let tests: [(&str, fn()); 2] = [
+    if has(FAKE_SERVER_ARG) {
+        fake_server(Mode {
+            register: has(REGISTER_ARG),
+            hang: has(HANG_ARG),
+            busy: has(BUSY_ARG),
+            with_child: has(WITH_CHILD_ARG),
+        });
+        return;
+    }
+    // A regression that blocks the client must fail the run, not hang it.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(120));
+        eprintln!("fake_server: tests did not finish within 120 s");
+        std::process::exit(1);
+    });
+    let tests: &[(&str, fn())] = &[
         (
             "watchers_filter_changes_until_unregistered",
             watchers_filter_changes_until_unregistered,
@@ -32,6 +59,20 @@ fn main() {
         (
             "did_close_reaches_server_after_file_was_deleted",
             did_close_reaches_server_after_file_was_deleted,
+        ),
+        (
+            "hung_server_is_detected_without_blocking_the_client",
+            hung_server_is_detected_without_blocking_the_client,
+        ),
+        (
+            "busy_server_is_not_taken_for_hung",
+            busy_server_is_not_taken_for_hung,
+        ),
+        // Process groups exist on Unix only.
+        #[cfg(unix)]
+        (
+            "stopping_the_client_stops_the_servers_children",
+            stopping_the_client_stops_the_servers_children,
         ),
     ];
     for (name, test) in tests {
@@ -42,7 +83,7 @@ fn main() {
 
 fn watchers_filter_changes_until_unregistered() {
     let dir = workspace("watchers");
-    let mut client = start_fake_server(&dir, true);
+    let mut client = start_fake_server(&dir, &[REGISTER_ARG]);
     let mut log = vec!["registered".to_string()];
     assert_eq!(wait_for_log(&mut client, log.len()), log);
 
@@ -90,7 +131,7 @@ fn watchers_filter_changes_until_unregistered() {
 
 fn did_close_reaches_server_after_file_was_deleted() {
     let dir = workspace("close");
-    let mut client = start_fake_server(&dir, false);
+    let mut client = start_fake_server(&dir, &[]);
     let mut log = vec!["ready".to_string()];
     assert_eq!(wait_for_log(&mut client, log.len()), log);
 
@@ -109,6 +150,84 @@ fn did_close_reaches_server_after_file_was_deleted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn hung_server_is_detected_without_blocking_the_client() {
+    let dir = workspace("hang");
+    let mut client = start_fake_server(&dir, &[HANG_ARG]);
+    client.set_request_timeout(Duration::from_millis(200));
+    let path = dir.join("main.go");
+    std::fs::write(&path, "package main\n").unwrap();
+
+    // The server no longer reads its input, so this fills the pipe; the caller must not wait.
+    let started = Instant::now();
+    client.did_change(&path, 2, &"x".repeat(4 << 20)).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "didChange blocked for {:?}",
+        started.elapsed()
+    );
+    // Three requests in a row time out without a word from the server: it is hung.
+    for _ in 0..2 {
+        assert_timed_out(client.hover(&path, 1, 1));
+        assert!(client.is_responsive());
+    }
+    assert_timed_out(client.hover(&path, 1, 1));
+    assert!(!client.is_responsive());
+
+    drop(client);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn busy_server_is_not_taken_for_hung() {
+    let dir = workspace("busy");
+    let mut client = start_fake_server(&dir, &[BUSY_ARG]);
+    client.set_request_timeout(Duration::from_millis(200));
+    let path = dir.join("main.go");
+    std::fs::write(&path, "package main\n").unwrap();
+
+    // Every request times out, but the server keeps talking: it is busy, not hung.
+    for _ in 0..5 {
+        assert_timed_out(client.hover(&path, 1, 1));
+    }
+    assert!(client.is_responsive());
+
+    client.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Like `typescript-language-server` with its `tsserver`: the server's own processes must not
+/// outlive it, also when the server itself exits cleanly on `shutdown`/`exit`.
+#[cfg(unix)]
+fn stopping_the_client_stops_the_servers_children() {
+    let dir = workspace("child");
+    let mut client = start_fake_server(&dir, &[WITH_CHILD_ARG]);
+    let log = wait_for_log(&mut client, 2);
+    assert_eq!(log[1], "ready");
+    let pid = log[0]
+        .strip_prefix("child ")
+        .expect("child pid")
+        .to_string();
+    let exists = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(exists(&pid));
+
+    client.shutdown().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while exists(&pid) {
+        assert!(Instant::now() < deadline, "child {pid} outlived the server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_timed_out<T: std::fmt::Debug>(result: io::Result<T>) {
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
 fn workspace(tag: &str) -> PathBuf {
     let dir =
         std::env::temp_dir().join(format!("glcode-watched-files-{tag}-{}", std::process::id()));
@@ -116,11 +235,9 @@ fn workspace(tag: &str) -> PathBuf {
     dir.canonicalize().unwrap()
 }
 
-fn start_fake_server(dir: &Path, register: bool) -> LspClient {
+fn start_fake_server(dir: &Path, mode: &[&str]) -> LspClient {
     let mut args = vec![FAKE_SERVER_ARG.to_string()];
-    if register {
-        args.push(REGISTER_ARG.to_string());
-    }
+    args.extend(mode.iter().map(|arg| arg.to_string()));
     let spec = LspServerSpec {
         id: "fake".into(),
         display_name: "fake".into(),
@@ -182,7 +299,14 @@ fn wait_for_log(client: &mut LspClient, len: usize) -> Vec<String> {
 // Fake server
 // ---------------------------------------------------------------------------------------
 
-fn fake_server(register: bool) {
+struct Mode {
+    register: bool,
+    hang: bool,
+    busy: bool,
+    with_child: bool,
+}
+
+fn fake_server(mode: Mode) {
     let mut stdin = BufReader::new(io::stdin().lock());
     let mut stdout = io::stdout().lock();
     let mut send = |msg: JsonValue| {
@@ -237,6 +361,7 @@ fn fake_server(register: bool) {
     let mut capabilities = JsonValue::Null;
     let mut root_uri = String::new();
     let mut registered = false;
+    let mut _child = None;
     while let Some(msg) = read_message(&mut stdin) {
         let method = msg.get("method").and_then(JsonValue::as_str).unwrap_or("");
         let id = msg.get("id").cloned();
@@ -259,8 +384,24 @@ fn fake_server(register: bool) {
                         JsonValue::obj([("capabilities", JsonValue::obj([]))]),
                     ),
                 ]));
+                if mode.hang {
+                    // Alive, but never reads or answers anything again.
+                    std::thread::sleep(Duration::from_secs(120));
+                    return;
+                }
             }
             ("initialized", None) => {
+                if mode.with_child {
+                    let child = Command::new(std::env::current_exe().unwrap())
+                        .arg(SLEEP_ARG)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    log.push(format!("child {}", child.id()));
+                    _child = Some(child);
+                }
                 // Like real servers: register only what the client announced it supports.
                 let watched_files = capabilities
                     .get("workspace")
@@ -268,7 +409,7 @@ fn fake_server(register: bool) {
                 let supports = |flag: &str| {
                     watched_files.and_then(|w| w.get(flag)) == Some(&JsonValue::Bool(true))
                 };
-                if !(register && supports("dynamicRegistration")) {
+                if !(mode.register && supports("dynamicRegistration")) {
                     log.push("ready".into());
                     send(publish_log(&log));
                     continue;
@@ -366,6 +507,17 @@ fn fake_server(register: bool) {
                 send(publish_log(&log));
             }
             ("shutdown", Some(id)) => send(message(vec![("id", id), ("result", JsonValue::Null)])),
+            // Busy: no answer, but a sign of life for every request.
+            (method, Some(_)) if mode.busy && !method.is_empty() => send(message(vec![
+                ("method", JsonValue::String("window/logMessage".into())),
+                (
+                    "params",
+                    JsonValue::obj([
+                        ("type", JsonValue::Number(4.0)),
+                        ("message", JsonValue::String(format!("working on {method}"))),
+                    ]),
+                ),
+            ])),
             ("exit", None) => return,
             _ => {}
         }
