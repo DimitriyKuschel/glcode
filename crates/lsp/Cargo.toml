@@ -14,5 +14,5 @@ glcode-index.workspace = true
 
 # Plays the fake language server itself, so it cannot run under libtest.
 [[test]]
-name = "watched_files"
+name = "fake_server"
 harness = false

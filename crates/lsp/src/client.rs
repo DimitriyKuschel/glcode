@@ -5,8 +5,9 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -272,25 +273,38 @@ impl Default for LspLaunchConfig {
 ///
 /// A dedicated reader thread consumes the server's stdout continuously: responses are routed
 /// to the waiting request by id, `publishDiagnostics` is stored as it arrives (and a hook can
-/// wake the owner), and server-to-client requests are answered. Requests time out (and are
-/// cancelled with `$/cancelRequest`) instead of blocking forever, and a crashed server is
-/// detected through [`LspClient::is_alive`].
+/// wake the owner), and server-to-client requests are answered. A writer thread sends the
+/// client's messages, so a server that stops reading never blocks its owner. Requests time out
+/// (and are cancelled with `$/cancelRequest`) instead of blocking forever; a crashed server is
+/// detected through [`LspClient::is_alive`] and a hung one through [`LspClient::is_responsive`].
 pub struct LspClient {
     child: Child,
     shared: Arc<ClientShared>,
-    reader: Option<std::thread::JoinHandle<()>>,
     next_id: i64,
     workspace_root: PathBuf,
     /// Language ids of the server's spec; the first one is the default for `didOpen`.
     languages: Vec<String>,
     /// The server is not offered file watching ([`SELF_WATCHING_SERVERS`]).
     watches_files_itself: bool,
+    request_timeout: Duration,
+    /// Requests in a row that timed out while the server sent nothing at all.
+    silent_timeouts: u32,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
 }
 
 /// Default time a request may take before it is cancelled.
-pub const LSP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Requests in a row that may time out while the server stays silent before it counts as hung
+/// (frozen, deadlocked or stuck in a loop). A server that is only busy still answers cancelled
+/// requests late or sends notifications in the meantime.
+const MAX_SILENT_TIMEOUTS: u32 = 3;
+/// How long a stopped server may take to exit after `SIGTERM` before its process group is killed.
+const SERVER_STOP_GRACE: Duration = Duration::from_millis(500);
+/// Input a server may leave unread before it counts as hung: about 1,300 full-text changes of a
+/// 100 KB file. Caps memory for servers that only get notifications (`ruff`, `tailwindcss`)
+/// and so never time out.
+const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
 /// Largest message accepted from a server (a corrupt `Content-Length` must not allocate GiBs).
 const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -298,9 +312,17 @@ type PendingReply = mpsc::Sender<Result<JsonValue, String>>;
 
 /// State shared between the client and its reader thread.
 struct ClientShared {
-    stdin: Mutex<ChildStdin>,
+    /// Framed messages for the writer thread ([`write_loop`]); `None` once the client is
+    /// dropped, which closes the server's input after the queued messages.
+    outgoing: Mutex<Option<mpsc::Sender<String>>>,
+    /// Bytes queued for the writer thread and not yet written.
+    queued_bytes: Arc<AtomicUsize>,
+    /// The server left more than [`MAX_QUEUED_BYTES`] of its input unread.
+    input_stalled: AtomicBool,
     pending: Mutex<HashMap<i64, PendingReply>>,
     alive: AtomicBool,
+    /// Messages received from the server so far.
+    received: AtomicU64,
     /// Latest `publishDiagnostics` per document URI.
     diagnostics: Mutex<BTreeMap<String, Vec<LspDiagnostic>>>,
     /// URIs whose diagnostics changed since the last [`LspClient::take_diagnostics`] — including
@@ -319,19 +341,44 @@ struct ClientShared {
 }
 
 impl ClientShared {
+    fn new(outgoing: mpsc::Sender<String>, queued_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            outgoing: Mutex::new(Some(outgoing)),
+            queued_bytes,
+            input_stalled: AtomicBool::new(false),
+            pending: Mutex::new(HashMap::new()),
+            alive: AtomicBool::new(true),
+            received: AtomicU64::new(0),
+            diagnostics: Mutex::new(BTreeMap::new()),
+            changed_diagnostics: Mutex::new(BTreeSet::new()),
+            doc_texts: Mutex::new(HashMap::new()),
+            on_diagnostics: Mutex::new(None),
+            raw_diagnostics: Mutex::new(HashMap::new()),
+            file_watchers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Queues `msg` for the writer thread; fails once the server's input is closed or the
+    /// server stopped reading it.
     fn send(&self, msg: &JsonValue) -> io::Result<()> {
+        if self.queued_bytes.load(Ordering::SeqCst) > MAX_QUEUED_BYTES {
+            self.input_stalled.store(true, Ordering::SeqCst);
+            return Err(io::Error::other("LSP server stopped reading its input"));
+        }
         let payload = msg.to_json_string();
-        let mut stdin = self
-            .stdin
-            .lock()
-            .map_err(|_| io::Error::other("stdin poisoned"))?;
-        write!(
-            stdin,
-            "Content-Length: {}\r\n\r\n{}",
-            payload.len(),
-            payload
-        )?;
-        stdin.flush()
+        let frame = format!("Content-Length: {}\r\n\r\n{payload}", payload.len());
+        self.queued_bytes.fetch_add(frame.len(), Ordering::SeqCst);
+        let outgoing = self.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+        // The writer thread only stops when writing to the server failed.
+        let sent = outgoing.as_ref().is_some_and(|tx| tx.send(frame).is_ok());
+        if !sent {
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "LSP server input closed",
+            ));
+        }
+        Ok(())
     }
 
     fn utf16_col_to_char(&self, uri: &str, line0: u32, utf16_col0: u32) -> u32 {
@@ -345,6 +392,7 @@ impl ClientShared {
     /// Reader thread: routes every message from the server until it closes stdout.
     fn read_loop(self: Arc<Self>, mut stdout: BufReader<ChildStdout>) {
         while let Ok(incoming) = read_lsp_message(&mut stdout) {
+            self.received.fetch_add(1, Ordering::SeqCst);
             let id = incoming.get("id").cloned();
             let method = incoming
                 .get("method")
@@ -537,6 +585,21 @@ impl ClientShared {
     }
 }
 
+/// Writer thread: sends queued messages until the queue closes or the server's input breaks.
+/// Writes to a server that stopped reading block here once the pipe is full, never the owner.
+fn write_loop(mut stdin: ChildStdin, outgoing: mpsc::Receiver<String>, queued: Arc<AtomicUsize>) {
+    for msg in outgoing {
+        if stdin
+            .write_all(msg.as_bytes())
+            .and_then(|()| stdin.flush())
+            .is_err()
+        {
+            break;
+        }
+        queued.fetch_sub(msg.len(), Ordering::SeqCst);
+    }
+}
+
 /// Reads one `Content-Length`-framed message.
 fn read_lsp_message(stdout: &mut BufReader<ChildStdout>) -> io::Result<JsonValue> {
     let mut content_length: Option<usize> = None;
@@ -631,7 +694,9 @@ impl LspClient {
                 .env("XDG_CACHE_HOME", &xdg);
         }
 
-        let mut child = cmd.spawn()?;
+        // Its own process group: stopping the server also stops the workers it started
+        // (`typescript-language-server` runs `tsserver`).
+        let mut child = glcode_common::process::spawn_in_new_group(&mut cmd).spawn()?;
         let stdin = child
             .stdin
             .take()
@@ -641,29 +706,29 @@ impl LspClient {
             .take()
             .ok_or_else(|| io::Error::other("failed to capture LSP stdout"))?;
 
-        let shared = Arc::new(ClientShared {
-            stdin: Mutex::new(stdin),
-            pending: Mutex::new(HashMap::new()),
-            alive: AtomicBool::new(true),
-            diagnostics: Mutex::new(BTreeMap::new()),
-            changed_diagnostics: Mutex::new(BTreeSet::new()),
-            doc_texts: Mutex::new(HashMap::new()),
-            on_diagnostics: Mutex::new(None),
-            raw_diagnostics: Mutex::new(HashMap::new()),
-            file_watchers: Mutex::new(HashMap::new()),
-        });
+        let (outgoing, outgoing_rx) = mpsc::channel();
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let writer_queued = Arc::clone(&queued_bytes);
+        std::thread::Builder::new()
+            .name(format!("glcode-lsp-write-{}", spec.id))
+            .spawn(move || write_loop(stdin, outgoing_rx, writer_queued))?;
+        let shared = Arc::new(ClientShared::new(outgoing, queued_bytes));
         let reader_shared = Arc::clone(&shared);
-        let reader = std::thread::Builder::new()
+        // Not joined: the reader ends when the server's output closes, but a process that left
+        // the group (or any child on Windows, where groups are not used) could keep it open, and
+        // stopping a server must never block its worker.
+        std::thread::Builder::new()
             .name(format!("glcode-lsp-read-{}", spec.id))
             .spawn(move || reader_shared.read_loop(BufReader::new(stdout)))?;
         let mut client = Self {
             child,
             shared,
-            reader: Some(reader),
             next_id: 1,
             workspace_root: canonical,
             languages: spec.languages.clone(),
             watches_files_itself: SELF_WATCHING_SERVERS.contains(&spec.id.as_str()),
+            request_timeout: LSP_REQUEST_TIMEOUT,
+            silent_timeouts: 0,
             server_name: None,
             server_version: None,
         };
@@ -1513,6 +1578,20 @@ impl LspClient {
         self.shared.alive.load(Ordering::SeqCst)
     }
 
+    /// `false` once several requests in a row timed out while the server sent nothing at all,
+    /// or it left too much of its input unread: it is running but hung, and only a restart
+    /// helps.
+    pub fn is_responsive(&self) -> bool {
+        self.silent_timeouts < MAX_SILENT_TIMEOUTS
+            && !self.shared.input_stalled.load(Ordering::SeqCst)
+    }
+
+    /// Sets how long a request may take before it is cancelled ([`LSP_REQUEST_TIMEOUT`] by
+    /// default; `initialize` always gets a minute).
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.request_timeout = timeout;
+    }
+
     /// Converts a 0-based character column on `line0` of `uri` into LSP UTF-16 code units.
     fn char_col_to_utf16(&self, uri: &str, line0: u32, char_col0: u32) -> u32 {
         let texts = self
@@ -1697,9 +1776,9 @@ impl LspClient {
 
     fn request(&mut self, method: &str, params: JsonValue) -> io::Result<JsonValue> {
         let timeout = if method == "initialize" {
-            std::time::Duration::from_secs(60)
+            Duration::from_secs(60)
         } else {
-            LSP_REQUEST_TIMEOUT
+            self.request_timeout
         };
         self.request_with_timeout(method, params, timeout)
     }
@@ -1732,6 +1811,7 @@ impl LspClient {
             ("method", JsonValue::String(method.into())),
             ("params", params),
         ]);
+        let received_before = self.shared.received.load(Ordering::SeqCst);
         if let Err(e) = self.shared.send(&msg) {
             self.shared
                 .pending
@@ -1740,7 +1820,13 @@ impl LspClient {
                 .remove(&id);
             return Err(e);
         }
-        match rx.recv_timeout(timeout) {
+        let reply = rx.recv_timeout(timeout);
+        // A timeout counts only if nothing at all came from the server meanwhile: a busy server
+        // still answers earlier (cancelled) requests or sends notifications.
+        let silent = matches!(reply, Err(mpsc::RecvTimeoutError::Timeout))
+            && self.shared.received.load(Ordering::SeqCst) == received_before;
+        self.silent_timeouts = if silent { self.silent_timeouts + 1 } else { 0 };
+        match reply {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(err)) => Err(io::Error::other(format!("LSP error for {method}: {err}"))),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1781,12 +1867,15 @@ impl LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        // The killed server's stdout is closed, so the reader thread finishes promptly.
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
+        // Close the server's input: a child that outlives the stop below (a Windows `.cmd`
+        // wrapper's `node.exe`, a process that left the group) then sees EOF and exits, which
+        // also ends the detached reader.
+        self.shared
+            .outgoing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        glcode_common::process::terminate_tree(&mut self.child, SERVER_STOP_GRACE);
     }
 }
 
@@ -2028,5 +2117,46 @@ mod file_watcher_tests {
         assert!(!watched("/work/a/src/main.rs", FileChangeKind::Changed));
         assert!(watched("/lib/util.py", FileChangeKind::Changed));
         assert!(!watched("/lib/pkg/util.py", FileChangeKind::Changed));
+    }
+}
+
+#[cfg(test)]
+mod writer_queue_tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_leaves_its_input_unread_counts_as_stalled() {
+        let (outgoing, _writer) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let shared = ClientShared::new(outgoing, Arc::clone(&queued));
+        shared.send(&JsonValue::Null).unwrap();
+        assert!(!shared.input_stalled.load(Ordering::SeqCst));
+
+        queued.store(MAX_QUEUED_BYTES + 1, Ordering::SeqCst);
+        assert!(shared.send(&JsonValue::Null).is_err());
+        assert!(shared.input_stalled.load(Ordering::SeqCst));
+        assert!(shared.alive.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_closed_server_input_marks_the_server_dead() {
+        // The writer thread is gone: writing to the server failed.
+        let (outgoing, writer) = mpsc::channel();
+        drop(writer);
+        let shared = ClientShared::new(outgoing, Arc::new(AtomicUsize::new(0)));
+        let err = shared.send(&JsonValue::Null).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!shared.alive.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dropping_the_client_closes_the_server_input_after_queued_messages() {
+        let (outgoing, writer) = mpsc::channel();
+        let shared = ClientShared::new(outgoing, Arc::new(AtomicUsize::new(0)));
+        shared.send(&JsonValue::Null).unwrap();
+        // What `LspClient::drop` does: the writer gets what was queued, then the end.
+        shared.outgoing.lock().unwrap().take();
+        assert_eq!(writer.iter().count(), 1);
+        assert!(shared.send(&JsonValue::Null).is_err());
     }
 }

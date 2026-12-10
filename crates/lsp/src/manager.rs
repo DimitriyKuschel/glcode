@@ -193,6 +193,8 @@ enum WorkerCmd {
 
 struct RunningServer {
     spec: LspServerSpec,
+    /// Number of this worker ([`WorkerEvents`]).
+    worker: u64,
     tx: Sender<WorkerCmd>,
     _handle: JoinHandle<()>,
 }
@@ -206,8 +208,9 @@ pub struct LspManager {
     servers: HashMap<String, RunningServer>,
     statuses: BTreeMap<String, ServerStatus>,
     opened_docs: HashMap<PathBuf, (String, i64, String)>,
-    ev_tx: Sender<LspEvent>,
-    ev_rx: Receiver<LspEvent>,
+    ev_tx: Sender<(u64, LspEvent)>,
+    ev_rx: Receiver<(u64, LspEvent)>,
+    next_worker: u64,
     next_request_id: u64,
     /// Automatic restarts per server id after a crash (bounded to avoid crash loops).
     restarts: HashMap<String, u32>,
@@ -238,6 +241,7 @@ impl LspManager {
             opened_docs: HashMap::new(),
             ev_tx,
             ev_rx,
+            next_worker: 1,
             next_request_id: 1,
             restarts: HashMap::new(),
         }
@@ -306,7 +310,12 @@ impl LspManager {
         };
         self.statuses.insert(spec.id.clone(), status.clone());
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-        let ev_tx = self.ev_tx.clone();
+        let worker = self.next_worker;
+        self.next_worker += 1;
+        let ev_tx = WorkerEvents {
+            worker,
+            tx: self.ev_tx.clone(),
+        };
         let root = self.workspace_root.clone();
         let spec_clone = spec.clone();
 
@@ -347,6 +356,7 @@ impl LspManager {
             spec.id.clone(),
             RunningServer {
                 spec,
+                worker,
                 tx: cmd_tx,
                 _handle: handle,
             },
@@ -773,7 +783,12 @@ impl LspManager {
     pub fn poll_events(&mut self) -> Vec<LspEvent> {
         let mut events = Vec::new();
         let mut crashed: Vec<String> = Vec::new();
-        while let Ok(ev) = self.ev_rx.try_recv() {
+        while let Ok((worker, ev)) = self.ev_rx.try_recv() {
+            // A worker that was replaced (Restart Language Servers, or a restart after it
+            // failed) may still be finishing: what it reports is about a server that is gone.
+            if !self.servers.values().any(|srv| srv.worker == worker) {
+                continue;
+            }
             if let LspEvent::StatusChanged(ref st) = ev {
                 self.statuses.insert(st.id.clone(), st.clone());
                 if st.state == ServerState::Failed && self.servers.remove(&st.id).is_some() {
@@ -835,13 +850,26 @@ impl Drop for LspManager {
     }
 }
 
-fn flush_diagnostics(client: &mut LspClient, server_id: &str, ev_tx: &Sender<LspEvent>) {
+fn flush_diagnostics(client: &mut LspClient, server_id: &str, ev_tx: &WorkerEvents) {
     let published = client.take_diagnostics();
     if !published.is_empty() {
-        let _ = ev_tx.send(LspEvent::Diagnostics {
+        ev_tx.send(LspEvent::Diagnostics {
             server_id: server_id.to_string(),
             published,
         });
+    }
+}
+
+/// Events of one worker for the manager, tagged with the worker's number.
+struct WorkerEvents {
+    worker: u64,
+    tx: Sender<(u64, LspEvent)>,
+}
+
+impl WorkerEvents {
+    /// Sends `ev`; once the manager is gone nobody needs it.
+    fn send(&self, ev: LspEvent) {
+        let _ = self.tx.send((self.worker, ev));
     }
 }
 
@@ -850,7 +878,7 @@ fn flush_diagnostics(client: &mut LspClient, server_id: &str, ev_tx: &Sender<Lsp
 struct WorkerChannels {
     cmd_rx: Receiver<WorkerCmd>,
     wake_tx: Sender<WorkerCmd>,
-    ev_tx: Sender<LspEvent>,
+    ev_tx: WorkerEvents,
 }
 
 fn run_worker(
@@ -869,7 +897,7 @@ fn run_worker(
     let mut client = match LspClient::start_server(&workspace_root, &spec, isolated_cache) {
         Ok(c) => c,
         Err(err) => {
-            let _ = ev_tx.send(LspEvent::StatusChanged(ServerStatus {
+            ev_tx.send(LspEvent::StatusChanged(ServerStatus {
                 id: spec.id.clone(),
                 display_name: spec.display_name.clone(),
                 language_id,
@@ -881,7 +909,7 @@ fn run_worker(
         }
     };
 
-    let _ = ev_tx.send(LspEvent::StatusChanged(ServerStatus {
+    ev_tx.send(LspEvent::StatusChanged(ServerStatus {
         id: spec.id.clone(),
         display_name: spec.display_name.clone(),
         language_id: language_id.clone(),
@@ -899,17 +927,12 @@ fn run_worker(
         let _ = wake_tx.send(WorkerCmd::FlushDiagnostics);
     }));
 
-    while let Ok(cmd) = cmd_rx.recv() {
+    let failure = loop {
+        let Ok(cmd) = cmd_rx.recv() else {
+            return;
+        };
         if !client.is_alive() {
-            let _ = ev_tx.send(LspEvent::StatusChanged(ServerStatus {
-                id: spec.id.clone(),
-                display_name: spec.display_name.clone(),
-                language_id: language_id.clone(),
-                state: ServerState::Failed,
-                version: client.server_version.clone(),
-                detail: "server exited unexpectedly".into(),
-            }));
-            break;
+            break "server exited unexpectedly";
         }
         match cmd {
             WorkerCmd::FlushDiagnostics => {
@@ -947,7 +970,7 @@ fn run_worker(
                 col,
             } => {
                 if let Ok(items) = client.completion(&abs_path, line, col) {
-                    let _ = ev_tx.send(LspEvent::Completion {
+                    ev_tx.send(LspEvent::Completion {
                         request_id,
                         rel_path,
                         items,
@@ -973,7 +996,7 @@ fn run_worker(
                 col,
             } => {
                 let markdown = client.hover(&abs_path, line, col).ok().flatten();
-                let _ = ev_tx.send(LspEvent::Hover {
+                ev_tx.send(LspEvent::Hover {
                     request_id,
                     rel_path,
                     markdown,
@@ -1117,14 +1140,91 @@ fn run_worker(
                 end_line,
             } => {
                 if let Ok(hints) = client.inlay_hints(&abs_path, start_line, end_line) {
-                    let _ = ev_tx.send(LspEvent::InlayHints { rel_path, hints });
+                    ev_tx.send(LspEvent::InlayHints { rel_path, hints });
                 }
                 flush_diagnostics(&mut client, &spec.id, &ev_tx);
             }
             WorkerCmd::Shutdown => {
                 let _ = client.shutdown();
-                break;
+                return;
             }
         }
+        if !client.is_alive() {
+            break "server exited unexpectedly";
+        }
+        // A hung server is treated like a crashed one.
+        if !client.is_responsive() {
+            break "server stopped responding";
+        }
+    };
+    // Stop the server and everything it started before the manager starts a replacement
+    // (within its restart budget): some servers lock their workspace data.
+    let version = client.server_version.clone();
+    drop(client);
+    ev_tx.send(LspEvent::StatusChanged(ServerStatus {
+        id: spec.id.clone(),
+        display_name: spec.display_name.clone(),
+        language_id,
+        state: ServerState::Failed,
+        version,
+        detail: failure.into(),
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed(detail: &str) -> LspEvent {
+        LspEvent::StatusChanged(ServerStatus {
+            id: "fake".into(),
+            display_name: "fake".into(),
+            language_id: "fake".into(),
+            state: ServerState::Failed,
+            version: None,
+            detail: detail.into(),
+        })
+    }
+
+    #[test]
+    fn events_of_a_replaced_worker_are_ignored() {
+        let mut mgr = LspManager::new(std::env::temp_dir(), "phpactor".into(), true);
+        let spec = LspServerSpec {
+            id: "fake".into(),
+            display_name: "fake".into(),
+            binary: "glcode-no-such-server".into(),
+            args: Vec::new(),
+            languages: vec!["fake".into()],
+            priority: 1,
+            license: String::new(),
+            sha256_checksum: None,
+        };
+        let (tx, _cmd_rx) = mpsc::channel();
+        mgr.servers.insert(
+            "fake".into(),
+            RunningServer {
+                spec,
+                worker: 2,
+                tx,
+                _handle: thread::spawn(|| {}),
+            },
+        );
+
+        // Worker 1 was replaced by worker 2 (Restart Language Servers) and reports only now.
+        mgr.ev_tx
+            .send((1, failed("server stopped responding")))
+            .unwrap();
+        assert!(mgr.poll_events().is_empty());
+        assert!(mgr.servers.contains_key("fake"));
+        assert!(mgr.statuses().is_empty());
+        assert!(mgr.restarts.is_empty());
+
+        // The current worker's failure still restarts the server.
+        mgr.ev_tx
+            .send((2, failed("server stopped responding")))
+            .unwrap();
+        assert_eq!(mgr.poll_events().len(), 1);
+        assert!(!mgr.servers.contains_key("fake"));
+        assert_eq!(mgr.restarts.get("fake"), Some(&1));
     }
 }
