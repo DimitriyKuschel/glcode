@@ -745,6 +745,7 @@ version = "0.1.0"
 dependencies = [
  "glcode-common",
  "glcode-index",
+ "globset",
  "regex",
  "serde",
 ]

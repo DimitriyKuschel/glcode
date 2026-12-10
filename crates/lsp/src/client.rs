@@ -146,6 +146,111 @@ pub struct LspInlayHint {
     pub kind: i64,
 }
 
+/// What happened to a file on disk (LSP `FileChangeType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChangeKind {
+    Created,
+    Changed,
+    Deleted,
+}
+
+impl FileChangeKind {
+    /// The `FileChangeType` sent to the server.
+    fn lsp_type(self) -> f64 {
+        match self {
+            Self::Created => 1.0,
+            Self::Changed => 2.0,
+            Self::Deleted => 3.0,
+        }
+    }
+
+    /// The `WatchKind` bit a watcher needs to receive this change.
+    fn watch_kind_bit(self) -> i64 {
+        match self {
+            Self::Created => 1,
+            Self::Changed => 2,
+            Self::Deleted => 4,
+        }
+    }
+}
+
+/// A file that changed on disk without going through the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedFileChange {
+    /// Absolute path.
+    pub path: PathBuf,
+    pub kind: FileChangeKind,
+    /// LSP language id of the file (`""` if none): a server that registered no file watchers
+    /// gets the changes of its own languages.
+    pub language_id: String,
+}
+
+/// A `FileSystemWatcher` registered by the server for `workspace/didChangeWatchedFiles`.
+struct FileWatcher {
+    /// Directory of a relative pattern: the glob is matched against the path below it.
+    /// `None` for a plain pattern, which is matched against the absolute path, as VS Code does.
+    base: Option<PathBuf>,
+    glob: globset::GlobMatcher,
+    /// `WatchKind` bits: Create = 1, Change = 2, Delete = 4.
+    kind: i64,
+}
+
+impl FileWatcher {
+    fn matches(&self, change: &WatchedFileChange) -> bool {
+        if self.kind & change.kind.watch_kind_bit() == 0 {
+            return false;
+        }
+        match &self.base {
+            Some(base) => change
+                .path
+                .strip_prefix(base)
+                .is_ok_and(|rel| self.glob.is_match(rel)),
+            None => self.glob.is_match(&change.path),
+        }
+    }
+}
+
+const DID_CHANGE_WATCHED_FILES: &str = "workspace/didChangeWatchedFiles";
+
+/// Servers that watch their files themselves, more completely than GLCode's workspace watcher
+/// (which skips gitignored files and everything outside the project). Offering them
+/// `didChangeWatchedFiles` registration would make them stop.
+const SELF_WATCHING_SERVERS: &[&str] = &["rust-analyzer"];
+
+/// Parses the watchers of a `workspace/didChangeWatchedFiles` registration: plain glob
+/// patterns (`**/*.go`) and relative patterns (`{ baseUri, pattern }`, whose base is a URI or a
+/// workspace folder).
+fn parse_file_watchers(register_options: &JsonValue) -> Vec<FileWatcher> {
+    let watchers = register_options
+        .get("watchers")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_default();
+    watchers
+        .iter()
+        .filter_map(|w| {
+            let glob_pattern = w.get("globPattern")?;
+            let (base, pattern) = match glob_pattern.as_str() {
+                Some(pattern) => (None, pattern),
+                None => {
+                    let base_uri = glob_pattern.get("baseUri")?;
+                    let base_uri = base_uri
+                        .as_str()
+                        .or_else(|| base_uri.get("uri")?.as_str())?;
+                    let pattern = glob_pattern.get("pattern")?.as_str()?;
+                    (Some(file_uri_to_path(base_uri)?), pattern)
+                }
+            };
+            let glob = globset::GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .ok()?
+                .compile_matcher();
+            let kind = w.get("kind").and_then(JsonValue::as_i64).unwrap_or(7);
+            Some(FileWatcher { base, glob, kind })
+        })
+        .collect()
+}
+
 /// Options for spawning `gopls`.
 #[derive(Debug, Clone)]
 pub struct LspLaunchConfig {
@@ -176,7 +281,10 @@ pub struct LspClient {
     reader: Option<std::thread::JoinHandle<()>>,
     next_id: i64,
     workspace_root: PathBuf,
-    default_language_id: String,
+    /// Language ids of the server's spec; the first one is the default for `didOpen`.
+    languages: Vec<String>,
+    /// The server is not offered file watching ([`SELF_WATCHING_SERVERS`]).
+    watches_files_itself: bool,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
 }
@@ -206,6 +314,8 @@ struct ClientShared {
     /// Diagnostics exactly as the server sent them, per URI: `codeAction` requests must pass
     /// them back in `context.diagnostics` for servers to offer quick fixes.
     raw_diagnostics: Mutex<HashMap<String, Vec<JsonValue>>>,
+    /// File watchers the server registered, by registration id.
+    file_watchers: Mutex<HashMap<String, Vec<FileWatcher>>>,
 }
 
 impl ClientShared {
@@ -272,6 +382,14 @@ impl ClientShared {
                         "workspace/applyEdit" => {
                             JsonValue::obj([("applied", JsonValue::Bool(false))])
                         }
+                        "client/registerCapability" => {
+                            self.register_file_watchers(incoming.get("params"));
+                            JsonValue::Null
+                        }
+                        "client/unregisterCapability" => {
+                            self.unregister_file_watchers(incoming.get("params"));
+                            JsonValue::Null
+                        }
                         "workspace/workspaceFolders" => JsonValue::Null,
                         _ => JsonValue::Null,
                     };
@@ -315,6 +433,45 @@ impl ClientShared {
             .as_ref()
         {
             hook();
+        }
+    }
+
+    /// Keeps the file watchers of a `client/registerCapability` request (other dynamic
+    /// registrations are acknowledged but ignored).
+    fn register_file_watchers(&self, params: Option<&JsonValue>) {
+        let registrations = params
+            .and_then(|p| p.get("registrations"))
+            .and_then(JsonValue::as_array)
+            .unwrap_or_default();
+        let mut file_watchers = self.file_watchers.lock().unwrap_or_else(|e| e.into_inner());
+        for reg in registrations {
+            if reg.get("method").and_then(JsonValue::as_str) != Some(DID_CHANGE_WATCHED_FILES) {
+                continue;
+            }
+            let Some(id) = reg.get("id").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let watchers = reg
+                .get("registerOptions")
+                .map(parse_file_watchers)
+                .unwrap_or_default();
+            if !watchers.is_empty() {
+                file_watchers.insert(id.to_string(), watchers);
+            }
+        }
+    }
+
+    fn unregister_file_watchers(&self, params: Option<&JsonValue>) {
+        // The protocol spells this field `unregisterations`.
+        let unregistrations = params
+            .and_then(|p| p.get("unregisterations"))
+            .and_then(JsonValue::as_array)
+            .unwrap_or_default();
+        let mut file_watchers = self.file_watchers.lock().unwrap_or_else(|e| e.into_inner());
+        for unreg in unregistrations {
+            if let Some(id) = unreg.get("id").and_then(JsonValue::as_str) {
+                file_watchers.remove(id);
+            }
         }
     }
 
@@ -493,6 +650,7 @@ impl LspClient {
             doc_texts: Mutex::new(HashMap::new()),
             on_diagnostics: Mutex::new(None),
             raw_diagnostics: Mutex::new(HashMap::new()),
+            file_watchers: Mutex::new(HashMap::new()),
         });
         let reader_shared = Arc::clone(&shared);
         let reader = std::thread::Builder::new()
@@ -504,11 +662,8 @@ impl LspClient {
             reader: Some(reader),
             next_id: 1,
             workspace_root: canonical,
-            default_language_id: spec
-                .languages
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "plaintext".into()),
+            languages: spec.languages.clone(),
+            watches_files_itself: SELF_WATCHING_SERVERS.contains(&spec.id.as_str()),
             server_name: None,
             server_version: None,
         };
@@ -540,6 +695,26 @@ impl LspClient {
             .and_then(|s| s.to_str())
             .unwrap_or("workspace")
             .to_string();
+
+        let mut workspace_capabilities = vec![
+            (
+                "symbol",
+                JsonValue::obj([("dynamicRegistration", JsonValue::Bool(false))]),
+            ),
+            (
+                "workspaceEdit",
+                JsonValue::obj([("documentChanges", JsonValue::Bool(true))]),
+            ),
+        ];
+        if !self.watches_files_itself {
+            workspace_capabilities.push((
+                "didChangeWatchedFiles",
+                JsonValue::obj([
+                    ("dynamicRegistration", JsonValue::Bool(true)),
+                    ("relativePatternSupport", JsonValue::Bool(true)),
+                ]),
+            ));
+        }
 
         let params = JsonValue::obj([
             ("processId", JsonValue::Number(std::process::id() as f64)),
@@ -654,19 +829,7 @@ impl LspClient {
                             ("publishDiagnostics", JsonValue::obj([])),
                         ]),
                     ),
-                    (
-                        "workspace",
-                        JsonValue::obj([
-                            (
-                                "symbol",
-                                JsonValue::obj([("dynamicRegistration", JsonValue::Bool(false))]),
-                            ),
-                            (
-                                "workspaceEdit",
-                                JsonValue::obj([("documentChanges", JsonValue::Bool(true))]),
-                            ),
-                        ]),
-                    ),
+                    ("workspace", JsonValue::obj(workspace_capabilities)),
                 ]),
             ),
         ]);
@@ -701,7 +864,7 @@ impl LspClient {
     ) -> io::Result<String> {
         let uri = self.resolve_uri(file_path)?;
         let lang = if language_id.is_empty() {
-            self.default_language_id.as_str()
+            self.languages.first().map_or("plaintext", String::as_str)
         } else {
             language_id
         };
@@ -731,8 +894,7 @@ impl LspClient {
             fs::canonicalize(self.workspace_root.join(file_path))?
         };
         let text = fs::read_to_string(&abs)?;
-        let lang = self.default_language_id.clone();
-        self.did_open_text(&abs, &lang, 1, &text)
+        self.did_open_text(&abs, "", 1, &text)
     }
 
     pub fn did_change(
@@ -790,6 +952,47 @@ impl LspClient {
                 "textDocument",
                 JsonValue::obj([("uri", JsonValue::String(uri))]),
             )]),
+        )
+    }
+
+    /// Sends one `workspace/didChangeWatchedFiles` with the changes the server watches: those
+    /// matching a watcher it registered or, while it has none, those in its languages. A server
+    /// that watches files itself gets nothing.
+    pub fn did_change_watched_files(&mut self, changes: &[WatchedFileChange]) -> io::Result<()> {
+        if self.watches_files_itself {
+            return Ok(());
+        }
+        let events: Vec<JsonValue> = {
+            let file_watchers = self
+                .shared
+                .file_watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            changes
+                .iter()
+                .filter(|change| {
+                    if file_watchers.is_empty() {
+                        self.languages
+                            .iter()
+                            .any(|l| l.eq_ignore_ascii_case(&change.language_id))
+                    } else {
+                        file_watchers.values().flatten().any(|w| w.matches(change))
+                    }
+                })
+                .map(|change| {
+                    JsonValue::obj([
+                        ("uri", JsonValue::String(path_to_file_uri(&change.path))),
+                        ("type", JsonValue::Number(change.kind.lsp_type())),
+                    ])
+                })
+                .collect()
+        };
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.notify(
+            DID_CHANGE_WATCHED_FILES,
+            JsonValue::obj([("changes", JsonValue::Array(events))]),
         )
     }
 
@@ -1333,12 +1536,14 @@ impl LspClient {
     }
 
     fn resolve_uri(&self, file_path: &Path) -> io::Result<String> {
-        let abs = if file_path.is_absolute() {
-            fs::canonicalize(file_path)?
-        } else {
-            fs::canonicalize(self.workspace_root.join(file_path))?
-        };
-        Ok(path_to_file_uri(&abs))
+        let abs = self.workspace_root.join(file_path);
+        // A file deleted on disk (its tab is closed, or still edited) has no canonical path:
+        // resolve its directory so the URI matches the one it was opened with.
+        let canonical = fs::canonicalize(&abs)
+            .ok()
+            .or_else(|| Some(fs::canonicalize(abs.parent()?).ok()?.join(abs.file_name()?)))
+            .unwrap_or(abs);
+        Ok(path_to_file_uri(&canonical))
     }
 
     fn pos_params(
@@ -1782,5 +1987,46 @@ mod uri_and_position_tests {
         assert_eq!(utf16_to_char_col(line, 14), 13);
         assert_eq!(utf16_to_char_col(line, 0), 0);
         assert_eq!(nth_line("a\r\nbc\n", 1), Some("bc"));
+    }
+}
+
+#[cfg(test)]
+mod file_watcher_tests {
+    use super::*;
+
+    #[test]
+    fn registered_watchers_match_paths_and_watch_kinds() {
+        let options = parse_json(
+            r#"{"watchers": [
+                {"globPattern": "**/*.{go,mod,sum,work}"},
+                {"globPattern": "/repo/docs/*.md", "kind": 4},
+                {"globPattern": {"baseUri": "file:///work/%5Bapp%5D", "pattern": "**/*.rs"}},
+                {"globPattern": {"baseUri": {"uri": "file:///lib", "name": "lib"}, "pattern": "*.py"}}
+            ]}"#,
+        )
+        .unwrap();
+        let watchers = parse_file_watchers(&options);
+        assert_eq!(watchers.len(), 4);
+        let watched = |path: &str, kind| {
+            let change = WatchedFileChange {
+                path: PathBuf::from(path),
+                kind,
+                language_id: String::new(),
+            };
+            watchers.iter().any(|w| w.matches(&change))
+        };
+        assert!(watched("/repo/main.go", FileChangeKind::Changed));
+        assert!(watched("/repo/internal/go.sum", FileChangeKind::Created));
+        assert!(!watched("/repo/src/main.rs", FileChangeKind::Changed));
+        // Kind 4 reports deletions only, and `*` stays within one path segment.
+        assert!(watched("/repo/docs/a.md", FileChangeKind::Deleted));
+        assert!(!watched("/repo/docs/a.md", FileChangeKind::Changed));
+        assert!(!watched("/repo/docs/sub/a.md", FileChangeKind::Deleted));
+        // A relative pattern matches below its base only; glob characters in the base
+        // directory's name (`[app]`) are taken literally.
+        assert!(watched("/work/[app]/src/main.rs", FileChangeKind::Changed));
+        assert!(!watched("/work/a/src/main.rs", FileChangeKind::Changed));
+        assert!(watched("/lib/util.py", FileChangeKind::Changed));
+        assert!(!watched("/lib/pkg/util.py", FileChangeKind::Changed));
     }
 }

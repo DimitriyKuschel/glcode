@@ -60,7 +60,7 @@ use glcode_index::trigram::FindReport;
 use glcode_index::watcher::{WatchDelta, WorkspaceWatcher};
 use glcode_index::{IndexReport, WorkspaceIndex};
 use glcode_k8s::KubeConfig;
-use glcode_lsp::{GoTestRunner, LspEvent, LspManager, TestTree};
+use glcode_lsp::{FileChangeKind, GoTestRunner, LspEvent, LspManager, TestTree, WatchedFileChange};
 use glcode_plugin_host::{HostError, PluginHost, PluginState, MARKDOWN_PLUGIN_ID};
 use glcode_vcs::{
     compute_gutter_changes, BlameLine, BranchDetail, CommitGraphNode, FileStatus, FileStatusKind,
@@ -1333,14 +1333,20 @@ impl WorkbenchState {
         self.open_tabs.get_mut(self.active_tab)
     }
 
+    /// Tells the language servers that a tab's document is closed. A tab dropped because its
+    /// file vanished needs this too, or the server keeps the deleted file open with its old text.
+    fn notify_lsp_tab_closed(&mut self, tab: &OpenTab) {
+        let lsp_lang = editor_lang_to_lsp_id(tab.doc.language);
+        if !lsp_lang.is_empty() {
+            self.lsp
+                .notify_close(&self.workspace_root.join(&tab.rel_path), lsp_lang);
+        }
+    }
+
     pub fn close_tab(&mut self, idx: usize) {
         if idx < self.open_tabs.len() {
             let removed = self.open_tabs.remove(idx);
-            let lsp_lang = editor_lang_to_lsp_id(removed.doc.language);
-            if !lsp_lang.is_empty() {
-                self.lsp
-                    .notify_close(&self.workspace_root.join(&removed.rel_path), lsp_lang);
-            }
+            self.notify_lsp_tab_closed(&removed);
             if self.secondary_tab == Some(idx) {
                 self.secondary_tab = None;
             } else if let Some(sec) = self.secondary_tab {
@@ -3149,7 +3155,8 @@ impl WorkbenchState {
         let closed_any = !to_close.is_empty();
         for idx in to_close.into_iter().rev() {
             if idx < self.open_tabs.len() {
-                self.open_tabs.remove(idx);
+                let removed = self.open_tabs.remove(idx);
+                self.notify_lsp_tab_closed(&removed);
                 if self.open_tabs.is_empty() {
                     self.active_tab = 0;
                     self.secondary_tab = None;
@@ -3211,6 +3218,7 @@ impl WorkbenchState {
             let cfg = self.scan_config();
             let delta = self.fs_watcher.poll_now(&cfg);
             if !delta.is_empty() {
+                self.notify_lsp_watched_files(&delta);
                 if let Ok(rep) = self.index.apply_delta(&delta, &cfg) {
                     if rep.indexed_files > 0 || rep.removed_files > 0 || delta.dirs_changed() {
                         report.fs_changed = true;
@@ -3228,6 +3236,8 @@ impl WorkbenchState {
                 deleted: report.closed_tabs.clone(),
                 ..Default::default()
             };
+            // The watcher is advanced past these files below, so it will not report them.
+            self.notify_lsp_watched_files(&delta);
             if let Ok(rep) = self.index.apply_delta(&delta, &cfg) {
                 if rep.indexed_files > 0 || rep.removed_files > 0 {
                     report.fs_changed = true;
@@ -3252,8 +3262,44 @@ impl WorkbenchState {
         report
     }
 
+    /// Tells the language servers about files changed on disk without going through the editor.
+    /// Servers see only open documents through the editor and keep stale contents of all other
+    /// files otherwise (Problems kept errors an agent or `git pull` had fixed).
+    fn notify_lsp_watched_files(&self, delta: &WatchDelta) {
+        let changes = [
+            (&delta.created, FileChangeKind::Created),
+            (&delta.modified, FileChangeKind::Changed),
+            (&delta.deleted, FileChangeKind::Deleted),
+        ]
+        .into_iter()
+        .flat_map(|(rels, kind)| rels.iter().map(move |rel| (rel, kind)))
+        .map(|(rel, kind)| {
+            let path = self.workspace_root.join(rel);
+            let language_id = editor_lang_to_lsp_id(EditorLanguage::from_path(&path)).to_string();
+            WatchedFileChange {
+                path,
+                kind,
+                language_id,
+            }
+        })
+        .collect();
+        self.lsp.notify_watched_files(changes);
+    }
+
+    /// Re-captures the watcher baseline after a full rescan. The changes the watcher has not
+    /// reported yet still go to the language servers, which a rescan of the index does not inform.
+    fn rebaseline_fs_watcher(&mut self, cfg: &ScanConfig) {
+        if self.fs_watcher.is_seeded() {
+            let delta = self.fs_watcher.poll_now(cfg);
+            self.notify_lsp_watched_files(&delta);
+        } else {
+            self.fs_watcher.resync(cfg);
+        }
+    }
+
     /// Applies a `WatchDelta` produced by the workspace filesystem watcher, incrementally updating
-    /// the index, open tabs, and Git status (including untracked/modified/deleted working-tree files).
+    /// the index, open tabs, language servers, and Git status (including untracked/modified/deleted
+    /// working-tree files).
     pub fn apply_external_fs_delta(&mut self, delta: WatchDelta) -> DiskSyncReport {
         let mut report = DiskSyncReport::default();
         self.sync_open_tabs(&mut report);
@@ -3261,6 +3307,17 @@ impl WorkbenchState {
         let cfg = self.scan_config();
         let has_fs_events = !delta.is_empty();
         if has_fs_events {
+            self.notify_lsp_watched_files(&delta);
+            // The delta may come from the GUI's background watcher: advance this one too, or
+            // its next poll (after a Git operation, a reload) reports these files again.
+            for rel in delta
+                .created
+                .iter()
+                .chain(&delta.modified)
+                .chain(&delta.deleted)
+            {
+                self.fs_watcher.record_file(rel);
+            }
             if let Ok(rep) = self.index.apply_delta(&delta, &cfg) {
                 if rep.indexed_files > 0 || rep.removed_files > 0 || delta.dirs_changed() {
                     report.fs_changed = true;
@@ -3341,7 +3398,7 @@ impl WorkbenchState {
         self.k8s_config = KubeConfig::discover_default().ok();
 
         self.refresh_git();
-        self.fs_watcher.resync(&cfg);
+        self.rebaseline_fs_watcher(&cfg);
 
         report.fs_changed = true;
         report.git_changed = true;
@@ -3767,7 +3824,7 @@ impl WorkbenchState {
         let root = self.workspace_root.clone();
         self.extra_dirs.retain(|d| root.join(d).is_dir());
         self.refresh_git();
-        self.fs_watcher.resync(&cfg);
+        self.rebaseline_fs_watcher(&cfg);
     }
 
     /// Creates a file (`is_dir == false`) or directory under `parent_rel`. `name` may contain
@@ -3978,7 +4035,8 @@ impl WorkbenchState {
                 .iter()
                 .any(|r| fileops::rel_is_same_or_inside(&self.open_tabs[idx].rel_path, r));
             if gone {
-                self.open_tabs.remove(idx);
+                let removed = self.open_tabs.remove(idx);
+                self.notify_lsp_tab_closed(&removed);
                 if self.active_tab > idx || self.active_tab >= self.open_tabs.len() {
                     self.active_tab = self.active_tab.saturating_sub(1);
                 }
