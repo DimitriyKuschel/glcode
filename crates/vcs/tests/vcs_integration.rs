@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glcode_vcs::{
     build_partial_stage_patch, compute_gutter_changes, parse_conflict_markers, parse_unified_diff,
     three_way_auto_merge, ChangelistManager, CommitOptions, DiffLineKind, GitRepo,
-    GutterChangeKind, InteractiveRebasePlan, LogFilter, RebaseAction, RebaseStep, ResolutionChoice,
+    GutterChangeKind, InteractiveRebasePlan, LogFilter, RebaseAction, RebaseStep, ResetMode,
+    ResolutionChoice, VcsError,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -347,6 +348,54 @@ fn branches_merge_cherry_pick_log_graph_and_interactive_rebase_plan() {
     // Invalid plan with leading squash must fail validation
     plan.set_action(0, RebaseAction::Squash).unwrap();
     assert!(plan.validate().is_err());
+}
+
+#[test]
+fn checkout_and_reset_accept_revisions_and_refuse_options() {
+    let (_dir, repo) = init_temp_repo("revs");
+    let file = repo.root().join("a.txt");
+    fs::write(&file, "1\n").unwrap();
+    repo.stage_file("a.txt").unwrap();
+    let first = repo.commit(&CommitOptions::new("first")).unwrap();
+    fs::write(&file, "2\n").unwrap();
+    repo.stage_file("a.txt").unwrap();
+    repo.commit(&CommitOptions::new("second")).unwrap();
+
+    repo.checkout_new_branch("from-first", Some(&first))
+        .unwrap();
+    assert_eq!(repo.current_branch().unwrap(), "from-first");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "1\n");
+
+    repo.checkout("main").unwrap();
+    repo.reset("HEAD~1", ResetMode::Hard).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "1\n");
+
+    let clone_dir = TempDir::new("revs-clone");
+    let clone = GitRepo::clone_repo(
+        &repo.root().to_string_lossy(),
+        &clone_dir.path().join("clone"),
+    )
+    .unwrap();
+    clone
+        .checkout_remote_branch("origin/from-first", None)
+        .unwrap();
+    assert_eq!(clone.current_branch().unwrap(), "from-first");
+    assert_eq!(
+        clone
+            .run_git(&["rev-parse", "--abbrev-ref", "@{upstream}"])
+            .unwrap()
+            .trim(),
+        "origin/from-first"
+    );
+
+    // `checkout -f --` would discard the local edit.
+    fs::write(&file, "local edit\n").unwrap();
+    let refused = |r: Result<(), VcsError>| matches!(r, Err(VcsError::InvalidRevision(_)));
+    assert!(refused(repo.checkout("-f")));
+    assert!(refused(repo.checkout_new_branch("forced", Some("-f"))));
+    assert!(refused(clone.checkout_remote_branch("-f", Some("forced"))));
+    assert!(refused(repo.reset("--hard", ResetMode::Soft).map(drop)));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "local edit\n");
 }
 
 #[test]

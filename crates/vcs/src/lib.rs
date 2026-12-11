@@ -60,6 +60,9 @@ pub enum VcsError {
     #[error("invalid rebase plan: {0}")]
     InvalidRebasePlan(String),
 
+    #[error("invalid revision `{0}`: a revision cannot start with `-`")]
+    InvalidRevision(String),
+
     #[error("changelist error: {0}")]
     Changelist(String),
 }

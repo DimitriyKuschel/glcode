@@ -56,6 +56,7 @@ See **[docs/PLATFORM_SUPPORT.md](docs/PLATFORM_SUPPORT.md)** for per-OS dependen
 ### 1. Install Prerequisites
 
 - **Rust toolchain** (stable; selected by [`rust-toolchain.toml`](rust-toolchain.toml))
+- **Git 2.34 or newer** for the Git tools (Ubuntu 22.04 ships 2.34.1)
 - **System libraries:**
   - **Ubuntu / Debian:**
     ```bash

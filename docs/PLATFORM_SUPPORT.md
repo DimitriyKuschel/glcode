@@ -27,6 +27,8 @@ GLCode is developed and tested primarily on Linux `x86_64` under both **Wayland*
 
 ### System Dependencies
 
+The Git tools run the system `git` and need **Git 2.34 or newer**: Ubuntu 22.04 ships 2.34.1, Debian 12 2.39, Ubuntu 24.04 2.43. CI runs the `glcode-vcs` tests against the Ubuntu 22.04 package.
+
 #### Ubuntu / Debian (22.04+, Debian 12+)
 
 ```bash

@@ -50,6 +50,25 @@ jobs:
       - name: Test full workspace (with GUI feature)
         run: cargo test --workspace
 
+  test-oldest-git:
+    name: Test (Git 2.34, Ubuntu 22.04)
+    # The runners have the latest Git; the oldest supported one (docs/PLATFORM_SUPPORT.md) is
+    # the distribution package of Ubuntu 22.04.
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Install Git and a C toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl gcc git libc6-dev
+          git --version
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test glcode-vcs
+        run: cargo test -p glcode-vcs
+
   test-macos:
     name: Test (macOS)
     runs-on: macos-latest
