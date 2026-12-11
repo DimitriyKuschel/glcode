@@ -35,6 +35,20 @@ pub(crate) fn git_command(dir: Option<&Path>) -> Command {
     cmd
 }
 
+/// Checks a revision passed to `git checkout` or `git reset`, followed by `--`.
+///
+/// Those commands get no `--end-of-options`: git before 2.44 kept the marker among their
+/// arguments, so `checkout --end-of-options <rev> --` failed with "only one reference expected"
+/// and `reset` failed too. Without the marker a revision that starts with `-` would be parsed
+/// as an option, so it is refused; branch and tag names cannot start with `-` and commit ids
+/// never do.
+fn revision_arg(rev: &str) -> Result<&str, VcsError> {
+    if rev.starts_with('-') {
+        return Err(VcsError::InvalidRevision(rev.to_string()));
+    }
+    Ok(rev)
+}
+
 /// Extra environment for network operations. When the IDE was started from a terminal, ssh
 /// would ask for a passphrase or host-key confirmation on that terminal and the GUI would hang;
 /// in that case ssh runs in batch mode (unless the user configured their own ssh command).
@@ -466,9 +480,9 @@ impl GitRepo {
 
     /// Checks out a branch, tag, or commit.
     pub fn checkout(&self, target: &str) -> Result<(), VcsError> {
-        // `--end-of-options` + trailing `--`: `target` is always a revision, never an option
-        // (a tag named `-f`) or a pathspec (`.` would otherwise discard local changes).
-        self.run_git(&["checkout", "--end-of-options", target, "--"])?;
+        // The trailing `--` keeps `target` from being read as a pathspec (`.` would otherwise
+        // discard local changes).
+        self.run_git(&["checkout", revision_arg(target)?, "--"])?;
         Ok(())
     }
 
@@ -936,8 +950,7 @@ impl GitRepo {
     ) -> Result<(), VcsError> {
         let mut args = vec!["checkout", "-b", name];
         if let Some(sp) = start_point {
-            args.push("--end-of-options");
-            args.push(sp);
+            args.extend([revision_arg(sp)?, "--"]);
         }
         self.run_git(&args)?;
         Ok(())
@@ -960,8 +973,8 @@ impl GitRepo {
             "-b",
             &derived,
             "--track",
-            "--end-of-options",
-            remote_branch,
+            revision_arg(remote_branch)?,
+            "--",
         ])?;
         Ok(())
     }
@@ -1020,7 +1033,7 @@ impl GitRepo {
 
     /// Resets `HEAD` to `target` using `mode` (`--soft`, `--mixed`, or `--hard`).
     pub fn reset(&self, target: &str, mode: ResetMode) -> Result<String, VcsError> {
-        self.run_git(&["reset", mode.flag(), "--end-of-options", target, "--"])
+        self.run_git(&["reset", mode.flag(), revision_arg(target)?, "--"])
     }
 
     /// Reverts a commit (`git revert [--no-commit] <commit>`).
