@@ -826,11 +826,14 @@ impl LspManager {
             })
     }
 
+    /// Restarts every server (Restart Language Servers) with a new budget of automatic
+    /// restarts, also servers that used theirs up and stayed `Failed`.
     pub fn restart_all(&mut self) {
         for (_, srv) in self.servers.drain() {
             let _ = srv.tx.send(WorkerCmd::Shutdown);
         }
         self.statuses.clear();
+        self.restarts.clear();
         let langs: Vec<String> = self
             .opened_docs
             .values()
@@ -1186,9 +1189,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn events_of_a_replaced_worker_are_ignored() {
-        let mut mgr = LspManager::new(std::env::temp_dir(), "phpactor".into(), true);
+    /// Registers worker `worker` as the running "fake" server, as `spawn_worker` would.
+    fn run_fake_server(mgr: &mut LspManager, worker: u64) {
         let spec = LspServerSpec {
             id: "fake".into(),
             display_name: "fake".into(),
@@ -1199,16 +1201,23 @@ mod tests {
             license: String::new(),
             sha256_checksum: None,
         };
-        let (tx, _cmd_rx) = mpsc::channel();
+        // The receiver is dropped: commands to the worker, like `Shutdown`, go nowhere.
+        let (tx, _) = mpsc::channel();
         mgr.servers.insert(
             "fake".into(),
             RunningServer {
                 spec,
-                worker: 2,
+                worker,
                 tx,
                 _handle: thread::spawn(|| {}),
             },
         );
+    }
+
+    #[test]
+    fn events_of_a_replaced_worker_are_ignored() {
+        let mut mgr = LspManager::new(std::env::temp_dir(), "phpactor".into(), true);
+        run_fake_server(&mut mgr, 2);
 
         // Worker 1 was replaced by worker 2 (Restart Language Servers) and reports only now.
         mgr.ev_tx
@@ -1225,6 +1234,35 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.poll_events().len(), 1);
         assert!(!mgr.servers.contains_key("fake"));
+        assert_eq!(mgr.restarts.get("fake"), Some(&1));
+    }
+
+    #[test]
+    fn restart_all_gives_a_new_budget_of_automatic_restarts() {
+        /// Crashes the server run by `worker`. A crash within the budget clears the status, so
+        /// the server is started again; once the budget is used up it stays `Failed`.
+        fn crash(mgr: &mut LspManager, worker: u64) -> Option<ServerState> {
+            run_fake_server(mgr, worker);
+            mgr.ev_tx
+                .send((worker, failed("server exited unexpectedly")))
+                .unwrap();
+            mgr.poll_events();
+            mgr.statuses().first().map(|s| s.state)
+        }
+
+        let mut mgr = LspManager::new(std::env::temp_dir(), "phpactor".into(), true);
+        let budget = u64::from(MAX_AUTO_RESTARTS);
+        for worker in 1..=budget {
+            assert_eq!(crash(&mut mgr, worker), None, "crash {worker} is restarted");
+        }
+        assert_eq!(crash(&mut mgr, budget + 1), Some(ServerState::Failed));
+
+        mgr.restart_all();
+        assert_eq!(
+            crash(&mut mgr, budget + 2),
+            None,
+            "restarted after a manual restart"
+        );
         assert_eq!(mgr.restarts.get("fake"), Some(&1));
     }
 }
