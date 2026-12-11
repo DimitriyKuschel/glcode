@@ -1622,11 +1622,35 @@ impl DatabaseManager {
         if needs_one_session {
             return Ok(vec![self.execute_query(connection_id, script)?]);
         }
+        // A SQLite data source keeps one connection. When a statement fails inside a
+        // transaction this script opened, roll it back: otherwise the connection stays in it,
+        // later statements join it and the next `BEGIN` fails. A transaction that was open
+        // before the script started is left to the user.
+        let mut opened_here = false;
         let mut results = Vec::with_capacity(spans.len());
         for span in spans {
-            results.push(self.execute_query(connection_id, &span.sql)?);
+            opened_here |= engine == DbEngineKind::Sqlite && self.sqlite_autocommit(connection_id);
+            match self.execute_query(connection_id, &span.sql) {
+                Ok(r) => results.push(r),
+                Err(e) => {
+                    if opened_here && !self.sqlite_autocommit(connection_id) {
+                        let _ = self.sqlite_conns[connection_id]
+                            .conn
+                            .execute_batch("ROLLBACK");
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(results)
+    }
+
+    /// Whether the data source's SQLite connection is outside a transaction; also when it
+    /// is not open yet.
+    fn sqlite_autocommit(&self, connection_id: &str) -> bool {
+        self.sqlite_conns
+            .get(connection_id)
+            .is_none_or(|c| c.conn.is_autocommit())
     }
 
     pub fn introspect_schema(&mut self, connection_id: &str) -> DbResult<SchemaTree> {
@@ -2279,6 +2303,40 @@ mod stale_edit_tests {
         assert!(conn.conn.is_autocommit());
         let n = conn.execute_query("SELECT count(*) FROM t").unwrap();
         assert_eq!(n.rows[0][0], CellValue::Int(0));
+    }
+
+    #[test]
+    fn failed_console_script_rolls_back_the_transaction_it_opened() {
+        let mut mgr = DatabaseManager::new();
+        mgr.add_connection(ConnectionConfig::sqlite_memory("mem", "In-Memory SQLite"));
+        let count = |mgr: &mut DatabaseManager| {
+            mgr.execute_query("mem", "SELECT count(*) FROM t")
+                .unwrap()
+                .rows[0][0]
+                .clone()
+        };
+        let in_transaction = |mgr: &DatabaseManager| !mgr.sqlite_conns["mem"].conn.is_autocommit();
+        mgr.execute_script("mem", "CREATE TABLE t (x);").unwrap();
+
+        let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO nope VALUES (1);";
+        assert!(mgr.execute_script("mem", script).is_err());
+        assert!(!in_transaction(&mgr));
+        assert_eq!(count(&mut mgr), CellValue::Int(0));
+
+        // A transaction opened before the script is left open, with what the script ran in it.
+        mgr.execute_query("mem", "BEGIN").unwrap();
+        mgr.execute_query("mem", "INSERT INTO t VALUES (2)")
+            .unwrap();
+        let script = "INSERT INTO t VALUES (3); INSERT INTO nope VALUES (1);";
+        assert!(mgr.execute_script("mem", script).is_err());
+        assert!(in_transaction(&mgr));
+        assert_eq!(count(&mut mgr), CellValue::Int(2));
+
+        // Unless the script ended it and opened its own.
+        let script = "COMMIT; BEGIN; INSERT INTO t VALUES (4); INSERT INTO nope VALUES (1);";
+        assert!(mgr.execute_script("mem", script).is_err());
+        assert!(!in_transaction(&mgr));
+        assert_eq!(count(&mut mgr), CellValue::Int(2));
     }
 
     #[test]
