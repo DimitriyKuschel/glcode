@@ -1491,6 +1491,18 @@ impl DatabaseManager {
                 "Connection is marked Read-only; mutating statements are blocked.".into(),
             ));
         }
+        // Each run is a new CLI process, so a transaction cannot span runs: a `BEGIN` run on
+        // its own ends with its session, the statements run after it are committed one by
+        // one, and a `ROLLBACK` run later has nothing to undo. Refuse instead of pretending.
+        if cfg.engine != DbEngineKind::Redis {
+            let spans = split_sql_statements_for(script, cfg.engine);
+            if !spans.is_empty() && spans.iter().all(|s| is_transaction_statement(&s.sql)) {
+                let first = strip_leading_sql_comments(&spans[0].sql);
+                return Err(DbError::LoneTransactionStatement(
+                    first.lines().next().unwrap_or_default().trim().to_string(),
+                ));
+            }
+        }
         let statements: Vec<String> = if !as_script {
             vec![script.to_string()]
         } else if cfg.engine == DbEngineKind::Redis {
@@ -2021,6 +2033,124 @@ mod read_only_tests {
     }
 }
 
+#[cfg(test)]
+mod transaction_statement_tests {
+    use super::*;
+
+    #[test]
+    fn transaction_statements_are_recognised() {
+        for tx in [
+            "BEGIN",
+            "begin work",
+            "-- c\n/* d */ START TRANSACTION READ ONLY",
+            "COMMIT",
+            "END",
+            "ABORT",
+            "ROLLBACK TO SAVEPOINT a",
+            "SAVEPOINT a",
+            "RELEASE SAVEPOINT a",
+            "SET autocommit = 0",
+            "set @@autocommit=0",
+            "SET SESSION autocommit = 0",
+            "SET @@session.autocommit = 0",
+        ] {
+            assert!(is_transaction_statement(tx), "{tx}");
+        }
+        for other in [
+            "COMMIT PREPARED 'tx1'",
+            "ROLLBACK PREPARED 'tx1'",
+            "SET GLOBAL autocommit = 0",
+            "SET search_path = app",
+            "UPDATE t SET x = 1",
+            "START SLAVE",
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "",
+        ] {
+            assert!(!is_transaction_statement(other), "{other}");
+        }
+        // Execute All sends a script with any of these to one session.
+        for session in [
+            "-- c\nBEGIN",
+            "START\nTRANSACTION",
+            "# c\nABORT",
+            "/* c */ SET\nsearch_path = app",
+            "CREATE TEMP TABLE x (a int)",
+            "SELECT 1 INTO @a",
+            "USE app",
+        ] {
+            assert!(is_session_statement(session), "{session}");
+        }
+        for other in ["UPDATE t SET x = 1", "CREATE TABLE t (a int)", "SELECT 1"] {
+            assert!(!is_session_statement(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn network_console_refuses_transaction_statements_run_on_their_own() {
+        let mut mgr = DatabaseManager::new();
+        for (id, engine) in [("pg", DbEngineKind::Postgres), ("my", DbEngineKind::MySql)] {
+            mgr.add_connection(ConnectionConfig::network(
+                id,
+                id,
+                engine,
+                "localhost",
+                None,
+                Some("app".into()),
+                Some("app".into()),
+                None,
+            ));
+        }
+        mgr.add_connection(ConnectionConfig::sqlite_memory("lite", "lite"));
+        let job_count = |mgr: &DatabaseManager, id: &str, sql: &str, as_script: bool| {
+            mgr.network_jobs(id, sql, as_script).unwrap().unwrap().len()
+        };
+
+        for id in ["pg", "my"] {
+            for as_script in [false, true] {
+                for sql in [
+                    "BEGIN;",
+                    "ROLLBACK",
+                    "-- undo\nROLLBACK;",
+                    "BEGIN; SAVEPOINT a;",
+                    "SET autocommit = 0;",
+                ] {
+                    let res = mgr.network_jobs(id, sql, as_script);
+                    assert!(
+                        matches!(res, Err(DbError::LoneTransactionStatement(_))),
+                        "{id} {sql}"
+                    );
+                }
+                // A whole transaction goes to one session; other statements run as before.
+                let whole = "BEGIN; UPDATE t SET x = 1; ROLLBACK;";
+                assert_eq!(job_count(&mgr, id, whole, as_script), 1);
+                assert_eq!(job_count(&mgr, id, "UPDATE t SET x = 1;", as_script), 1);
+                assert_eq!(job_count(&mgr, id, "COMMIT PREPARED 'tx1';", as_script), 1);
+            }
+            // Comments and line breaks don't split a transaction run with Execute All (the
+            // console starts with a comment line): the UPDATE would be committed on its own.
+            for script in [
+                "-- header\nBEGIN; UPDATE t SET x = 1; SELECT 1;",
+                "START\nTRANSACTION; UPDATE t SET x = 1;\n-- undo\nROLLBACK;",
+            ] {
+                assert_eq!(job_count(&mgr, id, script, true), 1, "{id} {script}");
+            }
+        }
+        // A trailing `#` comment is not a statement of its own on MySQL.
+        let res = mgr.network_jobs("my", "ROLLBACK; # undo", false);
+        assert!(matches!(res, Err(DbError::LoneTransactionStatement(_))));
+        assert_eq!(job_count(&mgr, "my", "SELECT 1; # note", true), 1);
+        let err = mgr
+            .network_jobs("pg", "-- undo\nROLLBACK;", false)
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("`ROLLBACK` was not run"),
+            "{err}"
+        );
+        // SQLite keeps one connection per data source, so `BEGIN` on its own works there.
+        assert!(mgr.network_jobs("lite", "BEGIN;", false).unwrap().is_none());
+    }
+}
+
 fn build_schema_tree_from_info_schema(database: &str, res: &QueryResult) -> SchemaTree {
     let mut schemas_set: BTreeSet<String> = BTreeSet::new();
     let mut table_map: BTreeMap<(String, String), Vec<ColumnSchema>> = BTreeMap::new();
@@ -2126,27 +2256,47 @@ fn unescape_mysql_tsv_field(raw: &str) -> String {
     out
 }
 
+/// The first three words of a statement after its leading comments, upper-cased; `""` for
+/// missing words. Words are split at anything but letters, digits and `_`, so
+/// `SET @@SESSION.autocommit` gives `SET`, `SESSION`, `AUTOCOMMIT`.
+fn leading_words(sql: &str) -> [String; 3] {
+    let mut words = strip_leading_sql_comments(sql)
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase);
+    std::array::from_fn(|_| words.next().unwrap_or_default())
+}
+
+/// Statements that start or end a transaction or switch autocommit (`BEGIN`, `COMMIT`,
+/// `ROLLBACK TO`, `SAVEPOINT`, PostgreSQL `END`/`ABORT`, MySQL `SET autocommit`): on their own
+/// they only affect later statements of the same session. PostgreSQL `COMMIT PREPARED` /
+/// `ROLLBACK PREPARED` finish a prepared transaction from any session and are not included,
+/// nor is `SET GLOBAL autocommit`, which outlives the session.
+fn is_transaction_statement(sql: &str) -> bool {
+    let [first, second, third] = leading_words(sql);
+    match (first.as_str(), second.as_str(), third.as_str()) {
+        ("COMMIT" | "ROLLBACK", "PREPARED", _) => false,
+        ("BEGIN" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END" | "ABORT", _, _) => true,
+        ("START", "TRANSACTION", _) => true,
+        // `SET autocommit = 0`, `SET @@autocommit = 0`, `SET SESSION autocommit = 0`, ...
+        ("SET", "AUTOCOMMIT", _) | ("SET", "SESSION" | "LOCAL", "AUTOCOMMIT") => true,
+        _ => false,
+    }
+}
+
 /// Statements whose effect lasts for the rest of the session/connection.
 fn is_session_statement(sql: &str) -> bool {
-    let upper = sql.trim_start().to_ascii_uppercase();
-    [
-        "BEGIN",
-        "START TRANSACTION",
-        "COMMIT",
-        "ROLLBACK",
-        "SAVEPOINT",
-        "RELEASE",
-        "SET ",
-        "LOCK ",
-        "CREATE TEMP",
-        "CREATE TEMPORARY",
-        "DECLARE ",
-        "PREPARE ",
-        "USE ",
-    ]
-    .iter()
-    .any(|k| upper.starts_with(k))
-        || upper.starts_with("SELECT") && upper.contains(" INTO @")
+    let [first, second, _] = leading_words(sql);
+    is_transaction_statement(sql)
+        || matches!(
+            first.as_str(),
+            "SET" | "LOCK" | "DECLARE" | "PREPARE" | "USE"
+        )
+        || first == "CREATE" && matches!(second.as_str(), "TEMP" | "TEMPORARY")
+        || first == "SELECT"
+            && strip_leading_sql_comments(sql)
+                .to_ascii_uppercase()
+                .contains(" INTO @")
 }
 
 /// Maps CLI text output to a cell value without losing information: only canonical integer

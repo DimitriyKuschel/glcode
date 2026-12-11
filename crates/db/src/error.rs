@@ -27,6 +27,16 @@ pub enum DbError {
     #[error("table edit error: {0}")]
     EditError(String),
 
+    /// A transaction statement run on its own on an engine whose console starts a new
+    /// session (CLI process) for every run, where it could not affect the next run.
+    #[error(
+        "`{0}` was not run: every run in this console uses a new database session, so a \
+         transaction does not carry over to the next run, and statements run separately are \
+         committed one by one. Run the whole transaction, from BEGIN to COMMIT or ROLLBACK, \
+         at once: select it, or use Execute All."
+    )]
+    LoneTransactionStatement(String),
+
     #[error("CLI adapter command failed ({program}): {stderr}")]
     CommandFailed { program: String, stderr: String },
 }

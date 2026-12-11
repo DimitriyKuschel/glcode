@@ -226,14 +226,14 @@ fn split_with(script: &str, rules: SplitRules) -> Vec<SqlStatementSpan> {
         }
 
         if b == b';' {
-            push_trimmed_statement(script, stmt_start, i, &mut out);
+            push_trimmed_statement(script, stmt_start, i, rules, &mut out);
             stmt_start = i + 1;
         }
         i += 1;
     }
 
     if stmt_start < len {
-        push_trimmed_statement(script, stmt_start, len, &mut out);
+        push_trimmed_statement(script, stmt_start, len, rules, &mut out);
     }
 
     out
@@ -262,12 +262,13 @@ fn push_trimmed_statement(
     script: &str,
     raw_start: usize,
     raw_end: usize,
+    rules: SplitRules,
     out: &mut Vec<SqlStatementSpan>,
 ) {
     let slice = &script[raw_start..raw_end];
     let lead_ws = slice.len() - slice.trim_start().len();
     let trimmed = slice.trim();
-    if trimmed.is_empty() || is_only_comments(trimmed) {
+    if trimmed.is_empty() || is_only_comments(trimmed, rules) {
         return;
     }
     let start_byte = raw_start + lead_ws;
@@ -279,13 +280,15 @@ fn push_trimmed_statement(
     });
 }
 
-fn is_only_comments(sql: &str) -> bool {
+fn is_only_comments(sql: &str, rules: SplitRules) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
             i += 1;
-        } else if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+        } else if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-'
+            || rules.hash_comments && bytes[i] == b'#'
+        {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -1173,6 +1176,14 @@ mod splitter_tests {
         assert_eq!(
             sqls(split_sql_statements_for(script, DbEngineKind::MySql)),
             vec!["SELECT 'it\\'s; x'", "# note; here\nSELECT 2"]
+        );
+        // A trailing `#` comment is not a statement.
+        assert_eq!(
+            sqls(split_sql_statements_for(
+                "SELECT 1; # note",
+                DbEngineKind::MySql
+            )),
+            vec!["SELECT 1"]
         );
         // PostgreSQL: backslash is literal, so `'C:\'` ends the string.
         assert_eq!(
