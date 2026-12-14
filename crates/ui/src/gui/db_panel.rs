@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use glcode_db::{
     export_csv, export_json, export_sql_inserts_for, generate_ddl_for, qualified_table_ident,
-    statement_at_offset, DbEngineKind, ExplainNode, QueryResult, SchemaTree, SortDirection,
+    statement_at_offset_for, DbEngineKind, ExplainNode, QueryResult, SchemaTree, SortDirection,
     SqlCompletionKind, TableEditSession,
 };
 use gtk::prelude::*;
@@ -1897,6 +1897,7 @@ impl DbPanel {
                 .flatten()
                 .or_else(|| self.effective_selected_ds(app))
                 .unwrap_or_else(|| "scratch-sqlite".into());
+            let engine = datasource_engine(app, &ds_id);
 
             let chosen = if let Some((s, e)) = buf.selection_bounds() {
                 let sel = buf
@@ -1917,7 +1918,7 @@ impl DbPanel {
                     .nth(cursor_chars)
                     .map(|(b, _)| b)
                     .unwrap_or(full.len());
-                statement_at_offset(&full, cursor_byte)
+                statement_at_offset_for(&full, cursor_byte, engine)
                     .map(|sp| sp.sql)
                     .unwrap_or(full)
             };
@@ -2068,9 +2069,6 @@ impl DbPanel {
                 .nth(cursor_chars)
                 .map(|(b, _)| b)
                 .unwrap_or(full.len());
-            let stmt = statement_at_offset(&full, cursor_byte)
-                .map(|s| s.sql)
-                .unwrap_or(full);
             let ds_id = self
                 .with_active_tab(|t| match &t.kind {
                     DbTabKind::Console(c) => Some(c.ds_id.clone()),
@@ -2078,6 +2076,10 @@ impl DbPanel {
                 })
                 .flatten()
                 .unwrap_or_else(|| "scratch-sqlite".into());
+            let engine = datasource_engine(app, &ds_id);
+            let stmt = statement_at_offset_for(&full, cursor_byte, engine)
+                .map(|s| s.sql)
+                .unwrap_or(full);
             (ds_id, stmt)
         };
         if stmt.trim().is_empty() {
