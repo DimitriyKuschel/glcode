@@ -736,6 +736,7 @@ db-where-placeholder = Clause WHERE (ex. active = 1) — Entrée pour filtrer
 db-limit = Limite
 db-add-row = Ajouter une ligne
 db-delete-row = Supprimer la ligne
+db-set-null = Mettre à NULL
 db-submit-changes = Valider les changements (Commit)
 db-revert-changes = Annuler les changements
 db-preview-sql = Aperçu SQL

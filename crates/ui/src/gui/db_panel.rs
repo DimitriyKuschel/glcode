@@ -15,8 +15,8 @@ use std::rc::Rc;
 
 use glcode_db::{
     export_csv, export_json, export_sql_inserts_for, generate_ddl_for, qualified_table_ident,
-    statement_at_offset_for, DbEngineKind, ExplainNode, QueryResult, SchemaTree, SortDirection,
-    SqlCompletionKind, TableEditSession,
+    statement_at_offset_for, CellValue, DbEngineKind, ExplainNode, QueryResult, SchemaTree,
+    SortDirection, SqlCompletionKind, TableEditSession,
 };
 use gtk::prelude::*;
 
@@ -34,6 +34,9 @@ const ECOL_KIND: u32 = 2; // "ds" | "schema" | "folder" | "table" | "view" | "co
 const ECOL_DS_ID: u32 = 3;
 const ECOL_OBJ_NAME: u32 = 4; // table/view/column name
 const ECOL_SCHEMA: u32 = 5;
+
+/// Shortcut of Set to NULL in the table editor grid.
+const SET_NULL_SHORTCUT: &str = "Ctrl+Alt+N";
 
 thread_local! {
     static ACTIVE_DB_MENU: RefCell<Option<gtk::Menu>> = const { RefCell::new(None) };
@@ -1678,13 +1681,32 @@ impl DbPanel {
         self.res_grid_scroll.show_all();
     }
 
+    /// Stages `value` for `column` of the loaded table-editor row `orig_row` and redraws the
+    /// grid; a refused edit is shown in the status line.
+    fn stage_table_cell(&self, app: &Rc<App>, orig_row: usize, column: &str, value: CellValue) {
+        self.with_active_tab_mut(|tab| {
+            if let DbTabKind::Table(ref mut td) = tab.kind {
+                td.last_error = td
+                    .session
+                    .as_mut()
+                    .and_then(|s| s.stage_cell_edit(orig_row, column, value).err())
+                    .map(|e| e.to_string());
+            }
+        });
+        self.refresh_active_workspace_view(app);
+    }
+
     fn render_table_editor(&self, app: &Rc<App>, td: &TableTabData) {
         if let Some(child) = self.tbl_grid_scroll.child() {
             self.tbl_grid_scroll.remove(&child);
         }
-        let (l10n, err_hex) = {
+        let (l10n, err_hex, muted_hex) = {
             let wb = app.state.borrow();
-            (wb.l10n.clone(), wb.theme.ui.error.clone())
+            (
+                wb.l10n.clone(),
+                wb.theme.ui.error.clone(),
+                wb.theme.ui.text_muted.clone(),
+            )
         };
 
         if let Some(ref err) = td.last_error {
@@ -1735,24 +1757,28 @@ impl DbPanel {
         }
 
         let ncols = sess.result.columns.len().clamp(1, 64);
-        // Column 0..ncols = display strings; Column ncols = original row index (-1 for pending inserts).
+        // Column 0..ncols = display strings; Column ncols = original row index (-1 for pending
+        // inserts); Column ncols + 1 + i = whether cell i is SQL NULL. NULL is drawn dimmed and
+        // italic, so it can be told from the text "NULL".
+        let null_col = |ci: usize| (ncols + 1 + ci) as u32;
         let mut types = vec![String::static_type(); ncols];
         types.push(i32::static_type());
+        types.extend(vec![bool::static_type(); ncols]);
         let store = gtk::ListStore::new(&types);
 
-        for (orig_idx, row) in &vis {
+        let append_row = |row: &[CellValue], orig_idx: i32| {
             let iter = store.append();
             for (ci, cell) in row.iter().take(ncols).enumerate() {
                 store.set_value(&iter, ci as u32, &cell.to_display_string().to_value());
+                store.set_value(&iter, null_col(ci), &cell.is_null().to_value());
             }
-            store.set_value(&iter, ncols as u32, &(*orig_idx as i32).to_value());
+            store.set_value(&iter, ncols as u32, &orig_idx.to_value());
+        };
+        for (orig_idx, row) in &vis {
+            append_row(row, *orig_idx as i32);
         }
         for ins_row in &sess.pending_inserts {
-            let iter = store.append();
-            for (ci, cell) in ins_row.iter().take(ncols).enumerate() {
-                store.set_value(&iter, ci as u32, &cell.to_display_string().to_value());
-            }
-            store.set_value(&iter, ncols as u32, &(-1i32).to_value());
+            append_row(ins_row, -1);
         }
 
         let grid = gtk::TreeView::with_model(&store);
@@ -1822,11 +1848,42 @@ impl DbPanel {
             let cell = gtk::CellRendererText::new();
             cell.set_padding(8, 3);
             cell.set_property("editable", true);
+            cell.set_property("foreground", &muted_hex);
+            cell.set_property("style", pango::Style::Italic);
+            // Typed text is stored as it is, and leaving an editor without changing its text
+            // stages nothing. A NULL cell's editor starts empty, so opening and leaving it
+            // keeps NULL, while typing `NULL` stores that text.
+            let touched = Rc::new(Cell::new(false));
+            {
+                let store_c = store.clone();
+                let touched = Rc::clone(&touched);
+                let null_col = null_col(ci) as i32;
+                cell.connect_editing_started(move |_, editable, path| {
+                    touched.set(false);
+                    let Some(entry) = editable.downcast_ref::<gtk::Entry>() else {
+                        return;
+                    };
+                    let is_null = store_c.iter(&path).is_some_and(|iter| {
+                        store_c
+                            .value(&iter, null_col)
+                            .get::<bool>()
+                            .unwrap_or(false)
+                    });
+                    if is_null {
+                        entry.set_text("");
+                    }
+                    let touched = Rc::clone(&touched);
+                    entry.connect_changed(move |_| touched.set(true));
+                });
+            }
             {
                 let app_c = Rc::clone(app);
                 let store_c = store.clone();
                 let cname = col_name.clone();
                 cell.connect_edited(move |_, path, new_text| {
+                    if !touched.get() {
+                        return;
+                    }
                     let Some(iter) = store_c.iter(&path) else {
                         return;
                     };
@@ -1853,24 +1910,98 @@ impl DbPanel {
                         })
                         .flatten();
                     let val = glcode_db::editor::parse_cell_input(new_text, col_type.as_deref());
-                    let mut err_msg = None;
-                    db.with_active_tab_mut(|tab| {
-                        if let DbTabKind::Table(ref mut td) = tab.kind {
-                            if let Some(ref mut s) = td.session {
-                                if let Err(e) = s.stage_cell_edit(orig as usize, &cname, val) {
-                                    err_msg = Some(e.to_string());
-                                }
-                            }
-                            td.last_error = err_msg.clone();
-                        }
-                    });
-                    db.refresh_active_workspace_view(&app_c);
+                    db.stage_table_cell(&app_c, orig as usize, &cname, val);
                 });
             }
 
             TreeViewColumnExt::pack_start(&col, &cell, true);
             TreeViewColumnExt::add_attribute(&col, &cell, "text", ci as i32);
+            TreeViewColumnExt::add_attribute(&col, &cell, "foreground-set", null_col(ci) as i32);
+            TreeViewColumnExt::add_attribute(&col, &cell, "style-set", null_col(ci) as i32);
             grid.append_column(&col);
+        }
+
+        // Set to NULL, from a cell's context menu or with Ctrl+Alt+N on the cursor cell. Like
+        // inline editing, it applies to loaded rows, not to rows staged for insertion.
+        let col_names: Vec<String> = sess.result.columns.iter().take(ncols).cloned().collect();
+        let store_c = store.clone();
+        let target_cell = Rc::new(
+            move |grid: &gtk::TreeView, path: &gtk::TreePath, column: &gtk::TreeViewColumn| {
+                let ci = grid.columns().iter().position(|c| c == column)?;
+                let iter = store_c.iter(path)?;
+                let orig = store_c.value(&iter, ncols as i32).get::<i32>().ok()?;
+                Some((usize::try_from(orig).ok()?, col_names.get(ci)?.clone()))
+            },
+        );
+        {
+            let app_c = Rc::clone(app);
+            let target_cell = Rc::clone(&target_cell);
+            let label = l10n.t("db-set-null");
+            grid.connect_button_press_event(move |grid, ev| {
+                // Clicks on the column headers arrive here too, in header coordinates that
+                // `path_at_pos` would map onto a row; only the rows area is a cell.
+                if ev.button() != 3
+                    || ev.event_type() != gdk::EventType::ButtonPress
+                    || ev.window() != grid.bin_window()
+                {
+                    return glib::Propagation::Proceed;
+                }
+                let (x, y) = ev.position();
+                let Some((Some(path), Some(column), _, _)) = grid.path_at_pos(x as i32, y as i32)
+                else {
+                    return glib::Propagation::Proceed;
+                };
+                grid.set_cursor(&path, Some(&column), false);
+                let Some((row, cname)) = target_cell(grid, &path, &column) else {
+                    return glib::Propagation::Stop;
+                };
+                let menu = gtk::Menu::new();
+                add_class(&menu, "glc-context-menu");
+                menu.set_reserve_toggle_size(false);
+                let item = gtk::MenuItem::new();
+                let h = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+                let lbl = gtk::Label::new(Some(&label));
+                lbl.set_halign(gtk::Align::Start);
+                h.pack_start(&lbl, true, true, 0);
+                let sc = gtk::Label::new(Some(SET_NULL_SHORTCUT));
+                add_class(&sc, "glc-muted");
+                add_class(&sc, "glc-small");
+                h.pack_end(&sc, false, false, 0);
+                item.add(&h);
+                let app_c = Rc::clone(&app_c);
+                item.connect_activate(move |_| {
+                    app_c
+                        .panels
+                        .db_panel
+                        .stage_table_cell(&app_c, row, &cname, CellValue::Null);
+                });
+                menu.append(&item);
+                menu.show_all();
+                ACTIVE_DB_MENU.with(|s| *s.borrow_mut() = Some(menu.clone()));
+                menu.popup_at_pointer(Some(ev));
+                glib::Propagation::Stop
+            });
+        }
+        {
+            let app_c = Rc::clone(app);
+            grid.connect_key_press_event(move |grid, ev| {
+                if super::keymap_dialog::event_to_shortcut_string(ev).as_deref()
+                    != Some(SET_NULL_SHORTCUT)
+                {
+                    return glib::Propagation::Proceed;
+                }
+                if let (Some(path), Some(column)) = grid.cursor() {
+                    if let Some((row, cname)) = target_cell(grid, &path, &column) {
+                        app_c.panels.db_panel.stage_table_cell(
+                            &app_c,
+                            row,
+                            &cname,
+                            CellValue::Null,
+                        );
+                    }
+                }
+                glib::Propagation::Stop
+            });
         }
 
         self.tbl_grid_scroll.add(&grid);
