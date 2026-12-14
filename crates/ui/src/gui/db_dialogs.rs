@@ -1535,15 +1535,33 @@ pub(crate) fn show_insert_row_dialog(
     grid.set_margin_top(12);
     grid.set_margin_bottom(12);
 
-    let mut entries = Vec::with_capacity(columns.len());
+    // Every field has its own NULL switch, on until something is typed, so typed text
+    // (including the word `NULL` and, with the switch off, the empty string) is stored as it is.
+    let mut fields = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
         let lbl = form_label(col);
         let ent = gtk::Entry::new();
         ent.set_hexpand(true);
-        ent.set_placeholder_text(Some("NULL"));
+        let null = gtk::CheckButton::with_label("NULL");
+        null.set_active(true);
+        {
+            let null = null.downgrade();
+            ent.connect_changed(move |e| match null.upgrade() {
+                Some(null) if !e.text().is_empty() => null.set_active(false),
+                _ => {}
+            });
+        }
+        {
+            let ent = ent.downgrade();
+            null.connect_toggled(move |b| match ent.upgrade() {
+                Some(ent) if b.is_active() => ent.set_text(""),
+                _ => {}
+            });
+        }
         grid.attach(&lbl, 0, i as i32, 1, 1);
         grid.attach(&ent, 1, i as i32, 1, 1);
-        entries.push(ent);
+        grid.attach(&null, 2, i as i32, 1, 1);
+        fields.push((ent, null));
     }
 
     let sw = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -1554,14 +1572,18 @@ pub(crate) fn show_insert_row_dialog(
     let resp = dlg.run();
     let result = if resp == gtk::ResponseType::Accept {
         Some(
-            entries
+            fields
                 .iter()
                 .enumerate()
-                .map(|(i, e)| {
-                    glcode_db::editor::parse_cell_input(
-                        e.text().as_str(),
-                        column_types.get(i).and_then(|t| t.as_deref()),
-                    )
+                .map(|(i, (e, null))| {
+                    if null.is_active() {
+                        CellValue::Null
+                    } else {
+                        glcode_db::editor::parse_cell_input(
+                            e.text().as_str(),
+                            column_types.get(i).and_then(|t| t.as_deref()),
+                        )
+                    }
                 })
                 .collect(),
         )

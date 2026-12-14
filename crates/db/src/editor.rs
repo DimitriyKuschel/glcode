@@ -742,22 +742,21 @@ pub fn export_sql_inserts_for(
 /// Converts text typed into a table-editor cell into a value for a column of SQL type
 /// `column_type` (`None` when the type is unknown).
 ///
-/// - `NULL` (exactly, upper case) is SQL NULL; anything else in a text-like column is kept
-///   verbatim, including leading zeros (`007`), spaces and the empty string;
+/// - text is kept verbatim, including leading zeros (`007`), spaces, the empty string and
+///   the word `NULL`: SQL NULL is never typed, the table editor sets it with an explicit
+///   action, so any string can be stored;
 /// - integer columns get an integer, `float`/`real`/`double` columns a float;
 /// - `numeric`/`decimal` stay text so no precision is lost (the server casts the literal);
+/// - in a numeric column an empty value or `NULL` (any case) is SQL NULL: neither is a number;
 /// - with an unknown type only canonical integers (`42`, not `007`) become numbers.
 pub fn parse_cell_input(raw: &str, column_type: Option<&str>) -> CellValue {
-    if raw == "NULL" {
-        return CellValue::Null;
-    }
     let ty = column_type.unwrap_or("").to_ascii_lowercase();
     let trimmed = raw.trim();
     let is_int_type = ["int", "serial"].iter().any(|k| ty.contains(k)) && !ty.contains("interval");
     let is_float_type = ["float", "real", "double"].iter().any(|k| ty.contains(k));
     let is_numeric_type =
         is_int_type || is_float_type || ty.contains("numeric") || ty.contains("decimal");
-    if is_numeric_type && trimmed.is_empty() {
+    if is_numeric_type && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NULL")) {
         return CellValue::Null;
     }
     if is_int_type {
@@ -796,11 +795,30 @@ mod cell_input_tests {
             CellValue::Text(String::new())
         );
         assert_eq!(parse_cell_input("", Some("bigint")), CellValue::Null);
-        assert_eq!(parse_cell_input("NULL", Some("text")), CellValue::Null);
+        // The word NULL is text; SQL NULL is set with the editor's "Set to NULL" action.
+        assert_eq!(
+            parse_cell_input("NULL", Some("text")),
+            CellValue::Text("NULL".into())
+        );
+        assert_eq!(
+            parse_cell_input("NULL", Some("varchar(10)")),
+            CellValue::Text("NULL".into())
+        );
+        assert_eq!(
+            parse_cell_input("NULL", None),
+            CellValue::Text("NULL".into())
+        );
         assert_eq!(
             parse_cell_input("null", Some("text")),
             CellValue::Text("null".into())
         );
+        // A numeric column cannot hold the text, so the word still means SQL NULL there.
+        assert_eq!(parse_cell_input("NULL", Some("integer")), CellValue::Null);
+        assert_eq!(
+            parse_cell_input(" null ", Some("numeric(10,2)")),
+            CellValue::Null
+        );
+        assert_eq!(parse_cell_input("NULL", Some("double")), CellValue::Null);
         assert_eq!(
             parse_cell_input("1.50", Some("numeric(10,2)")),
             CellValue::Text("1.50".into())
