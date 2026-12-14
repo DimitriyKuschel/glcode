@@ -420,7 +420,10 @@ fn optimize_go_imports(content: &str) -> Option<String> {
             Some("_") | Some(".") => true,
             Some(a) => used.contains(a),
             // Unknown package name: keep the import rather than risk breaking the build.
-            None => go_default_pkg_name(&path).is_none_or(|pkg| used.contains(pkg)),
+            // A `/vN` path may be referenced by either candidate name, so it stays
+            // only when one of them actually appears in the code.
+            None => go_default_pkg_names(&path)
+                .is_none_or(|pkgs| pkgs.iter().any(|pkg| used.contains(*pkg))),
         };
         if !keep {
             continue;
@@ -508,6 +511,32 @@ fn skip_interpolation(bytes: &[u8], mask: &mut [bool], open: usize) -> usize {
             // interpolation early, or the identifiers after it look unused. The literal
             // itself is not code, so mask it out while skipping.
             q @ (b'\'' | b'"' | b'`') => {
+                // A quote that does not open a string — a Python format-spec fill
+                // character (`f"{x:'<10}"`) or a quote inside a regex literal
+                // (`${v.replace(/"/g, '&quot;')}`) — has no closing quote on its
+                // line. Scanning past the line for one would mask everything up to
+                // the next matching quote in the file as non-code, so treat such a
+                // quote as a plain character. Backtick template literals may span
+                // lines, so they keep the unbounded scan below.
+                if q != b'`' {
+                    let mut j = i + 1;
+                    let mut closed = false;
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        match bytes[j] {
+                            b'\\' => j += 1,
+                            c if c == q => {
+                                closed = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        i += 1;
+                        continue;
+                    }
+                }
                 mask[i] = false;
                 i += 1;
                 while i < bytes.len() {
@@ -553,23 +582,28 @@ fn parse_go_import_spec(line: &str) -> Option<(Option<String>, String)> {
     Some((alias, path))
 }
 
-/// Package name a Go import path is referenced by, when it can be known without reading the
-/// package's sources. Returns `None` when the name is ambiguous (`gopkg.in/yaml.v3` is
-/// package `yaml`, `github.com/segmentio/kafka-go` is `kafka`, `nats.go` is `nats` — but
-/// nothing in the path guarantees that); callers must then keep the import.
-fn go_default_pkg_name(path: &str) -> Option<&str> {
+/// Package name(s) a Go import path may be referenced by, when they can be derived without
+/// reading the package's sources. Returns `None` when the name is ambiguous
+/// (`gopkg.in/yaml.v3` is package `yaml`, `github.com/segmentio/kafka-go` is `kafka`,
+/// `nats.go` is `nats` — but nothing in the path guarantees that); callers must then keep
+/// the import.
+fn go_default_pkg_names(path: &str) -> Option<Vec<&str>> {
+    fn is_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !s.as_bytes()[0].is_ascii_digit()
+    }
     let mut segments = path.rsplit('/');
     let last = segments.next().unwrap_or(path);
     // Major-version suffix directory (`.../v2`): the package may be named after the
-    // previous segment (`github.com/foo/bar/v2` is usually `bar`) or after the version
-    // itself (`k8s.io/api/core/v1` is package `v1`), so the name cannot be known.
+    // previous segment (`github.com/go-chi/chi/v5` is package `chi`) or after the
+    // version itself (`k8s.io/api/core/v1` is package `v1`), so accept either. When
+    // the previous segment is not a plain identifier the name stays unknowable.
     if last.len() >= 2 && last.starts_with('v') && last[1..].bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+        let prev = segments.next()?;
+        return is_ident(prev).then_some(vec![prev, last]);
     }
-    let is_ident = !last.is_empty()
-        && last.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !last.as_bytes()[0].is_ascii_digit();
-    is_ident.then_some(last)
+    is_ident(last).then_some(vec![last])
 }
 
 fn optimize_rust_imports(content: &str) -> Option<String> {
@@ -1286,11 +1320,13 @@ mod optimize_imports_safety_tests {
         assert!(out.contains("use std::io::Write as IoWrite;"), "{out}");
         assert!(!out.contains("btree_map"), "{out}");
 
-        // `k8s.io/api/core/v1` is package `v1`, not `core`; the name is unknowable
-        // from the path, so the import stays.
-        let go = "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"k8s.io/api/core/v1\"\n)\n\nfunc main() { fmt.Println(v1.Pod{}) }\n";
+        // `k8s.io/api/core/v1` is package `v1`, not `core`, so either candidate
+        // name counts as a use; an unused `/vN` import is still removed.
+        let go = "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"k8s.io/api/core/v1\"\n\t\"github.com/go-chi/chi/v5\"\n\t\"github.com/unused/unused/v2\"\n)\n\nfunc main() { fmt.Println(v1.Pod{}, chi.NewRouter()) }\n";
         let out = optimized(go, "main.go");
         assert!(out.contains("k8s.io/api/core/v1"), "{out}");
+        assert!(out.contains("github.com/go-chi/chi/v5"), "{out}");
+        assert!(!out.contains("unused/v2"), "{out}");
         assert!(!out.contains("\"os\""), "{out}");
 
         // The `}` inside the string must not end the interpolation before `B`.
@@ -1298,6 +1334,22 @@ mod optimize_imports_safety_tests {
         let out = optimized(ts, "app.ts");
         assert!(out.contains("{ A, B }"), "{out}");
         assert!(!out.contains("unused"), "{out}");
+    }
+
+    #[test]
+    fn stray_quote_inside_interpolation_does_not_mask_the_rest_of_the_file() {
+        // The `'` is a format-spec fill character, not a string opener: it must not
+        // mask everything up to the next `'` in the file.
+        let py = "import os\nimport sys\n\nprint(f\"{x:'<10}\")\nprint(os.getcwd(), sys.argv)\n";
+        let out = optimized(py, "main.py");
+        assert!(out.contains("import os"), "{out}");
+        assert!(out.contains("import sys"), "{out}");
+
+        // The `"` sits inside a regex literal, not a string; `A` and `B` after the
+        // interpolation are still uses.
+        let ts = "import { A, B } from './x';\n\nconst s = `${v.replace(/\"/g, '&quot;')}`;\nconsole.log(A, B);\n";
+        let out = optimized(ts, "app.ts");
+        assert!(out.contains("{ A, B }"), "{out}");
     }
 
     #[test]
