@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Undo history is bounded (5,000 steps or 64 MiB).
 
 ### Fixed
+- Database console: Run Statement and Explain in a MySQL/MariaDB console found the statement at the caret with the generic SQL rules, which do not know `#` line comments or backslash escapes in strings. An apostrophe in a `#` comment could make Run Statement send the following statements as well, and a backslash-escaped quote could cut a statement in the wrong place. Both now use the engine-aware splitter, as Execute All already did ([#33](https://github.com/DimitriyKuschel/glcode/issues/33)).
 - macOS: trackpad and Magic Mouse scrolling jumped dozens to hundreds of lines in the editor, terminal, Git graph, ER diagram and tab strips. GTK's Quartz backend reports smooth-scroll deltas in pixels; they are now converted to wheel notches using each widget's row height (X11 and Wayland behave as before).
 - macOS: the memory indicator showed `0.0 MB` for every value. Process memory is now read from Mach `task_info`, and platforms without a source show `—` instead of zeros.
 - macOS: the documented Homebrew dependencies were missing `librsvg` and `adwaita-icon-theme`, so the GUI drew no icons. The docs list them, GLCode warns once on stderr when the SVG loader is missing, and `glcode doctor` checks for it.

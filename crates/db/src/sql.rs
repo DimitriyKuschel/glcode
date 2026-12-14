@@ -1193,6 +1193,23 @@ mod splitter_tests {
     }
 
     #[test]
+    fn mysql_statement_at_offset_uses_engine_rules() {
+        // An apostrophe in a `#` comment must not swallow the next statements:
+        // Run Statement on the SELECT must not also send the DELETE.
+        let script = "SELECT 1; # it's a note\nSELECT * FROM t;\nDELETE FROM t;\n";
+        let cursor = script.find("SELECT *").unwrap();
+        let stmt = statement_at_offset_for(script, cursor, DbEngineKind::MySql).unwrap();
+        assert!(stmt.sql.contains("SELECT * FROM t"), "{}", stmt.sql);
+        assert!(!stmt.sql.contains("DELETE"), "{}", stmt.sql);
+
+        // A backslash-escaped quote must not cut the first statement short.
+        let script = "SELECT 'a\\';b';\nSELECT 3;\n";
+        let cursor = script.find("SELECT 3").unwrap();
+        let stmt = statement_at_offset_for(script, cursor, DbEngineKind::MySql).unwrap();
+        assert_eq!(stmt.sql, "SELECT 3");
+    }
+
+    #[test]
     fn dollar_inside_identifier_is_not_a_quote() {
         assert_eq!(
             sqls(split_sql_statements("SELECT a$b$c FROM t; SELECT 2;")),
