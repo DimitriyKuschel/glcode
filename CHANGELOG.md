@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Undo history is bounded (5,000 steps or 64 MiB).
 
 ### Fixed
+- Optimize Imports deleted imports that were still in use: an aliased Rust trait import (`use std::io::Write as IoWrite;`, used only through its methods), a Go import whose package name differs from the last path element (`k8s.io/api/core/v1` is package `v1`), and a JS/TS import used in a template literal after a string containing `}` (`` `${fmt("}", B)}` ``). Aliased CamelCase imports are now kept like unaliased ones, version-suffixed Go paths are treated as having an unknowable package name, and string literals inside interpolations no longer close them early ([#15](https://github.com/DimitriyKuschel/glcode/issues/15)).
 - macOS: trackpad and Magic Mouse scrolling jumped dozens to hundreds of lines in the editor, terminal, Git graph, ER diagram and tab strips. GTK's Quartz backend reports smooth-scroll deltas in pixels; they are now converted to wheel notches using each widget's row height (X11 and Wayland behave as before).
 - macOS: the memory indicator showed `0.0 MB` for every value. Process memory is now read from Mach `task_info`, and platforms without a source show `—` instead of zeros.
 - macOS: the documented Homebrew dependencies were missing `librsvg` and `adwaita-icon-theme`, so the GUI drew no icons. The docs list them, GLCode warns once on stderr when the SVG loader is missing, and `glcode doctor` checks for it.

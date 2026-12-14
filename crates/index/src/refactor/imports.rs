@@ -504,6 +504,32 @@ fn skip_interpolation(bytes: &[u8], mask: &mut [bool], open: usize) -> usize {
                     return i + 1;
                 }
             }
+            // A brace inside a string literal (`${fmt("}", B)}`) must not close the
+            // interpolation early, or the identifiers after it look unused. The literal
+            // itself is not code, so mask it out while skipping.
+            q @ (b'\'' | b'"' | b'`') => {
+                mask[i] = false;
+                i += 1;
+                while i < bytes.len() {
+                    mask[i] = false;
+                    match bytes[i] {
+                        b'\\' if i + 1 < bytes.len() => {
+                            mask[i + 1] = false;
+                            i += 2;
+                        }
+                        // Nested template literal: its `${...}` is code again.
+                        b'$' if q == b'`' && i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                            i = skip_interpolation(bytes, mask, i + 1);
+                        }
+                        c if c == q => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                continue;
+            }
             _ => {}
         }
         i += 1;
@@ -533,10 +559,12 @@ fn parse_go_import_spec(line: &str) -> Option<(Option<String>, String)> {
 /// nothing in the path guarantees that); callers must then keep the import.
 fn go_default_pkg_name(path: &str) -> Option<&str> {
     let mut segments = path.rsplit('/');
-    let mut last = segments.next().unwrap_or(path);
-    // Major-version suffix directory (`.../v2`): the package is the previous segment.
+    let last = segments.next().unwrap_or(path);
+    // Major-version suffix directory (`.../v2`): the package may be named after the
+    // previous segment (`github.com/foo/bar/v2` is usually `bar`) or after the version
+    // itself (`k8s.io/api/core/v1` is package `v1`), so the name cannot be known.
     if last.len() >= 2 && last.starts_with('v') && last[1..].bytes().all(|b| b.is_ascii_digit()) {
-        last = segments.next()?;
+        return None;
     }
     let is_ident = !last.is_empty()
         && last.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -586,8 +614,13 @@ fn optimize_rust_imports(content: &str) -> Option<String> {
         let body = u.trim_start_matches("use ").trim_end_matches(';').trim();
         let keep = if body.ends_with("::*") || body.ends_with(" as _") {
             true
-        } else if let Some((_, alias)) = body.rsplit_once(" as ") {
-            used.contains(alias.trim())
+        } else if let Some((path, alias)) = body.rsplit_once(" as ") {
+            // An aliased CamelCase import may still be a trait
+            // (`use std::io::Write as IoWrite;`): its methods are used without ever
+            // naming the alias, so keep it like the unaliased form below.
+            let leaf = path.rsplit("::").next().unwrap_or(path).trim();
+            let maybe_trait = leaf.chars().next().is_some_and(char::is_uppercase);
+            maybe_trait || used.contains(alias.trim())
         } else {
             let leaf = body.rsplit("::").next().unwrap_or(body).trim();
             // A CamelCase import may be a trait (`use std::io::Write;`) whose methods are used
@@ -1243,6 +1276,28 @@ mod optimize_imports_safety_tests {
         assert!(out.contains("gopkg.in/yaml.v3"), "{out}");
         assert!(out.contains("kafka-go"), "{out}");
         assert!(!out.contains("\"os\""), "{out}");
+    }
+
+    #[test]
+    fn keeps_aliased_traits_versioned_go_packages_and_template_idents_after_strings() {
+        // Aliased trait: only the method name appears in the body.
+        let rs = "use std::io::Write as IoWrite;\nuse std::collections::btree_map as bm;\n\nfn f(out: &mut Vec<u8>) { out.write_all(b\"x\").unwrap(); }\n";
+        let out = optimized(rs, "lib.rs");
+        assert!(out.contains("use std::io::Write as IoWrite;"), "{out}");
+        assert!(!out.contains("btree_map"), "{out}");
+
+        // `k8s.io/api/core/v1` is package `v1`, not `core`; the name is unknowable
+        // from the path, so the import stays.
+        let go = "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"k8s.io/api/core/v1\"\n)\n\nfunc main() { fmt.Println(v1.Pod{}) }\n";
+        let out = optimized(go, "main.go");
+        assert!(out.contains("k8s.io/api/core/v1"), "{out}");
+        assert!(!out.contains("\"os\""), "{out}");
+
+        // The `}` inside the string must not end the interpolation before `B`.
+        let ts = "import { A, B, unused } from './x';\n\nconst s = `${fmt(\"}\", B)} ${A}`;\n";
+        let out = optimized(ts, "app.ts");
+        assert!(out.contains("{ A, B }"), "{out}");
+        assert!(!out.contains("unused"), "{out}");
     }
 
     #[test]
