@@ -6,7 +6,7 @@ use crate::connection::{
     discover_datasources_from_workspace, load_db_password, load_db_password_at, parse_dotenv,
     ConnectionConfig, DbEngineKind, SslMode,
 };
-use crate::editor::{CellValue, QueryResult, SingleRow, TableEditSession};
+use crate::editor::{CellValue, QueryResult, SingleRow, TableEditSession, MYSQL_ROW_CHECK_ERROR};
 use crate::error::{DbError, DbResult};
 use crate::schema::{ColumnSchema, ForeignKey, IndexSchema, SchemaTree, TableSchema, ViewSchema};
 use crate::sql::{
@@ -596,21 +596,40 @@ impl DetachedConnection {
         if script.is_empty() {
             return Ok(0);
         }
-        let spec = match self.cfg.engine {
-            DbEngineKind::Postgres => self.pg.query_command(&self.cfg, &script)?,
-            DbEngineKind::MySql | DbEngineKind::MariaDb => {
-                self.mysql.query_command(&self.cfg, &script)?
-            }
+        match self.cfg.engine {
+            DbEngineKind::Postgres => self.run(self.pg.query_command(&self.cfg, &script)?)?,
+            DbEngineKind::MySql | DbEngineKind::MariaDb => self
+                .run(self.mysql.query_command(&self.cfg, &script)?)
+                .map_err(mysql_row_check_error)?,
             _ => {
                 return Err(DbError::UnsupportedEngine(
                     self.cfg.engine.display_name().into(),
                 ))
             }
         };
-        self.run(spec)?;
         let n = session.build_dml_plan()?.len() as u64;
         session.commit_local();
         Ok(n)
+    }
+}
+
+/// Explains a failed row check of a MySQL/MariaDB edit script, which the mysql client reports
+/// only as "Subquery returns more than 1 row". Only the client's own error line counts: the
+/// message of another error may quote cell values, which can contain anything.
+fn mysql_row_check_error(err: DbError) -> DbError {
+    let is_row_check = |stderr: &str| {
+        stderr
+            .lines()
+            .find(|line| line.starts_with("ERROR "))
+            .is_some_and(|line| line.starts_with(MYSQL_ROW_CHECK_ERROR))
+    };
+    match err {
+        DbError::CommandFailed { ref stderr, .. } if is_row_check(stderr) => DbError::EditError(
+            "a row was changed or deleted meanwhile, or its key matches several rows; \
+                 nothing was saved — reload the table"
+                .into(),
+        ),
+        other => other,
     }
 }
 
@@ -2507,10 +2526,46 @@ mod stale_edit_tests {
             pg.starts_with("DO $glcode$") && pg.contains("GET DIAGNOSTICS n = ROW_COUNT"),
             "{pg}"
         );
+        // ROW_COUNT() of a MySQL UPDATE is 0 both for a rewritten value and for a missing
+        // row, so the row is counted and locked first.
         let my = s.with_engine(DbEngineKind::MySql).checked_script().unwrap();
-        assert!(
-            my.contains("ROW_COUNT() <= 1") && my.ends_with("COMMIT;"),
-            "{my}"
+        assert_eq!(
+            my,
+            "START TRANSACTION;\n\
+             SELECT IF(COUNT(*) = 1, 1, (SELECT 1 UNION SELECT 2)) AS glcode_row_check \
+             FROM `t` WHERE `id` = 1 FOR UPDATE;\n\
+             UPDATE `t` SET `v` = 'b' WHERE `id` = 1;\n\
+             SELECT IF(ROW_COUNT() <= 1, 1, (SELECT 1 UNION SELECT 2)) AS glcode_row_check;\n\
+             COMMIT;"
         );
+    }
+
+    #[test]
+    fn mysql_row_check_failure_is_explained() {
+        let failed = |stderr: &str| DbError::CommandFailed {
+            program: "mysql".into(),
+            stderr: stderr.into(),
+        };
+        let err = mysql_row_check_error(failed(
+            "ERROR 1242 (21000) at line 2: Subquery returns more than 1 row",
+        ));
+        assert!(
+            matches!(&err, DbError::EditError(m) if m.contains("changed or deleted meanwhile")),
+            "{err}"
+        );
+        let err = mysql_row_check_error(failed(
+            "mysql: [Warning] some client warning\n\
+             ERROR 1242 (21000) at line 2: Subquery returns more than 1 row",
+        ));
+        assert!(matches!(err, DbError::EditError(_)), "{err}");
+        // Other errors stay as they are, also when they quote a value that looks like the check.
+        for stderr in [
+            "ERROR 1146 (42S02) at line 2: Table doesn't exist",
+            "ERROR 1062 (23000) at line 3: Duplicate entry 'ERROR 1242 (21000)' for key 'PRIMARY'",
+            "ERROR 1062 (23000) at line 3: Duplicate entry 'a\nERROR 1242 (21000)' for key 'PRIMARY'",
+        ] {
+            let err = mysql_row_check_error(failed(stderr));
+            assert!(matches!(err, DbError::CommandFailed { .. }), "{err}");
+        }
     }
 }

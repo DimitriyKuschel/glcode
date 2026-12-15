@@ -476,6 +476,7 @@ impl TableEditSession {
                     set_clauses.join(", ")
                 ),
                 single_row: SingleRow::Update,
+                where_clause: Some(where_clause),
             });
         }
 
@@ -494,6 +495,7 @@ impl TableEditSession {
                     vals.join(", ")
                 ),
                 single_row: SingleRow::No,
+                where_clause: None,
             });
         }
 
@@ -506,6 +508,7 @@ impl TableEditSession {
             stmts.push(DmlStatement {
                 sql: format!("DELETE FROM {table} WHERE {where_clause};"),
                 single_row: SingleRow::Delete,
+                where_clause: Some(where_clause),
             });
         }
 
@@ -514,7 +517,8 @@ impl TableEditSession {
 
     /// One transaction script for network engines that fails (and rolls back everything) when
     /// a row `UPDATE`/`DELETE` does not hit exactly one row — the row was changed or deleted
-    /// concurrently, or the key matched several rows.
+    /// concurrently, or the key matched several rows. On MySQL/MariaDB the failure shows up
+    /// as `MYSQL_ROW_CHECK_ERROR`.
     pub fn checked_script(&self) -> DbResult<String> {
         let plan = self.build_dml_plan()?;
         if plan.is_empty() {
@@ -540,11 +544,20 @@ impl TableEditSession {
             }
             DbEngineKind::MySql | DbEngineKind::MariaDb => {
                 // `(SELECT 1 UNION SELECT 2)` as a scalar raises "Subquery returns more than
-                // 1 row", which stops the mysql client; the open transaction is rolled back on
-                // disconnect. MySQL's ROW_COUNT() counts *changed* rows, so an UPDATE that
-                // rewrites a value with itself legitimately reports 0.
+                // 1 row" (`MYSQL_ROW_CHECK_ERROR`), which stops the mysql client; the open
+                // transaction is rolled back on disconnect. MySQL's ROW_COUNT() counts
+                // *changed* rows, so an UPDATE that rewrites a value with itself reports 0,
+                // just like an UPDATE of a row deleted meanwhile: the row is counted and
+                // locked before the UPDATE instead.
+                let table = self.qualified_table_name();
                 out.push_str("START TRANSACTION;\n");
                 for d in &plan {
+                    if let (SingleRow::Update, Some(cond)) = (d.single_row, &d.where_clause) {
+                        out.push_str(&format!(
+                            "SELECT IF(COUNT(*) = 1, 1, (SELECT 1 UNION SELECT 2)) AS \
+                             glcode_row_check FROM {table} WHERE {cond} FOR UPDATE;\n"
+                        ));
+                    }
                     out.push_str(&d.sql);
                     out.push('\n');
                     let ok = match d.single_row {
@@ -628,7 +641,13 @@ pub enum SingleRow {
 pub struct DmlStatement {
     pub sql: String,
     pub single_row: SingleRow,
+    /// The `WHERE` condition that selects the row of a row `UPDATE`/`DELETE`.
+    pub where_clause: Option<String>,
 }
+
+/// How the mysql client reports a failed row check of [`TableEditSession::checked_script`]:
+/// the scalar subquery `(SELECT 1 UNION SELECT 2)` raises `ER_SUBQUERY_NO_1_ROW`.
+pub(crate) const MYSQL_ROW_CHECK_ERROR: &str = "ERROR 1242 (21000)";
 
 fn format_where_clause(engine: DbEngineKind, keys: &[(String, CellValue)]) -> String {
     keys.iter()
