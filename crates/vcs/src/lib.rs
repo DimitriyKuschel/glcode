@@ -19,8 +19,8 @@ pub use conflict::{
     AutoMergeResult, ConflictRegion, ConflictSegment, ParsedConflictFile, ResolutionChoice,
 };
 pub use diff::{
-    build_partial_stage_patch, compute_gutter_changes, parse_unified_diff, Changelist,
-    ChangelistManager, DiffHunk, DiffLine, DiffLineKind, FileDiff, GutterChangeKind,
+    build_partial_stage_patch, compute_gutter_changes, find_gutter_change, parse_unified_diff,
+    Changelist, ChangelistManager, DiffHunk, DiffLine, DiffLineKind, FileDiff, GutterChangeKind,
     GutterDiffHunk,
 };
 pub use log::{

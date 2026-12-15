@@ -13,7 +13,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use glcode_vcs::{parse_unified_diff, CommitOptions, GutterChangeKind, GutterDiffHunk};
+use glcode_vcs::{
+    find_gutter_change, parse_unified_diff, CommitOptions, GutterChangeKind, GutterDiffHunk,
+};
 use gtk::prelude::*;
 
 use super::assets::icon_image;
@@ -423,24 +425,27 @@ fn jump_to_hunk_and_show(
     }
 }
 
-/// Saves the tab if dirty and stages ONLY the unified diff hunk covering `gutter_hunk`
-/// (or stages the whole file if untracked).
+/// Saves the tab if dirty and stages ONLY the change shown by `gutter_hunk` (or stages the
+/// whole file if untracked).
 fn stage_editor_hunk(
     app: &Rc<App>,
     tab_idx: usize,
     rel_path: &str,
     gutter_hunk: &GutterDiffHunk,
 ) -> Result<(), String> {
-    let (repo, repo_rel) = {
+    let (repo, repo_rel, head) = {
         let mut wb = app.state.borrow_mut();
+        let mut head = String::new();
         if let Some(tab) = wb.open_tabs.get_mut(tab_idx) {
             if tab.doc.dirty {
                 tab.doc.save().map_err(|e| format!("save failed: {e}"))?;
             }
+            // The text the gutter was computed against.
+            head = tab.vcs_base_text.clone().unwrap_or_default();
         }
         let repo = wb.git_repo.clone().ok_or_else(|| wb.l10n.t("ui-not-git"))?;
         let repo_rel = wb.git_repo_rel_path(rel_path);
-        (repo, repo_rel)
+        (repo, repo_rel, head)
     };
 
     // Untracked file -> stage whole file
@@ -454,19 +459,20 @@ fn stage_editor_hunk(
         .diff_file(&repo_rel, false)
         .map_err(|e| e.to_string())?;
     let parsed = parse_unified_diff(&raw_diff);
-    // Stage only the worktree-vs-index hunk that overlaps the clicked gutter range. Never fall
-    // back to "the first hunk" or "the whole file": that would stage a different change than
-    // the one the user is looking at.
-    let matched = parsed.first().and_then(|file_diff| {
-        file_diff.hunks.iter().find(|uh| {
-            let u_start = uh.new_start;
-            let u_end = uh.new_start + uh.new_count.max(1);
-            gutter_hunk.start_line <= u_end && gutter_hunk.end_line + 1 >= u_start
-        })
-    });
+    // Stage only the changes of the worktree-vs-index diff that make up the clicked gutter
+    // change, not the whole git hunk: it can hold several nearby changes. Never fall back to
+    // "the first hunk" or "the whole file": that would stage a different change than the one
+    // the user is looking at.
+    // Decoded like `git diff` output, so that non-UTF-8 files compare alike.
+    let worktree = std::fs::read(repo.root().join(&repo_rel))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let matched = parsed
+        .first()
+        .and_then(|file_diff| find_gutter_change(&file_diff.hunks, gutter_hunk, &head, &worktree));
     match matched {
-        Some(uh) => repo
-            .stage_hunk(&repo_rel, uh, None)
+        Some((uh, lines)) => repo
+            .stage_hunk(&repo_rel, uh, Some(&lines))
             .map_err(|e| e.to_string()),
         None => Err(app.t("git-hunk-not-found")),
     }
