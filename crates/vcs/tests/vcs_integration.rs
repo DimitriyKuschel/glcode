@@ -7,10 +7,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glcode_vcs::{
-    build_partial_stage_patch, compute_gutter_changes, parse_conflict_markers, parse_unified_diff,
-    three_way_auto_merge, ChangelistManager, CommitOptions, DiffLineKind, GitRepo,
-    GutterChangeKind, InteractiveRebasePlan, LogFilter, RebaseAction, RebaseStep, ResetMode,
-    ResolutionChoice, VcsError,
+    build_partial_stage_patch, compute_gutter_changes, find_gutter_change, parse_conflict_markers,
+    parse_unified_diff, three_way_auto_merge, ChangelistManager, CommitOptions, DiffLineKind,
+    GitRepo, GutterChangeKind, InteractiveRebasePlan, LogFilter, RebaseAction, RebaseStep,
+    ResetMode, ResolutionChoice, VcsError,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -217,6 +217,143 @@ line 12b
     assert!(unstaged_after.contains("+line 2b"));
     assert!(unstaged_after.contains("-line 2"));
     assert!(!unstaged_after.contains("+line 12b"));
+}
+
+/// Stages gutter change `idx` (gutter diffed against `HEAD`) the way the editor's gutter popup
+/// does. Returns `false` when no unstaged change matches it.
+fn stage_gutter_change(repo: &GitRepo, path: &str, idx: usize) -> bool {
+    let head = repo.show_head_file(path).unwrap();
+    let worktree = fs::read_to_string(repo.root().join(path)).unwrap();
+    let gutter = compute_gutter_changes(&head, &worktree);
+    let parsed = parse_unified_diff(&repo.diff_file(path, false).unwrap());
+    let matched = parsed
+        .first()
+        .and_then(|f| find_gutter_change(&f.hunks, &gutter[idx], &head, &worktree));
+    match matched {
+        Some((h, lines)) => {
+            repo.stage_hunk(path, h, Some(&lines)).unwrap();
+            true
+        }
+        None => false,
+    }
+}
+
+fn index_text(repo: &GitRepo, path: &str) -> String {
+    repo.run_git(&["show", &format!(":{path}")]).unwrap()
+}
+
+fn commit_and_edit(repo: &GitRepo, path: &str, head: &str, worktree: &str) {
+    fs::write(repo.root().join(path), head).unwrap();
+    repo.stage_file(path).unwrap();
+    repo.commit(&CommitOptions::new("base")).unwrap();
+    fs::write(repo.root().join(path), worktree).unwrap();
+}
+
+#[test]
+fn gutter_stage_takes_only_the_clicked_change() {
+    let (_dir, repo) = init_temp_repo("gutter-stage");
+    let numbered = |changed: &[usize]| -> String {
+        (1..=20)
+            .map(|n| match changed.contains(&n) {
+                true => format!("line {n} changed\n"),
+                false => format!("line {n}\n"),
+            })
+            .collect()
+    };
+    commit_and_edit(&repo, "a.txt", &numbered(&[]), &numbered(&[10, 15]));
+    // Two gutter changes, one git hunk.
+    let parsed = parse_unified_diff(&repo.diff_file("a.txt", false).unwrap());
+    assert_eq!(parsed[0].hunks.len(), 1);
+
+    assert!(stage_gutter_change(&repo, "a.txt", 1));
+    assert_eq!(index_text(&repo, "a.txt"), numbered(&[15]));
+    // Already staged: the gutter (against HEAD) still shows it; the other change is not taken.
+    assert!(!stage_gutter_change(&repo, "a.txt", 1));
+    assert_eq!(index_text(&repo, "a.txt"), numbered(&[15]));
+    assert!(stage_gutter_change(&repo, "a.txt", 0));
+    assert_eq!(index_text(&repo, "a.txt"), numbered(&[10, 15]));
+
+    // Two insertions two lines apart: staging one leaves the other, and clicking the staged
+    // one again does not take its same-size neighbour.
+    commit_and_edit(&repo, "b.txt", "a\nb\nc\nd\ne\n", "a\nX\nb\nc\nY\nd\ne\n");
+    assert!(stage_gutter_change(&repo, "b.txt", 0));
+    assert_eq!(index_text(&repo, "b.txt"), "a\nX\nb\nc\nd\ne\n");
+    assert!(!stage_gutter_change(&repo, "b.txt", 0));
+    assert_eq!(index_text(&repo, "b.txt"), "a\nX\nb\nc\nd\ne\n");
+}
+
+#[test]
+fn gutter_stage_takes_only_the_clicked_deletion() {
+    let (_dir, repo) = init_temp_repo("gutter-delete");
+    // Deletions one line apart; clicking the staged one again takes nothing.
+    commit_and_edit(&repo, "a.txt", "a\nb\nc\nd\ne\n", "a\nc\ne\n");
+    assert!(stage_gutter_change(&repo, "a.txt", 1));
+    assert_eq!(index_text(&repo, "a.txt"), "a\nb\nc\ne\n");
+    assert!(!stage_gutter_change(&repo, "a.txt", 1));
+    assert_eq!(index_text(&repo, "a.txt"), "a\nb\nc\ne\n");
+
+    // A deletion at the top of the file and one after line 1 both have their marker on line 1.
+    commit_and_edit(&repo, "b.txt", "d1\nkeep\nd2\nend\n", "keep\nend\n");
+    assert!(stage_gutter_change(&repo, "b.txt", 1));
+    assert_eq!(index_text(&repo, "b.txt"), "d1\nkeep\nend\n");
+    assert!(stage_gutter_change(&repo, "b.txt", 0));
+    assert_eq!(index_text(&repo, "b.txt"), "keep\nend\n");
+
+    // A staged deletion clicked again does not take a deleted blank line further down.
+    let head = "a\nX\n\nk\n\n\n\nb\n";
+    commit_and_edit(&repo, "c.txt", head, "a\n\nk\n\n\nb\n");
+    assert!(stage_gutter_change(&repo, "c.txt", 0));
+    assert_eq!(index_text(&repo, "c.txt"), "a\n\nk\n\n\n\nb\n");
+    assert!(!stage_gutter_change(&repo, "c.txt", 0));
+    assert_eq!(index_text(&repo, "c.txt"), "a\n\nk\n\n\n\nb\n");
+}
+
+#[test]
+fn gutter_stage_finds_a_change_git_placed_elsewhere() {
+    let (_dir, repo) = init_temp_repo("gutter-moved");
+    // The gutter places the added blank line at line 3, git at line 4.
+    commit_and_edit(&repo, "a.txt", "q\na\n\nb\nz\n", "Q\na\n\n\nb\nz\n");
+    let gutter = compute_gutter_changes("q\na\n\nb\nz\n", "Q\na\n\n\nb\nz\n");
+    assert_eq!(
+        (gutter[1].kind, gutter[1].start_line),
+        (GutterChangeKind::Added, 3)
+    );
+    assert!(repo
+        .diff_file("a.txt", false)
+        .unwrap()
+        .contains("@@ -1,5 +1,6 @@"));
+    assert!(stage_gutter_change(&repo, "a.txt", 1));
+    assert_eq!(index_text(&repo, "a.txt"), "q\na\n\n\nb\nz\n");
+    assert!(stage_gutter_change(&repo, "a.txt", 0));
+    assert_eq!(index_text(&repo, "a.txt"), "Q\na\n\n\nb\nz\n");
+
+    // A deleted function: the gutter deletes lines 3-5, git lines 5-7.
+    let head = "q\nfn a() {\n}\n\nfn b() {\n}\n\nfn c() {\n}\nz\n";
+    commit_and_edit(&repo, "b.txt", head, "Q\nfn a() {\n}\n\nfn c() {\n}\nz\n");
+    assert!(stage_gutter_change(&repo, "b.txt", 1));
+    assert_eq!(
+        index_text(&repo, "b.txt"),
+        "q\nfn a() {\n}\n\nfn c() {\n}\nz\n"
+    );
+
+    // The same with CRLF line endings.
+    let crlf = |s: &str| s.replace('\n', "\r\n");
+    let worktree = crlf("Q\nfn a() {\n}\n\nfn c() {\n}\nz\n");
+    commit_and_edit(&repo, "c.txt", &crlf(head), &worktree);
+    assert!(stage_gutter_change(&repo, "c.txt", 1));
+    assert_eq!(
+        index_text(&repo, "c.txt"),
+        crlf("q\nfn a() {\n}\n\nfn c() {\n}\nz\n")
+    );
+
+    // With `core.autocrlf`, the repository and `git diff` have LF lines, the file CRLF ones.
+    repo.run_git(&["config", "core.autocrlf", "true"]).unwrap();
+    commit_and_edit(&repo, "d.txt", &crlf(head), &worktree);
+    assert!(stage_gutter_change(&repo, "d.txt", 1));
+    assert_eq!(
+        index_text(&repo, "d.txt"),
+        "q\nfn a() {\n}\n\nfn c() {\n}\nz\n"
+    );
 }
 
 #[test]

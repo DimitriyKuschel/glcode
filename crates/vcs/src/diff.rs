@@ -279,6 +279,175 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+impl DiffHunk {
+    fn change_blocks(&self) -> Vec<ChangeBlock<'_>> {
+        // New-side lines before the next line; an empty new side (`+0,0`) starts after line 0.
+        let mut before = if self.new_count == 0 {
+            self.new_start
+        } else {
+            self.new_start.saturating_sub(1)
+        };
+        let mut blocks = Vec::new();
+        let mut i = 0;
+        while i < self.lines.len() {
+            if self.lines[i].kind == DiffLineKind::Context {
+                before += 1;
+                i += 1;
+                continue;
+            }
+            let mut block = ChangeBlock {
+                lines: i..i,
+                before,
+                added: 0,
+                removed: Vec::new(),
+            };
+            while i < self.lines.len() && self.lines[i].kind != DiffLineKind::Context {
+                match self.lines[i].kind {
+                    DiffLineKind::Added => block.added += 1,
+                    _ => {
+                        let line = self.lines[i].content.as_str();
+                        block.removed.push(line.strip_suffix('\r').unwrap_or(line));
+                    }
+                }
+                i += 1;
+            }
+            block.lines.end = i;
+            before += block.added;
+            blocks.push(block);
+        }
+        blocks
+    }
+}
+
+/// Finds the changes of a worktree-vs-index diff (`hunks`) that make up the editor gutter
+/// change `gutter`, to stage that change alone: the hunk and the line indices to pass to
+/// [`GitRepo::stage_hunk`]. `head` is the text the gutter was computed against and `worktree`
+/// the file's current text.
+///
+/// With context, git merges changes up to six unchanged lines apart into one hunk, while the
+/// gutter shows each change block (a run of added/removed lines between unchanged ones, what
+/// `git diff -U0` shows as a hunk) on its own. The blocks at the gutter change's place are
+/// taken; both diffs number the new side (the working tree) alike. If there are none, the
+/// gutter, which uses its own diff algorithm, may have placed an ambiguous insertion or
+/// deletion (an added blank line next to another) elsewhere than git: a block is then taken
+/// only if it is provably the same change.
+pub fn find_gutter_change<'a>(
+    hunks: &'a [DiffHunk],
+    gutter: &GutterDiffHunk,
+    head: &str,
+    worktree: &str,
+) -> Option<(&'a DiffHunk, Vec<usize>)> {
+    let blocks: Vec<Vec<ChangeBlock<'_>>> = hunks.iter().map(DiffHunk::change_blocks).collect();
+    for (hunk, blocks) in hunks.iter().zip(&blocks) {
+        let lines: Vec<usize> = blocks
+            .iter()
+            .filter(|b| b.is_at(gutter))
+            .flat_map(|b| b.lines.clone())
+            .collect();
+        if !lines.is_empty() {
+            return Some((hunk, lines));
+        }
+    }
+    // Lines without their `\r`, as the gutter compares them; `git diff` shows LF lines of a CRLF
+    // file under `core.autocrlf`.
+    let head = split_lines_logical(head);
+    let worktree = split_lines_logical(worktree);
+    let start = gutter.old_start_line.saturating_sub(1) as usize;
+    let removed = head
+        .get(start..start + gutter.old_count as usize)
+        .unwrap_or_default();
+    hunks.iter().zip(&blocks).find_map(|(hunk, blocks)| {
+        blocks
+            .iter()
+            .find(|b| b.is_moved(gutter, removed, &worktree))
+            .map(|b| (hunk, b.lines.clone().collect()))
+    })
+}
+
+/// New-side lines before a gutter deletion (its marker sits on the line before, or on line 1).
+fn deleted_after(gutter: &GutterDiffHunk) -> u32 {
+    if gutter.old_start_line == 1 {
+        0
+    } else {
+        gutter.start_line
+    }
+}
+
+/// A run of added/removed lines of a [`DiffHunk`] between unchanged lines.
+struct ChangeBlock<'a> {
+    /// Indices into [`DiffHunk::lines`].
+    lines: std::ops::Range<usize>,
+    /// New-side (working tree) lines before the block.
+    before: u32,
+    added: u32,
+    /// Without a trailing `\r`.
+    removed: Vec<&'a str>,
+}
+
+impl ChangeBlock<'_> {
+    /// Whether the block is `gutter`, or part of it, at the same place.
+    fn is_at(&self, gutter: &GutterDiffHunk) -> bool {
+        if self.added > 0 {
+            return gutter.kind != GutterChangeKind::Deleted
+                && gutter.start_line <= self.before + self.added
+                && gutter.end_line > self.before;
+        }
+        match gutter.kind {
+            GutterChangeKind::Deleted => self.before == deleted_after(gutter),
+            // The removed lines of a modification whose new lines are already staged.
+            GutterChangeKind::Modified => {
+                gutter.start_line <= self.before + 1 && self.before <= gutter.end_line
+            }
+            GutterChangeKind::Added => false,
+        }
+    }
+
+    /// Whether the block is the same pure insertion or deletion as `gutter`, placed elsewhere
+    /// in a run of repeated lines: undoing either in `worktree` gives the same text.
+    /// `gutter_removed` are the lines the gutter deletion removed.
+    fn is_moved(
+        &self,
+        gutter: &GutterDiffHunk,
+        gutter_removed: &[&str],
+        worktree: &[&str],
+    ) -> bool {
+        match gutter.kind {
+            GutterChangeKind::Added
+                if self.removed.is_empty() && self.added == gutter.new_count =>
+            {
+                let size = self.added as usize;
+                let (at_git, at_gutter) = (
+                    self.before as usize,
+                    gutter.start_line.saturating_sub(1) as usize,
+                );
+                let (lo, hi) = (at_git.min(at_gutter), at_git.max(at_gutter));
+                // Removing either run leaves the same text when the lines from the first run
+                // to the end of the second repeat with the run's length as period.
+                worktree
+                    .get(lo..hi + size)
+                    .is_some_and(|s| (0..hi - lo).all(|i| s[i] == s[i + size]))
+            }
+            GutterChangeKind::Deleted
+                if self.added == 0 && self.removed.len() == gutter_removed.len() =>
+            {
+                let (at_git, at_gutter) = (self.before as usize, deleted_after(gutter) as usize);
+                let (lo, hi) = (at_git.min(at_gutter), at_git.max(at_gutter));
+                let Some(between) = worktree.get(lo..hi) else {
+                    return false;
+                };
+                // Putting either run back gives the same text.
+                let (first, second) = if at_gutter < at_git {
+                    (gutter_removed, self.removed.as_slice())
+                } else {
+                    (self.removed.as_slice(), gutter_removed)
+                };
+                first.iter().chain(between).eq(between.iter().chain(second))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Parsed unified diff for a single file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDiff {
@@ -816,6 +985,55 @@ impl ChangelistManager {
 
     pub fn list(&self) -> Vec<&Changelist> {
         self.changelists.values().collect()
+    }
+}
+
+#[cfg(test)]
+mod gutter_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_moved_deletion_must_remove_the_same_lines() {
+        // The index has one blank line more than the worktree; the gutter (against HEAD) shows
+        // only the deletion of `X`, which is already staged.
+        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,5 +1,4 @@\n a\n \n \n-\n b\n";
+        let hunks = &parse_unified_diff(diff)[0].hunks;
+        let worktree = "a\n\n\nb\n";
+        let deleted = GutterDiffHunk {
+            kind: GutterChangeKind::Deleted,
+            start_line: 1,
+            end_line: 1,
+            old_start_line: 2,
+            old_count: 1,
+            new_count: 0,
+        };
+        assert!(find_gutter_change(hunks, &deleted, "a\nX\n\n\nb\n", worktree).is_none());
+        // A deleted blank line the gutter shows two lines higher than git is the same change.
+        let found = find_gutter_change(hunks, &deleted, "a\n\n\n\nb\n", worktree);
+        assert_eq!(found.map(|(_, lines)| lines), Some(vec![3]));
+    }
+
+    #[test]
+    fn the_hunk_at_the_change_wins_over_a_moved_match_in_an_earlier_one() {
+        // Index: `a`, 12 blank lines, `b`; worktree: `a`, 10 blank lines, `b`. Both deleted
+        // blank lines are the same change as far as the content goes.
+        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n\
+                    @@ -1,4 +1,3 @@\n a\n-\n \n \n\
+                    @@ -10,5 +9,4 @@\n \n \n \n-\n b\n";
+        let hunks = &parse_unified_diff(diff)[0].hunks;
+        let head = format!("a\n{}b\n", "\n".repeat(12));
+        let worktree = format!("a\n{}b\n", "\n".repeat(10));
+        let gutter = GutterDiffHunk {
+            kind: GutterChangeKind::Deleted,
+            start_line: 11,
+            end_line: 11,
+            old_start_line: 13,
+            old_count: 1,
+            new_count: 0,
+        };
+        let (hunk, lines) = find_gutter_change(hunks, &gutter, &head, &worktree).unwrap();
+        assert!(std::ptr::eq(hunk, &hunks[1]));
+        assert_eq!(lines, vec![3]);
     }
 }
 
