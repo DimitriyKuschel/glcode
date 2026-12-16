@@ -494,8 +494,8 @@ impl DetachedConnection {
                            FROM information_schema.COLUMNS \
                            WHERE TABLE_SCHEMA = DATABASE() \
                            ORDER BY TABLE_NAME, ORDINAL_POSITION;";
-                let tsv = self.run(self.mysql.query_command(cfg, sql)?)?;
-                let res = MySqlCliAdapter::parse_tsv_output("introspect", &tsv, 0);
+                let xml = self.run(self.mysql.query_command(cfg, sql)?)?;
+                let res = MySqlCliAdapter::parse_xml_output("introspect", &xml, 0);
                 build_schema_tree_from_info_schema(cfg.database.as_deref().unwrap_or("mysql"), &res)
             }
             DbEngineKind::Redis => {
@@ -525,7 +525,7 @@ impl DetachedConnection {
                     self.mysql
                         .query_command(cfg, &format!("EXPLAIN {trimmed};"))?,
                 )?;
-                MySqlCliAdapter::parse_tsv_output(sql, &out, 0)
+                MySqlCliAdapter::parse_xml_output(sql, &out, 0)
             }
             _ => return Err(DbError::UnsupportedEngine(cfg.engine.display_name().into())),
         };
@@ -557,7 +557,7 @@ impl DetachedConnection {
             }
             DbEngineKind::MySql | DbEngineKind::MariaDb => {
                 let out = self.run(self.mysql.query_command(cfg, "SELECT VERSION();")?)?;
-                let parsed = MySqlCliAdapter::parse_tsv_output("SELECT VERSION();", &out, 0);
+                let parsed = MySqlCliAdapter::parse_xml_output("SELECT VERSION();", &out, 0);
                 let ver = parsed
                     .rows
                     .first()
@@ -702,7 +702,7 @@ impl NetworkQueryJob {
         Ok(match self.engine {
             DbEngineKind::Postgres => PostgresCliAdapter::parse_csv_output(&self.sql, &out, ms),
             DbEngineKind::MySql | DbEngineKind::MariaDb => {
-                MySqlCliAdapter::parse_tsv_output(&self.sql, &out, ms)
+                MySqlCliAdapter::parse_xml_output(&self.sql, &out, ms)
             }
             _ => QueryResult {
                 columns: vec!["#".into(), "value".into()],
@@ -894,7 +894,9 @@ impl MySqlCliAdapter {
                 config.engine.display_name().to_string(),
             ));
         }
-        let mut args = vec!["--batch".to_string(), "--connect-timeout=10".to_string()];
+        // `--xml`, not `--batch`: batch TSV prints both SQL NULL and the text
+        // `NULL` as `NULL`, while XML marks SQL NULL with `xsi:nil="true"`.
+        let mut args = vec!["--xml".to_string(), "--connect-timeout=10".to_string()];
         if let Some(host) = &config.host {
             args.push(format!("--host={host}"));
         }
@@ -940,33 +942,99 @@ impl MySqlCliAdapter {
         })
     }
 
-    /// Parses TSV output emitted by `mysql --batch` into a [`QueryResult`],
-    /// unescaping standard MySQL batch sequences (`\t`, `\n`, `\r`, `\\`, `\0`)
-    /// so multiline or tab-containing cell values never break row boundaries.
-    pub fn parse_tsv_output(sql: &str, tsv: &str, elapsed_ms: u64) -> QueryResult {
-        let mut lines = tsv.lines();
-        let columns: Vec<String> = lines
-            .next()
-            .map(|l| l.split('\t').map(unescape_mysql_tsv_field).collect())
-            .unwrap_or_default();
-        let width = columns.len();
-        let rows = lines
-            .filter(|l| !l.is_empty())
-            .map(|line| {
-                let mut row: Vec<CellValue> = line
-                    .split('\t')
-                    .map(|val| {
-                        if val == "NULL" || val == r"\N" {
-                            CellValue::Null
-                        } else {
-                            infer_cell(unescape_mysql_tsv_field(val))
+    /// Parses XML output emitted by `mysql --xml` into a [`QueryResult`].
+    ///
+    /// SQL NULL is `<field name="c" xsi:nil="true" />`, so it stays distinct
+    /// from the text `NULL` (`<field name="c">NULL</field>`) and from the
+    /// empty string (`<field name="c"></field>`), which `--batch` TSV cannot
+    /// tell apart. Field text is taken verbatim (only XML entities are
+    /// decoded), so values containing tabs or line breaks survive.
+    ///
+    /// Column names come from the first row's fields: an empty result set
+    /// carries no field names in this format, so it yields no columns.
+    /// Rows of any further result sets (a script run in one session) are
+    /// appended, padded/truncated to the first row's width so consumers can
+    /// index cells safely.
+    pub fn parse_xml_output(sql: &str, xml: &str, elapsed_ms: u64) -> QueryResult {
+        let mut columns: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<CellValue>> = Vec::new();
+        // The row being read, and the field being read (name, is SQL NULL, text).
+        let mut row: Option<Vec<(String, CellValue)>> = None;
+        let mut field: Option<(String, bool, String)> = None;
+        let mut rest = xml;
+        while let Some(lt) = rest.find('<') {
+            if let Some((_, _, text)) = field.as_mut() {
+                text.push_str(&decode_xml_entities(&rest[..lt]));
+            }
+            rest = &rest[lt..];
+            if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+                let Some(end) = cdata.find("]]>") else { break };
+                if let Some((_, _, text)) = field.as_mut() {
+                    text.push_str(&cdata[..end]);
+                }
+                rest = &cdata[end + 3..];
+                continue;
+            }
+            let Some(tag_len) = xml_tag_len(rest) else {
+                break;
+            };
+            let tag = rest[1..tag_len - 1].trim();
+            rest = &rest[tag_len..];
+            if tag.starts_with('?') || tag.starts_with('!') {
+                continue;
+            }
+            if let Some(name) = tag.strip_prefix('/') {
+                match name.trim() {
+                    "field" => {
+                        if let (Some((name, nil, text)), Some(r)) = (field.take(), row.as_mut()) {
+                            let cell = if nil {
+                                CellValue::Null
+                            } else {
+                                infer_cell(text)
+                            };
+                            r.push((name, cell));
                         }
-                    })
-                    .collect();
-                row.resize(width, CellValue::Null);
-                row
-            })
-            .collect();
+                    }
+                    "row" => {
+                        if let Some(r) = row.take() {
+                            if columns.is_empty() {
+                                columns = r.iter().map(|(name, _)| name.clone()).collect();
+                            }
+                            let mut cells: Vec<CellValue> =
+                                r.into_iter().map(|(_, cell)| cell).collect();
+                            cells.resize(columns.len(), CellValue::Null);
+                            rows.push(cells);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let self_closing = tag.ends_with('/');
+            let tag_body = tag.strip_suffix('/').unwrap_or(tag).trim_end();
+            match tag_body.split_whitespace().next().unwrap_or_default() {
+                "row" if !self_closing => row = Some(Vec::new()),
+                "field" => {
+                    let name = xml_attribute(tag_body, "name").unwrap_or_default();
+                    let nil = xml_attribute(tag_body, "xsi:nil")
+                        .or_else(|| xml_attribute(tag_body, "nil"))
+                        .is_some_and(|v| v == "true" || v == "1");
+                    if self_closing {
+                        if let Some(r) = row.as_mut() {
+                            let cell = if nil {
+                                CellValue::Null
+                            } else {
+                                infer_cell(String::new())
+                            };
+                            r.push((name, cell));
+                        }
+                    } else {
+                        field = Some((name, nil, String::new()));
+                    }
+                }
+                _ => {}
+            }
+        }
         QueryResult {
             columns,
             rows,
@@ -1438,7 +1506,7 @@ impl DatabaseManager {
                 let spec = self.mysql_adapter.query_command(&cfg, sql)?;
                 self.run_cli_spec(connection_id, spec).map(|out| {
                     self.connected_network.insert(connection_id.to_string());
-                    MySqlCliAdapter::parse_tsv_output(sql, &out, t0.elapsed().as_millis() as u64)
+                    MySqlCliAdapter::parse_xml_output(sql, &out, t0.elapsed().as_millis() as u64)
                 })
             }
             DbEngineKind::Redis => {
@@ -2248,30 +2316,106 @@ fn build_schema_tree_from_info_schema(database: &str, res: &QueryResult) -> Sche
     }
 }
 
-fn unescape_mysql_tsv_field(raw: &str) -> String {
-    if !raw.contains('\\') {
+/// Byte length of the XML tag at the start of `s` (which starts with `<`),
+/// including the closing `>`. Quoted attribute values may contain `>`.
+fn xml_tag_len(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, ch) in s.char_indices().skip(1) {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(i + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Value of attribute `attr` in a tag body such as `field name="c" xsi:nil="true"`,
+/// with XML entities decoded.
+fn xml_attribute(tag_body: &str, attr: &str) -> Option<String> {
+    let mut rest = tag_body.trim_start();
+    // Skip the tag name.
+    rest = rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..].trim_start();
+    while !rest.is_empty() {
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        rest = rest[name_end..].trim_start();
+        let value = if let Some(after_eq) = rest.strip_prefix('=') {
+            rest = after_eq.trim_start();
+            match rest.chars().next() {
+                Some(q @ ('"' | '\'')) => {
+                    let inner = &rest[q.len_utf8()..];
+                    let end = inner.find(q).unwrap_or(inner.len());
+                    let value = &inner[..end];
+                    rest = inner[end..].strip_prefix(q).unwrap_or_default();
+                    value
+                }
+                _ => {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    let value = &rest[..end];
+                    rest = &rest[end..];
+                    value
+                }
+            }
+        } else {
+            ""
+        };
+        if name == attr {
+            return Some(decode_xml_entities(value));
+        }
+        rest = rest.trim_start();
+    }
+    None
+}
+
+/// Decodes the predefined XML entities and numeric character references;
+/// anything else after `&` is left as written.
+fn decode_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
         return raw.to_string();
     }
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('0') => out.push('\0'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest.find(';').filter(|&semi| semi <= 12).and_then(|semi| {
+            let entity = &rest[1..semi];
+            let ch = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| {
+                        entity
+                            .strip_prefix('#')
+                            .and_then(|dec| dec.parse::<u32>().ok())
+                    })
+                    .and_then(char::from_u32),
+            };
+            ch.map(|ch| (ch, semi))
+        });
+        match decoded {
+            Some((ch, semi)) => {
+                out.push(ch);
+                rest = &rest[semi + 1..];
             }
-        } else {
-            out.push(ch);
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -2417,6 +2561,61 @@ mod cli_output_tests {
         // Short rows are padded so cell indexing never panics.
         assert_eq!(r.rows[2].len(), 4);
         assert_eq!(r.rows[2][3], CellValue::Null);
+    }
+
+    #[test]
+    fn mysql_xml_keeps_text_null_sql_null_and_empty_string_apart() {
+        // Shape of `mysql --xml` output for
+        // `SELECT a, b FROM t` over (1, 'NULL'), (2, NULL), (3, '').
+        let xml = "<?xml version=\"1.0\"?>\n\
+            <resultset statement=\"SELECT a, b FROM t WHERE b &lt;&gt; '&gt;'\" \
+            xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\
+            <row>\n<field name=\"a\">1</field>\n<field name=\"b\">NULL</field>\n</row>\n\
+            <row>\n<field name=\"a\">2</field>\n<field name=\"b\" xsi:nil=\"true\" />\n</row>\n\
+            <row>\n<field name=\"a\">3</field>\n<field name=\"b\"></field>\n</row>\n\
+            </resultset>\n";
+        let r = MySqlCliAdapter::parse_xml_output("SELECT a, b FROM t", xml, 0);
+        assert_eq!(r.columns, vec!["a", "b"]);
+        assert_eq!(
+            r.rows,
+            vec![
+                vec![CellValue::Int(1), CellValue::Text("NULL".into())],
+                vec![CellValue::Int(2), CellValue::Null],
+                vec![CellValue::Int(3), CellValue::Text(String::new())],
+            ]
+        );
+    }
+
+    #[test]
+    fn mysql_xml_decodes_entities_and_preserves_whitespace_and_names() {
+        let xml = "<resultset statement=\"q\" \
+            xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\
+            <row><field name=\"a&quot;b\">x &lt;y&gt; &amp; &#65;&#x42;</field>\
+            <field name=\"body\">line1\nline2\tcol \\N</field>\
+            <field name=\"code\">00123</field></row>\n</resultset>\n";
+        let r = MySqlCliAdapter::parse_xml_output("q", xml, 0);
+        assert_eq!(r.columns, vec!["a\"b", "body", "code"]);
+        assert_eq!(r.rows[0][0], CellValue::Text("x <y> & AB".into()));
+        assert_eq!(
+            r.rows[0][1],
+            CellValue::Text("line1\nline2\tcol \\N".into())
+        );
+        // Canonical-spelling inference still applies to XML field text.
+        assert_eq!(r.rows[0][2], CellValue::Text("00123".into()));
+    }
+
+    #[test]
+    fn mysql_xml_empty_result_set_has_no_rows_or_columns() {
+        // `mysql --xml` names fields only on rows, so an empty result set
+        // (and a statement with no result set at all) yields neither.
+        let xml = "<?xml version=\"1.0\"?>\n<resultset statement=\"SELECT a FROM t\" \
+            xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n</resultset>\n";
+        let r = MySqlCliAdapter::parse_xml_output("SELECT a FROM t", xml, 0);
+        assert!(r.columns.is_empty());
+        assert!(r.rows.is_empty());
+        let r = MySqlCliAdapter::parse_xml_output("UPDATE t SET a = 1", "", 0);
+        assert!(r.columns.is_empty());
+        assert!(r.rows.is_empty());
     }
 
     #[test]

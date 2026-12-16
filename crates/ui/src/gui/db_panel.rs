@@ -142,6 +142,10 @@ struct TableTarget {
     schema_name: String,
     engine: DbEngineKind,
     pk_cols: Vec<String>,
+    /// Column names from the cached schema, for a load that returns no rows:
+    /// `mysql --xml` names fields only on rows, so an empty MySQL/MariaDB
+    /// table would otherwise open with no columns to add a row into.
+    columns: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1396,13 +1400,18 @@ impl DbPanel {
         }
         sql.push(';');
 
-        let pk_cols = app
+        let (pk_cols, columns) = app
             .state
             .borrow()
             .db_manager
             .cached_schema(&ds_id)
             .and_then(|s| s.find_table_in(&schema_name, &table_name))
-            .map(|t| t.primary_key_columns())
+            .map(|t| {
+                (
+                    t.primary_key_columns(),
+                    t.columns.iter().map(|c| c.name.clone()).collect(),
+                )
+            })
             .unwrap_or_default();
         // The result belongs to this tab even if the user switches tabs while it loads.
         let tab_id = self.active_tab_id.get();
@@ -1412,6 +1421,7 @@ impl DbPanel {
             schema_name,
             engine,
             pk_cols,
+            columns,
         };
         let jobs = app
             .state
@@ -1469,7 +1479,10 @@ impl DbPanel {
         {
             if let DbTabKind::Table(ref mut td) = tab.kind {
                 match res {
-                    Ok(qr) => {
+                    Ok(mut qr) => {
+                        if qr.columns.is_empty() {
+                            qr.columns = target.columns.clone();
+                        }
                         let mut sess =
                             TableEditSession::new(&target.table_name, target.pk_cols, qr)
                                 .with_engine(target.engine);
