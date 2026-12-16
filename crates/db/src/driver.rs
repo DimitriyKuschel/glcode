@@ -952,11 +952,10 @@ impl MySqlCliAdapter {
     /// SQL NULL is `<field name="c" xsi:nil="true" />`, so it stays distinct
     /// from the text `NULL` (`<field name="c">NULL</field>`) and from the
     /// empty string (`<field name="c"></field>`), which `--batch` TSV cannot
-    /// tell apart. Field text is taken verbatim apart from XML entity decoding
-    /// and XML line-ending normalisation (`\r\n` / `\r` become `\n`, as an XML
-    /// parser would; a `&#13;` reference still yields a carriage return), so
-    /// values containing tabs or line breaks survive. Known limitation: the
-    /// client prints a NUL byte in a value as a plain space in XML output
+    /// tell apart. Field text is taken verbatim apart from XML entity decoding,
+    /// so values containing tabs or line breaks (including a raw carriage
+    /// return, which the client emits as a raw byte, never as `&#13;`)
+    /// survive. Known limitation: the client prints a NUL byte in a value as a plain space in XML output
     /// (unlike `--batch`, which escapes it as `\0`), so NUL bytes in text or
     /// binary values are read back as spaces.
     ///
@@ -974,15 +973,13 @@ impl MySqlCliAdapter {
         let mut rest = xml;
         while let Some(lt) = rest.find('<') {
             if let Some((_, _, text)) = field.as_mut() {
-                text.push_str(&decode_xml_entities(&normalize_xml_line_endings(
-                    &rest[..lt],
-                )));
+                text.push_str(&decode_xml_entities(&rest[..lt]));
             }
             rest = &rest[lt..];
             if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
                 let Some(end) = cdata.find("]]>") else { break };
                 if let Some((_, _, text)) = field.as_mut() {
-                    text.push_str(&normalize_xml_line_endings(&cdata[..end]));
+                    text.push_str(&cdata[..end]);
                 }
                 rest = &cdata[end + 3..];
                 continue;
@@ -2392,17 +2389,6 @@ fn xml_attribute(tag_body: &str, attr: &str) -> Option<String> {
     None
 }
 
-/// XML line-ending normalisation: `\r\n` and lone `\r` become `\n`. This
-/// also undoes a Windows client writing stdout in text mode (which would
-/// turn a value's `\n` into `\r\n`); a genuine carriage return survives only
-/// as a `&#13;` reference, which is decoded after this step.
-fn normalize_xml_line_endings(raw: &str) -> String {
-    if !raw.contains('\r') {
-        return raw.to_string();
-    }
-    raw.replace("\r\n", "\n").replace('\r', "\n")
-}
-
 /// Decodes the predefined XML entities and numeric character references;
 /// anything else after `&` is left as written.
 fn decode_xml_entities(raw: &str) -> String {
@@ -2647,17 +2633,6 @@ mod cli_output_tests {
         let r = MySqlCliAdapter::parse_xml_output("UPDATE t SET a = 1", "", 0);
         assert!(r.columns.is_empty());
         assert!(r.rows.is_empty());
-    }
-
-    #[test]
-    fn mysql_xml_normalizes_crlf_but_keeps_cr_character_references() {
-        // A Windows client writing stdout in text mode would turn a value's
-        // `\n` into `\r\n`; XML line-ending normalisation turns it back,
-        // while a `&#13;` reference still yields a carriage return.
-        let xml = "<resultset statement=\"q\">\r\n<row>\
-            <field name=\"body\">line1\r\nline2&#13;line3</field></row>\r\n</resultset>\r\n";
-        let r = MySqlCliAdapter::parse_xml_output("q", xml, 0);
-        assert_eq!(r.rows[0][0], CellValue::Text("line1\nline2\rline3".into()));
     }
 
     #[test]
