@@ -487,6 +487,7 @@ impl DetachedConnection {
                 build_schema_tree_from_info_schema(
                     cfg.database.as_deref().unwrap_or("postgres"),
                     &res,
+                    false,
                 )
             }
             DbEngineKind::MySql | DbEngineKind::MariaDb => {
@@ -496,7 +497,11 @@ impl DetachedConnection {
                            ORDER BY TABLE_NAME, ORDINAL_POSITION;";
                 let xml = self.run(self.mysql.query_command(cfg, sql)?)?;
                 let res = MySqlCliAdapter::parse_xml_output("introspect", &xml, 0);
-                build_schema_tree_from_info_schema(cfg.database.as_deref().unwrap_or("mysql"), &res)
+                build_schema_tree_from_info_schema(
+                    cfg.database.as_deref().unwrap_or("mysql"),
+                    &res,
+                    cfg.engine == DbEngineKind::MariaDb,
+                )
             }
             DbEngineKind::Redis => {
                 let raw = self.run(self.redis.scan_keys_command(cfg, "*", 200)?)?;
@@ -947,8 +952,13 @@ impl MySqlCliAdapter {
     /// SQL NULL is `<field name="c" xsi:nil="true" />`, so it stays distinct
     /// from the text `NULL` (`<field name="c">NULL</field>`) and from the
     /// empty string (`<field name="c"></field>`), which `--batch` TSV cannot
-    /// tell apart. Field text is taken verbatim (only XML entities are
-    /// decoded), so values containing tabs or line breaks survive.
+    /// tell apart. Field text is taken verbatim apart from XML entity decoding
+    /// and XML line-ending normalisation (`\r\n` / `\r` become `\n`, as an XML
+    /// parser would; a `&#13;` reference still yields a carriage return), so
+    /// values containing tabs or line breaks survive. Known limitation: the
+    /// client prints a NUL byte in a value as a plain space in XML output
+    /// (unlike `--batch`, which escapes it as `\0`), so NUL bytes in text or
+    /// binary values are read back as spaces.
     ///
     /// Column names come from the first row's fields: an empty result set
     /// carries no field names in this format, so it yields no columns.
@@ -964,13 +974,15 @@ impl MySqlCliAdapter {
         let mut rest = xml;
         while let Some(lt) = rest.find('<') {
             if let Some((_, _, text)) = field.as_mut() {
-                text.push_str(&decode_xml_entities(&rest[..lt]));
+                text.push_str(&decode_xml_entities(&normalize_xml_line_endings(
+                    &rest[..lt],
+                )));
             }
             rest = &rest[lt..];
             if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
                 let Some(end) = cdata.find("]]>") else { break };
                 if let Some((_, _, text)) = field.as_mut() {
-                    text.push_str(&cdata[..end]);
+                    text.push_str(&normalize_xml_line_endings(&cdata[..end]));
                 }
                 rest = &cdata[end + 3..];
                 continue;
@@ -2238,7 +2250,15 @@ mod transaction_statement_tests {
     }
 }
 
-fn build_schema_tree_from_info_schema(database: &str, res: &QueryResult) -> SchemaTree {
+/// `is_mariadb`: MariaDB reports the text `NULL` in `COLUMN_DEFAULT` for a
+/// nullable column without a default (string defaults are quoted there, so a
+/// bare `NULL` is not one); MySQL reports SQL NULL for that and a bare `NULL`
+/// for a string default of `'NULL'`, which must be kept.
+fn build_schema_tree_from_info_schema(
+    database: &str,
+    res: &QueryResult,
+    is_mariadb: bool,
+) -> SchemaTree {
     let mut schemas_set: BTreeSet<String> = BTreeSet::new();
     let mut table_map: BTreeMap<(String, String), Vec<ColumnSchema>> = BTreeMap::new();
 
@@ -2258,7 +2278,7 @@ fn build_schema_tree_from_info_schema(database: &str, res: &QueryResult) -> Sche
             CellValue::Null => None,
             other => {
                 let s = other.to_display_string();
-                (!s.is_empty()).then_some(s)
+                (!s.is_empty() && !(is_mariadb && s == "NULL")).then_some(s)
             }
         });
         let is_pk = row
@@ -2370,6 +2390,17 @@ fn xml_attribute(tag_body: &str, attr: &str) -> Option<String> {
         rest = rest.trim_start();
     }
     None
+}
+
+/// XML line-ending normalisation: `\r\n` and lone `\r` become `\n`. This
+/// also undoes a Windows client writing stdout in text mode (which would
+/// turn a value's `\n` into `\r\n`); a genuine carriage return survives only
+/// as a `&#13;` reference, which is decoded after this step.
+fn normalize_xml_line_endings(raw: &str) -> String {
+    if !raw.contains('\r') {
+        return raw.to_string();
+    }
+    raw.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Decodes the predefined XML entities and numeric character references;
@@ -2616,6 +2647,63 @@ mod cli_output_tests {
         let r = MySqlCliAdapter::parse_xml_output("UPDATE t SET a = 1", "", 0);
         assert!(r.columns.is_empty());
         assert!(r.rows.is_empty());
+    }
+
+    #[test]
+    fn mysql_xml_normalizes_crlf_but_keeps_cr_character_references() {
+        // A Windows client writing stdout in text mode would turn a value's
+        // `\n` into `\r\n`; XML line-ending normalisation turns it back,
+        // while a `&#13;` reference still yields a carriage return.
+        let xml = "<resultset statement=\"q\">\r\n<row>\
+            <field name=\"body\">line1\r\nline2&#13;line3</field></row>\r\n</resultset>\r\n";
+        let r = MySqlCliAdapter::parse_xml_output("q", xml, 0);
+        assert_eq!(r.rows[0][0], CellValue::Text("line1\nline2\rline3".into()));
+    }
+
+    #[test]
+    fn mariadb_bare_null_column_default_means_no_default() {
+        // MariaDB: nullable column without a default -> text `NULL`; a string
+        // default of 'NULL' is quoted. MySQL: no default -> SQL NULL, and a
+        // bare `NULL` is the string default, which must be kept.
+        let res = QueryResult {
+            columns: vec![],
+            rows: vec![
+                vec![
+                    CellValue::Text("db".into()),
+                    CellValue::Text("t".into()),
+                    CellValue::Text("a".into()),
+                    CellValue::Text("varchar(10)".into()),
+                    CellValue::Text("YES".into()),
+                    CellValue::Text("NULL".into()),
+                    CellValue::Text(String::new()),
+                    CellValue::Text(String::new()),
+                ],
+                vec![
+                    CellValue::Text("db".into()),
+                    CellValue::Text("t".into()),
+                    CellValue::Text("b".into()),
+                    CellValue::Text("varchar(10)".into()),
+                    CellValue::Text("YES".into()),
+                    CellValue::Text("'NULL'".into()),
+                    CellValue::Text(String::new()),
+                    CellValue::Text(String::new()),
+                ],
+            ],
+            affected_rows: 0,
+            elapsed_ms: 0,
+            sql: String::new(),
+        };
+        let maria = build_schema_tree_from_info_schema("db", &res, true);
+        assert_eq!(maria.tables[0].columns[0].default_value, None);
+        assert_eq!(
+            maria.tables[0].columns[1].default_value.as_deref(),
+            Some("'NULL'")
+        );
+        let mysql = build_schema_tree_from_info_schema("db", &res, false);
+        assert_eq!(
+            mysql.tables[0].columns[0].default_value.as_deref(),
+            Some("NULL")
+        );
     }
 
     #[test]
