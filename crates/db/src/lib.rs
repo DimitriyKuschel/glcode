@@ -412,6 +412,10 @@ services:
             .query_command(maria_cfg, "SHOW TABLES;")
             .unwrap();
         assert_eq!(mysql_cmd.program, "mysql");
+        // `--xml` marks SQL NULL explicitly; `--batch` TSV cannot tell it
+        // from the text `NULL`.
+        assert!(mysql_cmd.args.contains(&"--xml".to_string()));
+        assert!(!mysql_cmd.args.contains(&"--batch".to_string()));
         assert_eq!(
             mysql_cmd
                 .env_secret_keys
@@ -531,13 +535,19 @@ services:
         assert_eq!(pg_res.rows[0][1], CellValue::Text("Alice, Inc.".into()));
         assert_eq!(pg_res.rows[1][1], CellValue::Null);
 
-        let my_res = MySqlCliAdapter::parse_tsv_output(
+        let my_res = MySqlCliAdapter::parse_xml_output(
             "SELECT id, note FROM t",
-            "id\tnote\n1\thello\n2\tNULL\n",
+            "<resultset statement=\"SELECT id, note FROM t\" \
+             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\
+             <row><field name=\"id\">1</field><field name=\"note\">hello</field></row>\n\
+             <row><field name=\"id\">2</field><field name=\"note\" xsi:nil=\"true\" /></row>\n\
+             <row><field name=\"id\">3</field><field name=\"note\">NULL</field></row>\n\
+             </resultset>\n",
             3,
         );
         assert_eq!(my_res.rows[0][0], CellValue::Int(1));
         assert_eq!(my_res.rows[1][1], CellValue::Null);
+        assert_eq!(my_res.rows[2][1], CellValue::Text("NULL".into()));
 
         // RFC 4180 CSV export quoting check
         let csv_out = export_csv(&pg_res);
@@ -590,7 +600,7 @@ services:
     }
 
     #[test]
-    fn mysql_and_mariadb_dialect_quoting_ddl_dml_and_tsv_unescaping() {
+    fn mysql_and_mariadb_dialect_quoting_ddl_dml_and_xml_output() {
         assert_eq!(
             quote_ident_for(DbEngineKind::MariaDb, "campaign"),
             "`campaign`"
@@ -651,18 +661,25 @@ services:
         assert!(ddl.contains("CREATE TABLE `player`.`campaign`"));
         assert!(ddl.contains("`id` int(11) PRIMARY KEY AUTO_INCREMENT"));
 
-        // Verify mysql --batch TSV unescaping of multiline / tab / NULL (\N) cells
-        let parsed = MySqlCliAdapter::parse_tsv_output(
+        // Verify mysql --xml output: multiline / tab cells verbatim, SQL NULL
+        // marked with xsi:nil, and the texts `\N` and `NULL` kept as text.
+        let parsed = MySqlCliAdapter::parse_xml_output(
             "SELECT id, body FROM notes",
-            "id\tbody\n1\tline1\\nline2\\tcol\\N\n2\t\\N\n",
+            "<resultset statement=\"SELECT id, body FROM notes\" \
+             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\
+             <row><field name=\"id\">1</field><field name=\"body\">line1\nline2\tcol\\N</field></row>\n\
+             <row><field name=\"id\">2</field><field name=\"body\" xsi:nil=\"true\" /></row>\n\
+             <row><field name=\"id\">3</field><field name=\"body\">NULL</field></row>\n\
+             </resultset>\n",
             2,
         );
-        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows.len(), 3);
         assert_eq!(
             parsed.rows[0][1],
             CellValue::Text("line1\nline2\tcol\\N".into())
         );
         assert_eq!(parsed.rows[1][1], CellValue::Null);
+        assert_eq!(parsed.rows[2][1], CellValue::Text("NULL".into()));
     }
 
     #[test]
