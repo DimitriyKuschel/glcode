@@ -460,24 +460,39 @@ impl EditorView {
         layout.index_to_pos(byte_in_line as i32).x() as f64 / pango::SCALE as f64
     }
 
-    /// Returns the pixel rectangle of the primary caret inside `canvas` (used to anchor Code Sense popups).
+    /// Canvas of the pane being edited: the split pane's inside [`run_in_split`], otherwise
+    /// the primary one.
+    pub fn pane_canvas(&self) -> &gtk::DrawingArea {
+        if self.editing_split.get() {
+            &self.split_canvas
+        } else {
+            &self.canvas
+        }
+    }
+
+    /// Returns the pixel rectangle of the primary caret inside [`Self::pane_canvas`] (used to
+    /// anchor Code Sense popups).
     pub fn caret_rect(&self, wb: &WorkbenchState) -> Option<gdk::Rectangle> {
         let tab = wb.active_tab()?;
+        let (scroll_line, scroll_x) = if self.editing_split.get() {
+            (self.split_scroll_line.get(), self.split_scroll_x.get())
+        } else {
+            (tab.scroll_line, self.scroll_x.get())
+        };
         let m = self.metrics.get();
-        let alloc = self.canvas.allocation();
+        let alloc = self.pane_canvas().allocation();
         let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
         let head = tab.doc.cursors.primary().head;
         let line0 = tab.doc.buffer.byte_to_line(head);
         let vis = visible_buffer_lines(tab);
-        let start_vis = buffer_line_to_vis_row(&vis, tab.scroll_line);
+        let start_vis = buffer_line_to_vis_row(&vis, scroll_line);
         let cur_vis = buffer_line_to_vis_row(&vis, line0);
         let row = cur_vis.saturating_sub(start_vis);
         let y = (row as f64 * m.line_h).clamp(0.0, (alloc.height() as f64 - m.line_h).max(0.0));
         let line_start = tab.doc.buffer.line_to_byte(line0);
         let (layout, _) = self.line_layout(wb, tab, line0);
-        let x = (g.text_x - self.scroll_x.get()
-            + Self::x_of(&layout, head.saturating_sub(line_start)))
-        .clamp(g.text_x, (alloc.width() as f64 - 16.0).max(g.text_x));
+        let x = (g.text_x - scroll_x + Self::x_of(&layout, head.saturating_sub(line_start)))
+            .clamp(g.text_x, (alloc.width() as f64 - 16.0).max(g.text_x));
         Some(gdk::Rectangle::new(x as i32, y as i32, 2, m.line_h as i32))
     }
 
@@ -3210,6 +3225,17 @@ pub(crate) fn run_in_split<R>(app: &Rc<App>, f: impl FnOnce() -> R) -> R {
         wb.active_tab = orig_active;
     }
     out
+}
+
+/// Runs a popup's action in the pane the popup was opened from. Popup rows fire after
+/// [`run_in_split`] has handed the primary pane its tab back, so a popup reads
+/// `editing_split` while it opens and passes it here as `in_split`.
+pub(crate) fn run_in_pane<R>(app: &Rc<App>, in_split: bool, f: impl FnOnce() -> R) -> R {
+    if in_split {
+        run_in_split(app, f)
+    } else {
+        f()
+    }
 }
 
 fn handle_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
