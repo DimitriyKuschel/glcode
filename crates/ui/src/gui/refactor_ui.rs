@@ -22,6 +22,7 @@ use glcode_index::refactor::{
 use glcode_index::symbols::Language;
 use gtk::prelude::*;
 
+use super::editor;
 use super::refactor_preview;
 use super::style::add_class;
 use super::App;
@@ -54,12 +55,17 @@ fn finish_plan(app: &Rc<App>, plan: RefactorPlan, force_preview: bool) {
         || !plan.deleted_files.is_empty()
         || plan.files_affected() > 1;
     if need_preview && !refactor_preview::show_refactor_plan(app, &plan) {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     }
     app.state.borrow_mut().apply_refactor_plan(&plan);
     app.refresh_all();
-    app.editor.canvas.grab_focus();
+    if plan.created_files.is_empty() {
+        app.editor.pane_canvas().grab_focus();
+    } else {
+        // The created file was opened in the primary pane.
+        app.editor.canvas.grab_focus();
+    }
 }
 
 fn show_error(app: &Rc<App>, msg: &str) {
@@ -78,7 +84,8 @@ pub(crate) fn show_refactor_this(app: &Rc<App>) {
         return;
     }
 
-    let pop = super::one_shot_popover(&app.editor.canvas);
+    let in_split = app.editor.editing_split.get();
+    let pop = super::one_shot_popover(app.editor.pane_canvas());
     pop.set_modal(true);
     pop.set_position(gtk::PositionType::Bottom);
     pop.set_constrain_to(gtk::PopoverConstraint::Window);
@@ -174,7 +181,7 @@ pub(crate) fn show_refactor_this(app: &Rc<App>) {
             let idx = row.widget_name().parse::<usize>().ok();
             pop_c.popdown();
             if let Some(id) = idx.and_then(|i| acts.get(i).copied()) {
-                run_refactor_action(&app, id);
+                editor::run_in_pane(&app, in_split, || run_refactor_action(&app, id));
             }
         });
     }
@@ -187,7 +194,7 @@ pub(crate) fn show_refactor_this(app: &Rc<App>) {
             use gdk::keys::constants as key;
             if ev.keyval() == key::Escape {
                 pop_c.popdown();
-                app.editor.canvas.grab_focus();
+                editor::run_in_pane(&app, in_split, || app.editor.pane_canvas().grab_focus());
                 return glib::Propagation::Stop;
             }
             if let Some(ch) = ev.keyval().to_unicode() {
@@ -195,7 +202,7 @@ pub(crate) fn show_refactor_this(app: &Rc<App>) {
                     if d >= 1 && (d as usize) <= acts.len() {
                         let id = acts[d as usize - 1];
                         pop_c.popdown();
-                        run_refactor_action(&app, id);
+                        editor::run_in_pane(&app, in_split, || run_refactor_action(&app, id));
                         return glib::Propagation::Stop;
                     }
                 }
@@ -207,7 +214,7 @@ pub(crate) fn show_refactor_this(app: &Rc<App>) {
                     .unwrap_or(0);
                 pop_c.popdown();
                 if let Some(&id) = acts.get(idx) {
-                    run_refactor_action(&app, id);
+                    editor::run_in_pane(&app, in_split, || run_refactor_action(&app, id));
                 }
                 return glib::Propagation::Stop;
             }
@@ -498,7 +505,7 @@ fn dialog_rename(app: &Rc<App>) {
         Some(&app.t("refactor-preview-changes")),
         false,
     ) else {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     };
     app.state.borrow_mut().ensure_lsp_synced();
@@ -529,7 +536,7 @@ fn dialog_extract_var_or_const(app: &Rc<App>, is_const: bool) {
         cb_label.as_deref(),
         occs > 1,
     ) else {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     };
     let res = if is_const {
@@ -555,7 +562,7 @@ fn dialog_extract_method(app: &Rc<App>) {
         None,
         false,
     ) else {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     };
     match plan_extract_method(&content, &rel, sel_s, sel_e, &name) {
@@ -581,7 +588,7 @@ fn dialog_extract_param_or_field(app: &Rc<App>, is_param: bool) {
         &app.t("refactor-optional-type"),
         "",
     ) else {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     };
     let res = if is_param {
@@ -609,7 +616,7 @@ fn dialog_extract_interface(app: &Rc<App>) {
         None,
         false,
     ) else {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     };
     match plan_extract_interface(&content, &rel, head, &iface) {
@@ -630,7 +637,7 @@ fn dialog_introduce_param_object(app: &Rc<App>) {
         None,
         false,
     ) else {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     };
     match plan_introduce_parameter_object(&content, &rel, head, &obj_name) {
@@ -656,7 +663,7 @@ fn dialog_move_symbol(app: &Rc<App>) {
         None,
         false,
     ) else {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     };
     let res = app
@@ -686,7 +693,7 @@ fn dialog_copy_file_or_class(app: &Rc<App>) {
         &app.t("refactor-new-primary-symbol"),
         "",
     ) else {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     };
     let opt_sym = (!new_sym.trim().is_empty()).then_some(new_sym.as_str());
@@ -989,7 +996,7 @@ fn dialog_change_signature(app: &Rc<App>) {
     rebuild_slot.borrow_mut().take();
 
     if resp != gtk::ResponseType::Accept {
-        app.editor.canvas.grab_focus();
+        app.editor.pane_canvas().grab_focus();
         return;
     }
 

@@ -16,6 +16,7 @@ use glcode_index::search::camel_hump_match;
 use gtk::prelude::*;
 
 use super::assets::icon_image;
+use super::editor;
 use super::panels;
 use super::refactor_ui;
 use super::style::{add_class, file_type_color};
@@ -24,7 +25,7 @@ use crate::code_sense::{self, ContextActionKind, GotoResult, UsageHit, UsageKind
 use crate::icons::IconId;
 
 fn make_caret_popover(app: &App) -> gtk::Popover {
-    let pop = super::one_shot_popover(&app.editor.canvas);
+    let pop = super::one_shot_popover(app.editor.pane_canvas());
     pop.set_modal(true);
     pop.set_position(gtk::PositionType::Bottom);
     pop.set_constrain_to(gtk::PopoverConstraint::Window);
@@ -48,6 +49,7 @@ pub(crate) fn show_context_actions(app: &Rc<App>) {
         return;
     }
 
+    let in_split = app.editor.editing_split.get();
     let pop = make_caret_popover(app);
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.set_size_request(360, -1);
@@ -117,17 +119,19 @@ pub(crate) fn show_context_actions(app: &Rc<App>) {
         Rc::new(move |idx: usize| {
             pop_c.popdown();
             let Some(act) = acts.get(idx) else { return };
-            let applied = app
-                .state
-                .borrow_mut()
-                .apply_context_action(act)
-                .unwrap_or(false);
-            if applied {
-                app.refresh_all();
-                app.editor.canvas.grab_focus();
-            } else if let Some(ref_id) = act.refactor_action {
-                refactor_ui::run_refactor_action(&app, ref_id);
-            }
+            editor::run_in_pane(&app, in_split, || {
+                let applied = app
+                    .state
+                    .borrow_mut()
+                    .apply_context_action(act)
+                    .unwrap_or(false);
+                if applied {
+                    app.refresh_all();
+                    app.editor.pane_canvas().grab_focus();
+                } else if let Some(ref_id) = act.refactor_action {
+                    refactor_ui::run_refactor_action(&app, ref_id);
+                }
+            });
         })
     };
 
@@ -149,7 +153,7 @@ pub(crate) fn show_context_actions(app: &Rc<App>) {
             match ev.keyval() {
                 key::Escape => {
                     pop_c.popdown();
-                    app.editor.canvas.grab_focus();
+                    editor::run_in_pane(&app, in_split, || app.editor.pane_canvas().grab_focus());
                     glib::Propagation::Stop
                 }
                 key::Return | key::KP_Enter => {
@@ -344,7 +348,7 @@ pub(crate) fn show_file_structure(app: &Rc<App>) {
             app.after_cursor_move(true);
         }
     }
-    app.editor.canvas.grab_focus();
+    app.editor.pane_canvas().grab_focus();
 }
 
 /// JetBrains `Ctrl+E` — Recent Files & Tool Windows 2-column Switcher.
@@ -595,6 +599,7 @@ pub(crate) fn show_usages_popup(app: &Rc<App>, symbol: &str, usages: Vec<UsageHi
         return;
     }
 
+    let in_split = app.editor.editing_split.get();
     let pop = make_caret_popover(app);
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.set_size_request(580, -1);
@@ -713,7 +718,7 @@ pub(crate) fn show_usages_popup(app: &Rc<App>, symbol: &str, usages: Vec<UsageHi
             match ev.keyval() {
                 key::Escape => {
                     pop_c.popdown();
-                    app.editor.canvas.grab_focus();
+                    editor::run_in_pane(&app, in_split, || app.editor.pane_canvas().grab_focus());
                     glib::Propagation::Stop
                 }
                 key::Return | key::KP_Enter => {
@@ -937,7 +942,7 @@ pub(crate) fn show_mnemonic_chooser(app: &Rc<App>) {
             app.refresh_editor_chrome();
         }
     }
-    app.editor.canvas.grab_focus();
+    app.editor.pane_canvas().grab_focus();
 }
 
 /// JetBrains `Shift+F11` — Show Bookmarks quick popup (jump on Enter, remove on Delete).
@@ -1080,7 +1085,9 @@ pub(crate) fn show_bookmarks_popup(app: &Rc<App>) {
             app.state.borrow_mut().jump_to_bookmark(bm);
             app.after_navigation();
         }
-    } else if resp == gtk::ResponseType::Reject {
+        return;
+    }
+    if resp == gtk::ResponseType::Reject {
         if let Some(bm) = deleted.get().and_then(|i| bookmarks.get(i)) {
             app.state
                 .borrow_mut()
@@ -1089,7 +1096,7 @@ pub(crate) fn show_bookmarks_popup(app: &Rc<App>) {
             app.refresh_editor_chrome();
         }
     }
-    app.editor.canvas.grab_focus();
+    app.editor.pane_canvas().grab_focus();
 }
 
 /// JetBrains `Ctrl+Alt+T` — Surround With quick-list popup.
@@ -1106,6 +1113,7 @@ pub(crate) fn show_surround_with(app: &Rc<App>) {
         ("6. \" ... \"", SurroundKind::Quotes),
         ("7. <div> ... </div>", SurroundKind::HtmlTag("div".into())),
     ];
+    let in_split = app.editor.editing_split.get();
     let pop = make_caret_popover(app);
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.set_size_request(260, -1);
@@ -1144,10 +1152,12 @@ pub(crate) fn show_surround_with(app: &Rc<App>) {
             let idx = row.widget_name().parse::<usize>().ok();
             pop_c.popdown();
             if let Some((_, kind)) = idx.and_then(|i| opts.get(i)) {
-                let _ = app.state.borrow_mut().surround_active(kind.clone());
-                app.after_edit();
+                editor::run_in_pane(&app, in_split, || {
+                    let _ = app.state.borrow_mut().surround_active(kind.clone());
+                    app.after_edit();
+                    app.editor.pane_canvas().grab_focus();
+                });
             }
-            app.editor.canvas.grab_focus();
         });
     }
     {
@@ -1157,16 +1167,18 @@ pub(crate) fn show_surround_with(app: &Rc<App>) {
         pop.connect_key_press_event(move |_, ev| {
             if ev.keyval() == gdk::keys::constants::Escape {
                 pop_c.popdown();
-                app.editor.canvas.grab_focus();
+                editor::run_in_pane(&app, in_split, || app.editor.pane_canvas().grab_focus());
                 return glib::Propagation::Stop;
             }
             if let Some(d) = ev.keyval().to_unicode().and_then(|c| c.to_digit(10)) {
                 if d >= 1 && (d as usize) <= opts.len() {
                     let kind = opts[d as usize - 1].1.clone();
                     pop_c.popdown();
-                    let _ = app.state.borrow_mut().surround_active(kind);
-                    app.after_edit();
-                    app.editor.canvas.grab_focus();
+                    editor::run_in_pane(&app, in_split, || {
+                        let _ = app.state.borrow_mut().surround_active(kind);
+                        app.after_edit();
+                        app.editor.pane_canvas().grab_focus();
+                    });
                     return glib::Propagation::Stop;
                 }
             }
@@ -1195,6 +1207,7 @@ pub(crate) fn show_live_templates(app: &Rc<App>) {
         return;
     }
 
+    let in_split = app.editor.editing_split.get();
     let pop = make_caret_popover(app);
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.set_size_request(340, -1);
@@ -1246,9 +1259,11 @@ pub(crate) fn show_live_templates(app: &Rc<App>) {
         list.connect_row_activated(move |_, row| {
             let trig = row.widget_name().to_string();
             pop_c.popdown();
-            let _ = app.state.borrow_mut().insert_live_template(&trig);
-            app.after_edit();
-            app.editor.canvas.grab_focus();
+            editor::run_in_pane(&app, in_split, || {
+                let _ = app.state.borrow_mut().insert_live_template(&trig);
+                app.after_edit();
+                app.editor.pane_canvas().grab_focus();
+            });
         });
     }
     pop.popup();
@@ -1267,6 +1282,7 @@ pub(crate) fn show_generate_menu(app: &Rc<App>) {
         ("4. Unit Test", GenerateKind::UnitTest),
     ];
 
+    let in_split = app.editor.editing_split.get();
     let pop = make_caret_popover(app);
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.set_size_request(280, -1);
@@ -1303,10 +1319,12 @@ pub(crate) fn show_generate_menu(app: &Rc<App>) {
             let idx = row.widget_name().parse::<usize>().ok();
             pop_c.popdown();
             if let Some(&(_, kind)) = idx.and_then(|i| options.get(i)) {
-                let _ = app.state.borrow_mut().generate_in_active(kind);
-                app.after_edit();
+                editor::run_in_pane(&app, in_split, || {
+                    let _ = app.state.borrow_mut().generate_in_active(kind);
+                    app.after_edit();
+                    app.editor.pane_canvas().grab_focus();
+                });
             }
-            app.editor.canvas.grab_focus();
         });
     }
     {
@@ -1315,16 +1333,18 @@ pub(crate) fn show_generate_menu(app: &Rc<App>) {
         pop.connect_key_press_event(move |_, ev| {
             if ev.keyval() == gdk::keys::constants::Escape {
                 pop_c.popdown();
-                app.editor.canvas.grab_focus();
+                editor::run_in_pane(&app, in_split, || app.editor.pane_canvas().grab_focus());
                 return glib::Propagation::Stop;
             }
             if let Some(d) = ev.keyval().to_unicode().and_then(|c| c.to_digit(10)) {
                 if d >= 1 && (d as usize) <= options.len() {
                     let kind = options[d as usize - 1].1;
                     pop_c.popdown();
-                    let _ = app.state.borrow_mut().generate_in_active(kind);
-                    app.after_edit();
-                    app.editor.canvas.grab_focus();
+                    editor::run_in_pane(&app, in_split, || {
+                        let _ = app.state.borrow_mut().generate_in_active(kind);
+                        app.after_edit();
+                        app.editor.pane_canvas().grab_focus();
+                    });
                     return glib::Propagation::Stop;
                 }
             }
