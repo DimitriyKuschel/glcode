@@ -25,15 +25,28 @@ pub fn build_code_mask(src: &str, lang: Language) -> Vec<bool> {
     );
     let has_triple_quotes = matches!(lang, Language::Python);
 
+    // End of the code before `i`: what a `/` means in JS depends on it. Comments do not count.
+    let mut code_end = 0usize;
+    let mut comment_end = 0usize;
+
     while i < len {
         let b = bytes[i];
+        if i != comment_end && !bytes[i - 1].is_ascii_whitespace() {
+            code_end = i;
+        }
 
-        // Line comment `//`
-        if has_slash_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        // Line comment `//`, but not the one in an unquoted CSS `url(https://...)`
+        if has_slash_comments
+            && b == b'/'
+            && i + 1 < len
+            && bytes[i + 1] == b'/'
+            && !(lang == Language::Css && i > 0 && matches!(bytes[i - 1], b':' | b'('))
+        {
             while i < len && bytes[i] != b'\n' {
                 mask[i] = false;
                 i += 1;
             }
+            comment_end = i;
             continue;
         }
         // Block comment `/* ... */`
@@ -51,7 +64,16 @@ pub fn build_code_mask(src: &str, lang: Language) -> Vec<bool> {
                 mask[i] = false;
                 i += 1;
             }
+            comment_end = i;
             continue;
+        }
+        // JS/TS regex literal
+        if b == b'/' && matches!(lang, Language::TypeScript | Language::JavaScript) {
+            if let Some((_, end)) = glcode_common::js::js_regex_end(bytes, code_end, i) {
+                mask[i..end].fill(false);
+                i = end;
+                continue;
+            }
         }
         // Hash line comment `#` (skip PHP attributes `#[...]` and Rust `#[...]`)
         if has_hash_comments
@@ -149,7 +171,7 @@ pub fn build_code_mask(src: &str, lang: Language) -> Vec<bool> {
                         i += 2;
                         continue;
                     }
-                    i = skip_interpolation(bytes, &mut mask, i);
+                    i = skip_interpolation(bytes, &mut mask, i, false);
                     continue;
                 }
                 mask[i] = false;
@@ -197,7 +219,7 @@ pub fn build_code_mask(src: &str, lang: Language) -> Vec<bool> {
                         i += 2;
                         continue;
                     }
-                    i = skip_interpolation(bytes, &mut mask, i);
+                    i = skip_interpolation(bytes, &mut mask, i, false);
                     continue;
                 }
                 mask[i] = false;
@@ -222,7 +244,7 @@ pub fn build_code_mask(src: &str, lang: Language) -> Vec<bool> {
                 // JS/TS template literal `${expr}`: the expression is code.
                 if lang != Language::Go && bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
                     mask[i] = false;
-                    i = skip_interpolation(bytes, &mut mask, i + 1);
+                    i = skip_interpolation(bytes, &mut mask, i + 1, true);
                     continue;
                 }
                 mask[i] = false;
@@ -492,8 +514,8 @@ fn is_python_fstring_prefix(bytes: &[u8], quote_pos: usize) -> bool {
 
 /// Skips an interpolation that starts with `{` at `open` (inside a string), leaving the
 /// expression marked as code and the braces as non-code. Returns the index after the
-/// matching `}` (or the end of input).
-fn skip_interpolation(bytes: &[u8], mask: &mut [bool], open: usize) -> usize {
+/// matching `}` (or the end of input). `js` tells a JS/TS template from a Python f-string.
+fn skip_interpolation(bytes: &[u8], mask: &mut [bool], open: usize, js: bool) -> usize {
     mask[open] = false;
     let mut i = open + 1;
     let mut depth = 1usize;
@@ -507,17 +529,24 @@ fn skip_interpolation(bytes: &[u8], mask: &mut [bool], open: usize) -> usize {
                     return i + 1;
                 }
             }
+            // Quotes and braces inside a regex literal are not code either.
+            b'/' if js => {
+                if let Some((_, end)) = glcode_common::js::js_regex_end(bytes, i, i) {
+                    mask[i..end].fill(false);
+                    i = end;
+                    continue;
+                }
+            }
             // A brace inside a string literal (`${fmt("}", B)}`) must not close the
             // interpolation early, or the identifiers after it look unused. The literal
             // itself is not code, so mask it out while skipping.
             q @ (b'\'' | b'"' | b'`') => {
                 // A quote that does not open a string — a Python format-spec fill
-                // character (`f"{x:'<10}"`) or a quote inside a regex literal
-                // (`${v.replace(/"/g, '&quot;')}`) — has no closing quote on its
-                // line. Scanning past the line for one would mask everything up to
-                // the next matching quote in the file as non-code, so treat such a
-                // quote as a plain character. Backtick template literals may span
-                // lines, so they keep the unbounded scan below.
+                // character (`f"{x:'<10}"`) — has no closing quote on its line.
+                // Scanning past the line for one would mask everything up to the
+                // next matching quote in the file as non-code, so treat such a quote
+                // as a plain character. Backtick template literals may span lines,
+                // so they keep the unbounded scan below.
                 if q != b'`' {
                     let mut j = i + 1;
                     let mut closed = false;
@@ -548,7 +577,7 @@ fn skip_interpolation(bytes: &[u8], mask: &mut [bool], open: usize) -> usize {
                         }
                         // Nested template literal: its `${...}` is code again.
                         b'$' if q == b'`' && i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
-                            i = skip_interpolation(bytes, mask, i + 1);
+                            i = skip_interpolation(bytes, mask, i + 1, js);
                         }
                         c if c == q => {
                             i += 1;
@@ -1132,14 +1161,16 @@ fn optimize_java_imports(content: &str) -> Option<String> {
 }
 
 /// Built-in structural code formatter fallback (`Ctrl+Alt+L`) when no LSP/external formatter runs.
-/// Normalizes brace-block indentation, trims trailing whitespace, collapses >2 blank lines,
+/// Normalizes brace-block indentation, trims trailing whitespace, collapses blank lines,
 /// and ensures a single trailing newline.
 ///
-/// The text inside string literals and block comments is never touched: lines that start
-/// inside a multi-line string (Go raw strings, JS template literals, Rust raw strings, Python
-/// triple-quoted strings) are copied verbatim, and only braces in code change the depth.
-/// The file's dominant line ending is kept. Files with constructs this heuristic cannot see
-/// (PHP heredoc/nowdoc, Java text blocks) are left alone.
+/// The text inside string literals and block comments is never touched: the lines of a
+/// multi-line string (Go raw strings, JS template literals, Rust raw strings) keep their
+/// whitespace, and only braces in code change the depth. The file's dominant line ending is
+/// kept. Files with constructs this heuristic cannot see (PHP heredoc/nowdoc, Java text blocks)
+/// are left alone, and so are languages without brace blocks: they have no structure to indent
+/// by, and blank lines and trailing spaces can be content there (shell heredocs, YAML block
+/// scalars, Markdown line breaks).
 pub fn format_code_builtin(
     content: &str,
     rel_path: &str,
@@ -1147,11 +1178,6 @@ pub fn format_code_builtin(
     insert_spaces: bool,
 ) -> Option<String> {
     let lang = Language::from_path(rel_path);
-    if (lang == Language::Php && content.contains("<<<"))
-        || (lang == Language::Java && content.contains("\"\"\""))
-    {
-        return None;
-    }
     let is_brace_lang = matches!(
         lang,
         Language::Go
@@ -1163,6 +1189,12 @@ pub fn format_code_builtin(
             | Language::Css
             | Language::Json
     );
+    if !is_brace_lang
+        || (lang == Language::Php && content.contains("<<<"))
+        || (lang == Language::Java && content.contains("\"\"\""))
+    {
+        return None;
+    }
     let unit = if lang == Language::Go || !insert_spaces {
         "\t".to_string()
     } else {
@@ -1193,8 +1225,10 @@ pub fn format_code_builtin(
             continue;
         }
 
-        let trimmed_end = raw.trim_end();
-        if trimmed_end.trim().is_empty() {
+        // The spaces at the end of the line are part of a literal that continues on the next one.
+        let ends_in_literal = raw_with_end.ends_with('\n') && !mask[offset - 1];
+        let line = if ends_in_literal { raw } else { raw.trim_end() };
+        if line.is_empty() {
             blank_run += 1;
             if blank_run <= 1 && !out_lines.is_empty() {
                 out_lines.push(String::new());
@@ -1203,12 +1237,7 @@ pub fn format_code_builtin(
         }
         blank_run = 0;
 
-        if !is_brace_lang {
-            out_lines.push(trimmed_end.to_string());
-            continue;
-        }
-
-        let trimmed = trimmed_end.trim_start();
+        let trimmed = line.trim_start();
         let trimmed_start = line_start + (raw.len() - raw.trim_start().len());
         // Leading closing delimiters (in code) dedent this line.
         let leading_closes = trimmed
@@ -1353,6 +1382,21 @@ mod optimize_imports_safety_tests {
     }
 
     #[test]
+    fn imports_used_next_to_slashes_are_kept() {
+        for usage in [
+            "const r = t.replace(/'/g, '');\nf(A, B);",
+            "const r = t // units:\n  / A / B;",
+            "const r = A! / B / 2;",
+            "const v = <td>Rate: /s ({A}) {B}</td>;",
+            "const v = `${s.replace(/}/g, A)} ${B}`;",
+        ] {
+            let ts = format!("import {{ A, B, unused }} from './x';\n\n{usage}\n");
+            let out = optimized(&ts, "app.tsx");
+            assert!(out.contains("import { A, B } from './x';"), "{out}");
+        }
+    }
+
+    #[test]
     fn python_reexports_are_kept() {
         let init = "from .models import User\nfrom .views import index\n";
         assert!(optimize_imports_text(init, "pkg/__init__.py").is_none());
@@ -1385,6 +1429,60 @@ mod builtin_formatter_safety_tests {
         let rs = "struct S<'a> {\r\nx: &'a str,\r\n}\r\n";
         let out = format_code_builtin(rs, "lib.rs", 4, true).unwrap();
         assert_eq!(out, "struct S<'a> {\r\n    x: &'a str,\r\n}\r\n");
+    }
+
+    #[test]
+    fn literals_keep_trailing_spaces_on_their_first_line() {
+        for (path, literal) in [
+            ("a.ts", "`abc  \n  x`"),
+            ("a.go", "`abc  \n  x`"),
+            ("a.rs", "r#\"abc  \n  x\"#"),
+            ("a.php", "'abc  \n  x'"),
+        ] {
+            let src = format!("f({{\ns: {literal},\n}})\n");
+            let out = format_code_builtin(&src, path, 2, true).unwrap();
+            assert!(
+                out.contains(&format!("s: {literal},\n}})")),
+                "{path}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn regex_literals_and_css_urls_do_not_shift_the_lines_after_them() {
+        let js = "function f(s) {\nif (/[\"'({]/.test(s)) {\ng(a / b, '/');\n}\n}\n";
+        let out = format_code_builtin(js, "a.js", 2, true).unwrap();
+        assert_eq!(
+            out,
+            "function f(s) {\n  if (/[\"'({]/.test(s)) {\n    g(a / b, '/');\n  }\n}\n"
+        );
+
+        // After a comment, inside `${...}`, and JSX text that is not a regex.
+        let ts = "function f(s) {\nconst a = // quotes:\n/[\"'({]/;\nconst b = `${s.replace(/[\"'`{]/g, '')}`;\nreturn <h1>(/s) {a}</h1>;\n}\n";
+        let out = format_code_builtin(ts, "a.tsx", 2, true).unwrap();
+        assert_eq!(
+            out,
+            "function f(s) {\n  const a = // quotes:\n  /[\"'({]/;\n  const b = `${s.replace(/[\"'`{]/g, '')}`;\n  return <h1>(/s) {a}</h1>;\n}\n"
+        );
+
+        let css = "a {\nbackground: url(https://x.y/z.png);\n}\nb {\ncolor: red;\n}\n";
+        let out = format_code_builtin(css, "a.css", 2, true).unwrap();
+        assert_eq!(
+            out,
+            "a {\n  background: url(https://x.y/z.png);\n}\nb {\n  color: red;\n}\n"
+        );
+    }
+
+    #[test]
+    fn files_without_brace_structure_are_left_alone() {
+        for (path, src) in [
+            ("a.sh", "cat <<EOF\nline   \n\n\n\n  indented\nEOF\n"),
+            ("a.yaml", "run: |\n  a  \n\n\n  b\n"),
+            ("a.md", "one  \ntwo\n"),
+            ("a.py", "def f():\n    pass\n\n\ndef g():\n    pass\n"),
+        ] {
+            assert_eq!(format_code_builtin(src, path, 4, true), None, "{path}");
+        }
     }
 
     #[test]

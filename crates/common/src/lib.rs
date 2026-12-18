@@ -8,6 +8,7 @@
 
 pub mod dotenv;
 pub mod fsio;
+pub mod js;
 pub mod paths;
 pub mod process;
 pub mod shell;

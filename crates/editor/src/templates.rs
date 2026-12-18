@@ -1506,61 +1506,20 @@ fn detect_js_regex_literals(source: &str, out: &mut Vec<LanguageInjection>) {
             continue;
         }
 
-        if bytes[i] == b'/' && prev_allows_js_regex(source, i) {
-            let content_start = i + 1;
-            let mut j = content_start;
-            let mut in_class = false;
-            let mut found_end = None;
-            while j < len && bytes[j] != b'\n' {
-                if bytes[j] == b'\\' {
-                    j = (j + 2).min(len);
-                    continue;
-                }
-                if bytes[j] == b'[' {
-                    in_class = true;
-                } else if bytes[j] == b']' {
-                    in_class = false;
-                } else if bytes[j] == b'/' && !in_class {
-                    found_end = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(content_end) = found_end {
-                if content_end > content_start {
-                    out.push(LanguageInjection {
-                        language: EditorLanguage::Regex,
-                        start_byte: content_start,
-                        end_byte: content_end,
-                        content: source[content_start..content_end].to_string(),
-                    });
-                    // Skip flags like `gimsuy`
-                    let mut after = content_end + 1;
-                    while after < len && bytes[after].is_ascii_alphabetic() {
-                        after += 1;
-                    }
-                    i = after;
-                    continue;
-                }
+        if bytes[i] == b'/' {
+            if let Some((close, end)) = glcode_common::js::js_regex_end(bytes, i, i) {
+                out.push(LanguageInjection {
+                    language: EditorLanguage::Regex,
+                    start_byte: i + 1,
+                    end_byte: close,
+                    content: source[i + 1..close].to_string(),
+                });
+                i = end;
+                continue;
             }
         }
         i += 1;
     }
-}
-
-fn prev_allows_js_regex(source: &str, slash_pos: usize) -> bool {
-    let before = source[..slash_pos].trim_end();
-    if before.is_empty() {
-        return true;
-    }
-    let last = *before.as_bytes().last().unwrap();
-    if matches!(
-        last,
-        b'=' | b'(' | b',' | b'[' | b'!' | b'&' | b'|' | b'?' | b':' | b';' | b'{' | b'}' | b'~'
-    ) {
-        return true;
-    }
-    before.ends_with("return") || before.ends_with("case") || before.ends_with("throw")
 }
 
 #[cfg(test)]
