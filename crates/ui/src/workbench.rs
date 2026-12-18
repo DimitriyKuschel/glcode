@@ -4556,35 +4556,37 @@ impl WorkbenchState {
                 insert_spaces,
                 std::time::Duration::from_millis(450),
             ) {
-                if !edits.is_empty() {
-                    let mut text_edits = Vec::new();
-                    for te in edits {
-                        let s = line_col_1based_to_byte(&content, te.start_line, te.start_col);
-                        let e = line_col_1based_to_byte(&content, te.end_line, te.end_col);
-                        if s <= e && e <= content.len() {
-                            text_edits.push(TextEdit::new(s, e, te.new_text));
-                        }
+                if edits.is_empty() {
+                    self.status_message = self.l10n.t("status-already-formatted");
+                    return Ok(false);
+                }
+                let mut text_edits = Vec::new();
+                for te in edits {
+                    let s = line_col_1based_to_byte(&content, te.start_line, te.start_col);
+                    let e = line_col_1based_to_byte(&content, te.end_line, te.end_col);
+                    if s <= e && e <= content.len() {
+                        text_edits.push(TextEdit::new(s, e, te.new_text));
                     }
-                    if !text_edits.is_empty() {
+                }
+                if !text_edits.is_empty() {
+                    if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
+                        tab.doc
+                            .apply_edits("Reformat Code", text_edits, ts)
+                            .map_err(|e| e.to_string())?;
+                        tab.doc.cursors.clamp_to_buffer(&tab.doc.buffer);
+                    }
+                    if let Some(tab) = self.open_tabs.get(self.active_tab) {
+                        let (base, diff, blame) = self.vcs_annotations(&rel, &tab.doc);
                         if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
-                            tab.doc
-                                .apply_edits("Reformat Code", text_edits, ts)
-                                .map_err(|e| e.to_string())?;
-                            tab.doc.cursors.clamp_to_buffer(&tab.doc.buffer);
+                            tab.vcs_base_text = base;
+                            tab.gutter_diff = diff;
+                            tab.blame = blame;
                         }
-                        if let Some(tab) = self.open_tabs.get(self.active_tab) {
-                            let (base, diff, blame) = self.vcs_annotations(&rel, &tab.doc);
-                            if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
-                                tab.vcs_base_text = base;
-                                tab.gutter_diff = diff;
-                                tab.blame = blame;
-                            }
-                        }
-                        self.sync_active_to_lsp();
-                        self.record_edit_location();
-                        self.status_message = self.l10n.t("status-reformatted");
-                        return Ok(true);
                     }
+                    self.sync_active_to_lsp();
+                    self.record_edit_location();
+                    self.status_message = self.l10n.t("status-reformatted");
+                    return Ok(true);
                 }
             }
         }

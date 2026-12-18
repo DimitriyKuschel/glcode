@@ -180,7 +180,7 @@ enum WorkerCmd {
         abs_path: PathBuf,
         tab_size: usize,
         insert_spaces: bool,
-        reply: SyncSender<Vec<LspTextEdit>>,
+        reply: SyncSender<Option<Vec<LspTextEdit>>>,
     },
     InlayHintsAsync {
         rel_path: String,
@@ -759,6 +759,8 @@ impl LspManager {
         rrx.recv_timeout(timeout).ok()
     }
 
+    /// Returns the edits that format the file (an empty list: it needs none), or `None` when no
+    /// server could format it: none is running, it answered with an error or not in time.
     pub fn formatting_sync(
         &self,
         abs_path: &Path,
@@ -776,7 +778,7 @@ impl LspManager {
             reply: rtx,
         })
         .ok()?;
-        rrx.recv_timeout(timeout).ok()
+        rrx.recv_timeout(timeout).ok().flatten()
     }
 
     /// Drains all pending asynchronous LSP events and updates internal server statuses.
@@ -1130,9 +1132,7 @@ fn run_worker(
                 insert_spaces,
                 reply,
             } => {
-                let edits = client
-                    .formatting(&abs_path, tab_size, insert_spaces)
-                    .unwrap_or_default();
+                let edits = client.formatting(&abs_path, tab_size, insert_spaces).ok();
                 let _ = reply.send(edits);
                 flush_diagnostics(&mut client, &spec.id, &ev_tx);
             }

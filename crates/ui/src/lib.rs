@@ -186,6 +186,38 @@ mod tests {
     }
 
     #[test]
+    fn reformat_keeps_files_the_external_formatter_accepts() {
+        use glcode_editor::EditorLanguage;
+
+        let dir = std::env::temp_dir().join(format!("glcode-reformat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The built-in formatter would change all of these: the label, the continuation line,
+        // the bound and the two blank lines.
+        let go = "package main\n\nfunc f(a, b bool) {\nouter:\n\tfor {\n\t\tif a &&\n\t\t\tb {\n\t\t\tbreak outer\n\t\t}\n\t}\n}\n";
+        let rust = "fn f<T>(t: T) -> T\nwhere\n    T: Copy,\n{\n    t\n}\n";
+        let python = "def f():\n    pass\n\n\ndef g():\n    pass\n";
+        for (name, lang, clean, messy) in [
+            ("main.go", EditorLanguage::Go, go, "package  main\n"),
+            ("lib.rs", EditorLanguage::Rust, rust, "fn  f() {}\n"),
+            ("a.py", EditorLanguage::Python, python, "x=1\n"),
+        ] {
+            // Skip languages whose formatter is not installed.
+            if code_sense::try_external_formatter(&dir, lang, messy).is_none() {
+                continue;
+            }
+            std::fs::write(dir.join(name), clean).unwrap();
+            let mut wb = WorkbenchState::open_workspace(&dir).unwrap();
+            wb.open_file(name, Some(1)).unwrap();
+            assert!(!wb.format_active_file().unwrap(), "{name}");
+            assert_eq!(wb.active_tab().unwrap().doc.buffer.to_string(), clean);
+            assert!(!wb.active_tab().unwrap().doc.dirty);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn php_format_preserves_highlighting_and_git_stash_reloads_open_tab() {
         use std::process::Command;
 
