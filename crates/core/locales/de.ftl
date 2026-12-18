@@ -371,6 +371,7 @@ menu-goto = Gehe zu
 menu-refactor = Refactoring
 quick-def-open = Quelle öffnen
 recent-files-title = Zuletzt geöffnete Dateien
+refactor-by-name-only = nur nach Namen gefunden
 refactor-change-signature = Signatur ändern…
 refactor-conflicts-title = Mögliche Konflikte / unsichere Verwendungen
 refactor-continue-anyway = Trotzdem fortfahren

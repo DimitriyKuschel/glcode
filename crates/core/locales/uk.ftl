@@ -371,6 +371,7 @@ menu-goto = Перейти до
 menu-refactor = Рефакторинг
 quick-def-open = Відкрити вихідний код
 recent-files-title = Нещодавні файли
+refactor-by-name-only = збіг лише за іменем
 refactor-change-signature = Змінити сигнатуру…
 refactor-conflicts-title = Потенційні конфлікти / небезпечні використання
 refactor-continue-anyway = Продовжити попри це

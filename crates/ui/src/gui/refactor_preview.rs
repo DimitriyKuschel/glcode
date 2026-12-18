@@ -2,7 +2,7 @@
 //! old text struck through and the new text highlighted, notes that need manual review, and
 //! the choice between updating references, changing only the entry, or cancelling.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use glcode_index::refactor::{MovePlan, PlanNote, RefactorPlan, ReferenceEdit};
 use gtk::prelude::*;
@@ -11,6 +11,12 @@ use super::assets::{icon_image, icon_surface};
 use super::style::{add_class, file_type_color};
 use super::App;
 use crate::icons::IconId;
+
+/// Columns of the plan preview after the icon and the text: the check box of an optional edit,
+/// whether the row has one, and the index of the edit in `RefactorPlan::optional_edits`.
+const CHECKED: u32 = 2;
+const HAS_CHECK: u32 = 3;
+const INDEX: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Choice {
@@ -239,9 +245,10 @@ pub(crate) fn show(app: &App, title: &str, plan: &MovePlan, is_move: bool) -> Ch
 }
 
 /// Shows a JetBrains-style modal refactoring preview for any `RefactorPlan` (edits across files,
-/// created/deleted files, conflicts/unsafe usages, notes). Returns `true` if the user confirms.
-pub(crate) fn show_refactor_plan(app: &App, plan: &RefactorPlan) -> bool {
-    let (muted, removed, added, warn, err_color, cancel_lbl, do_lbl, conflicts_hdr) = {
+/// created/deleted files, conflicts/unsafe usages, notes). Returns `true` if the user confirms;
+/// the optional edits they checked are then part of `plan.edits`.
+pub(crate) fn show_refactor_plan(app: &App, plan: &mut RefactorPlan) -> bool {
+    let (muted, removed, added, warn, err_color, cancel_lbl, do_lbl, conflicts_hdr, by_name) = {
         let wb = app.state.borrow();
         let t = |k: &str| wb.l10n.t(k);
         (
@@ -257,6 +264,7 @@ pub(crate) fn show_refactor_plan(app: &App, plan: &RefactorPlan) -> bool {
                 t("refactor-continue-anyway")
             },
             t("refactor-conflicts-title"),
+            t("refactor-by-name-only"),
         )
     };
     let scale = app.window.scale_factor();
@@ -338,24 +346,46 @@ pub(crate) fn show_refactor_plan(app: &App, plan: &RefactorPlan) -> bool {
     }
 
     // Edits & Created/Deleted files tree
-    let store = gtk::TreeStore::new(&[cairo::Surface::static_type(), String::static_type()]);
-    let mut by_file: BTreeMap<&str, Vec<&ReferenceEdit>> = BTreeMap::new();
-    for e in &plan.edits {
-        by_file.entry(e.rel_path.as_str()).or_default().push(e);
-    }
-    for (path, edits) in by_file {
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let icon = icon_surface(IconId::FileCode, file_type_color(name), 16, scale);
-        let header = format!(
-            "<b>{}</b>  <span foreground='{muted}'>{}</span>  <span foreground='{muted}' size='small'>({})</span>",
-            esc(name),
-            esc(dir),
-            edits.len()
-        );
-        let parent = store.insert_with_values(None, None, &[(0, &icon), (1, &header)]);
-        for e in edits {
-            let markup = edit_markup(e, &muted, &removed, &added);
-            store.insert_with_values(Some(&parent), None, &[(1, &markup)]);
+    let store = gtk::TreeStore::new(&[
+        cairo::Surface::static_type(),
+        String::static_type(),
+        bool::static_type(),
+        bool::static_type(),
+        u32::static_type(),
+    ]);
+    for (edits, optional) in [(&plan.edits, false), (&plan.optional_edits, true)] {
+        let mut by_file: BTreeMap<&str, Vec<(u32, &ReferenceEdit)>> = BTreeMap::new();
+        for (i, e) in (0u32..).zip(edits) {
+            by_file.entry(e.rel_path.as_str()).or_default().push((i, e));
+        }
+        for (path, edits) in by_file {
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let icon = icon_surface(IconId::FileCode, file_type_color(name), 16, scale);
+            let mut header = format!(
+                "<b>{}</b>  <span foreground='{muted}'>{}</span>  <span foreground='{muted}' size='small'>({})</span>",
+                esc(name),
+                esc(dir),
+                edits.len()
+            );
+            if optional {
+                header.push_str(&format!(
+                    "  <span foreground='{warn}'>{}</span>",
+                    esc(&by_name)
+                ));
+            }
+            let parent = store.insert_with_values(
+                None,
+                None,
+                &[(0, &icon), (1, &header), (HAS_CHECK, &optional)],
+            );
+            for (i, e) in edits {
+                let markup = edit_markup(e, &muted, &removed, &added);
+                store.insert_with_values(
+                    Some(&parent),
+                    None,
+                    &[(1, &markup), (HAS_CHECK, &optional), (INDEX, &i)],
+                );
+            }
         }
     }
     for cf in &plan.created_files {
@@ -388,6 +418,14 @@ pub(crate) fn show_refactor_plan(app: &App, plan: &RefactorPlan) -> bool {
     tree.set_headers_visible(false);
     tree.set_enable_search(false);
     let col = gtk::TreeViewColumn::new();
+    let check = gtk::CellRendererToggle::new();
+    TreeViewColumnExt::pack_start(&col, &check, false);
+    TreeViewColumnExt::add_attribute(&col, &check, "active", CHECKED as i32);
+    TreeViewColumnExt::add_attribute(&col, &check, "visible", HAS_CHECK as i32);
+    {
+        let store = store.clone();
+        check.connect_toggled(move |_, path| toggle_optional(&store, &path));
+    }
     let pix = gtk::CellRendererPixbuf::new();
     pix.set_padding(2, 2);
     TreeViewColumnExt::pack_start(&col, &pix, false);
@@ -446,5 +484,49 @@ pub(crate) fn show_refactor_plan(app: &App, plan: &RefactorPlan) -> bool {
     unsafe {
         dialog.destroy();
     }
-    resp == gtk::ResponseType::Accept
+    if resp != gtk::ResponseType::Accept {
+        return false;
+    }
+    let mut picked = HashSet::new();
+    store.foreach(|_, path, row| {
+        if path.depth() == 2 && is_set(&store, row, CHECKED) {
+            picked.insert(
+                store
+                    .value(row, INDEX as i32)
+                    .get::<u32>()
+                    .unwrap_or(u32::MAX),
+            );
+        }
+        false
+    });
+    let optional = (0u32..).zip(std::mem::take(&mut plan.optional_edits));
+    plan.edits
+        .extend(optional.filter_map(|(i, e)| picked.contains(&i).then_some(e)));
+    true
+}
+
+fn is_set(store: &gtk::TreeStore, row: &gtk::TreeIter, column: u32) -> bool {
+    store.value(row, column as i32).get().unwrap_or(false)
+}
+
+/// Flips the check box of an optional edit, or of all optional edits of a file.
+fn toggle_optional(store: &gtk::TreeStore, path: &gtk::TreePath) {
+    let row = store.iter(path);
+    let Some(row) = row.filter(|row| is_set(store, row, HAS_CHECK)) else {
+        return;
+    };
+    let checked = !is_set(store, &row, CHECKED);
+    store.set_value(&row, CHECKED, &checked.to_value());
+    let edits = |file: gtk::TreeIter| {
+        let count = store.iter_n_children(Some(&file));
+        (0..count).filter_map(move |i| store.iter_nth_child(Some(&file), i))
+    };
+    match store.iter_parent(&row) {
+        // The box of the file is checked when all its edits are.
+        Some(file) => {
+            let all = edits(file).all(|edit| is_set(store, &edit, CHECKED));
+            store.set_value(&file, CHECKED, &all.to_value());
+        }
+        None => edits(row).for_each(|edit| store.set_value(&edit, CHECKED, &checked.to_value())),
+    }
 }

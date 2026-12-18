@@ -371,6 +371,7 @@ menu-goto = Go To
 menu-refactor = Refactor
 quick-def-open = Open Source
 recent-files-title = Recent Files
+refactor-by-name-only = matched by name only
 refactor-change-signature = Change Signature…
 refactor-conflicts-title = Potential Conflicts / Unsafe Usages
 refactor-continue-anyway = Continue Anyway
