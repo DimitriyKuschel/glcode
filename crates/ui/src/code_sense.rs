@@ -1826,7 +1826,8 @@ pub fn line_col_1based_to_byte(text: &str, line1: u32, col1: u32) -> usize {
     text.len()
 }
 
-/// Formats `path` using a system formatter (`gofmt`, `rustfmt`, etc.) when LSP formatting is unavailable.
+/// Formats `content` using a system formatter (`gofmt`, `rustfmt`, etc.) when LSP formatting is unavailable.
+/// Already formatted content is returned as it is; `None` means there is no formatter or it failed.
 pub fn try_external_formatter(
     workspace_root: &Path,
     lang: EditorLanguage,
@@ -1854,13 +1855,10 @@ pub fn try_external_formatter(
         let _ = stdin.write_all(content.as_bytes());
     }
     let out = child.wait_with_output().ok()?;
-    if out.status.success() {
-        let formatted = String::from_utf8(out.stdout).ok()?;
-        if formatted != content {
-            return Some(formatted);
-        }
+    if !out.status.success() {
+        return None;
     }
-    None
+    String::from_utf8(out.stdout).ok()
 }
 
 #[cfg(test)]

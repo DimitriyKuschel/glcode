@@ -27,6 +27,8 @@ const BUSY_ARG: &str = "--busy";
 const WITH_CHILD_ARG: &str = "--with-child";
 /// The fake server's child: sleeps, then exits.
 const SLEEP_ARG: &str = "--sleep";
+/// What `LspManager` starts `typescript-language-server` with.
+const STDIO_ARG: &str = "--stdio";
 const LOG_URI: &str = "file:///log";
 
 fn main() {
@@ -36,7 +38,7 @@ fn main() {
         std::thread::sleep(Duration::from_secs(60));
         return;
     }
-    if has(FAKE_SERVER_ARG) {
+    if has(FAKE_SERVER_ARG) || has(STDIO_ARG) {
         fake_server(Mode {
             register: has(REGISTER_ARG),
             hang: has(HANG_ARG),
@@ -73,6 +75,12 @@ fn main() {
         (
             "stopping_the_client_stops_the_servers_children",
             stopping_the_client_stops_the_servers_children,
+        ),
+        // Needs a symlink to this executable.
+        #[cfg(unix)]
+        (
+            "formatting_tells_no_changes_from_no_answer",
+            formatting_tells_no_changes_from_no_answer,
         ),
     ];
     for (name, test) in tests {
@@ -221,6 +229,31 @@ fn stopping_the_client_stops_the_servers_children() {
         assert!(Instant::now() < deadline, "child {pid} outlived the server");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn formatting_tells_no_changes_from_no_answer() {
+    use glcode_lsp::LspManager;
+
+    let dir = workspace("formatting");
+    // `LspManager` looks servers up by name: put this executable into `PATH` as one of them.
+    let server = dir.join("typescript-language-server");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), server).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{path}", dir.display()));
+
+    let mut manager = LspManager::new_with_cache_mode(dir.clone(), String::new(), true, true);
+    manager.notify_open(&dir.join("a.ts"), "typescript", "");
+    let format = |rel: &str| {
+        let timeout = Duration::from_secs(10);
+        manager.formatting_sync(&dir.join(rel), "typescript", 4, true, timeout)
+    };
+    assert_eq!(format("empty.ts"), Some(Vec::new()));
+    assert_eq!(format("null.ts"), Some(Vec::new()));
+    assert_eq!(format("error.ts"), None);
+
+    drop(manager);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -507,6 +540,21 @@ fn fake_server(mode: Mode) {
                 send(publish_log(&log));
             }
             ("shutdown", Some(id)) => send(message(vec![("id", id), ("result", JsonValue::Null)])),
+            ("textDocument/formatting", Some(id)) => {
+                let uri = text_document_uri(&msg);
+                let answer = if uri.ends_with("empty.ts") {
+                    ("result", JsonValue::Array(Vec::new()))
+                } else if uri.ends_with("null.ts") {
+                    ("result", JsonValue::Null)
+                } else {
+                    let error = [
+                        ("code", JsonValue::Number(-32603.0)),
+                        ("message", JsonValue::String("syntax error".into())),
+                    ];
+                    ("error", JsonValue::obj(error))
+                };
+                send(message(vec![("id", id), answer]));
+            }
             // Busy: no answer, but a sign of life for every request.
             (method, Some(_)) if mode.busy && !method.is_empty() => send(message(vec![
                 ("method", JsonValue::String("window/logMessage".into())),
