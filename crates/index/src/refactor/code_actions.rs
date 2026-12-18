@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use super::boolean_operand::{
     boolean_operand_span, existing_negation, is_code_at, python_not_fits,
 };
-use super::imports::{build_code_mask, format_code_edit, optimize_imports_edit};
+use super::imports::{
+    build_code_mask, format_code_edit, go_default_pkg_names, optimize_imports_edit,
+};
 use super::{ProjectSnapshot, ReferenceEdit, ReferenceKind};
 use crate::symbols::Language;
 
@@ -173,6 +175,8 @@ pub struct CreatedFile {
 pub struct RefactorPlan {
     pub title: String,
     pub edits: Vec<ReferenceEdit>,
+    /// Edits that may be wrong: applied only if the user picks them in the preview.
+    pub optional_edits: Vec<ReferenceEdit>,
     pub created_files: Vec<CreatedFile>,
     pub deleted_files: Vec<String>,
     pub conflicts: Vec<RefactorConflict>,
@@ -182,6 +186,7 @@ pub struct RefactorPlan {
 impl RefactorPlan {
     pub fn is_empty(&self) -> bool {
         self.edits.is_empty()
+            && self.optional_edits.is_empty()
             && self.created_files.is_empty()
             && self.deleted_files.is_empty()
             && self.conflicts.is_empty()
@@ -628,6 +633,10 @@ fn matching_brace(
         if bytes[i] == open_ch {
             depth += 1;
         } else if bytes[i] == close_ch {
+            // Not the `>` of `->` and `=>` in `<F: Fn() -> u8>`.
+            if close_ch == b'>' && matches!(bytes[i - 1], b'-' | b'=') {
+                continue;
+            }
             depth -= 1;
             if depth == 0 {
                 return Some(i);
@@ -1444,7 +1453,12 @@ pub fn plan_rename_symbol(
     };
 
     // Determine whether this identifier is local to the enclosing function (param or local var).
-    let local_scope = detect_local_scope(&content, &old_name, sym_start, lang);
+    // `self.name` and the key in `T{name: x}` are members, even if there is a local `name`.
+    let mask = build_code_mask(&content, lang);
+    let local_scope = detect_local_scope(&content, &old_name, sym_start, lang).filter(|_| {
+        !is_member_access(&content, sym_start, lang)
+            && !is_literal_key(&content, &mask, sym_start, lang)
+    });
     if let Some((scope_start, scope_end)) = local_scope {
         // Check for collision inside the same scope.
         let collisions =
@@ -1464,7 +1478,13 @@ pub fn plan_rename_symbol(
             if is_member_access(&content, s, lang) {
                 continue;
             }
-            plan.edits.push(make_edit(
+            let edits = match (is_literal_key(&content, &mask, s, lang), lang) {
+                (false, _) => &mut plan.edits,
+                // A Go map can have variables for keys: `map[string]int{name: 1}`.
+                (true, Language::Go) => &mut plan.optional_edits,
+                (true, _) => continue,
+            };
+            edits.push(make_edit(
                 rel_path,
                 &content,
                 s,
@@ -1473,22 +1493,43 @@ pub fn plan_rename_symbol(
                 ReferenceKind::Usage,
             ));
         }
-        plan.edits = sort_and_dedup_edits(plan.edits);
+        finish_rename_plan(&mut plan, rel_path, &content, &old_name, sym_start);
         return Ok(plan);
     }
 
     // Non-local symbol: scan all compatible-language files in workspace.
     //
-    // Without type information a qualified reference `x.Name` cannot be resolved. References
-    // through an imported module/package (`http.Get`, `os.path`, `ns.fn`) belong to that
-    // module and are never renamed; any other qualified reference is renamed by name and
-    // reported as a warning so the preview shows what needs review.
+    // Without type information only some references are certain: for a member of a type, those
+    // inside that type (`self.name`); for a top-level symbol, the unqualified ones. Others
+    // (`x.Name`, a method of another type) are offered in the preview, but not renamed by
+    // default. References through another imported module (`http.Get`, `os.path`) are skipped.
+    let declaration = member_declaration(&old_name, lang);
+    let owner = TypeMembers::scan(&content, &old_name, lang, declaration.as_ref())
+        .owner_of(sym_start)
+        .map(str::to_string);
+    let caret_qualifier = member_qualifier(&content, sym_start, lang);
+    let is_member = |text: &str, mask: &[bool], at: usize| {
+        (is_member_access(text, at, lang) && !is_import_line(text, at, lang))
+            || is_literal_key(text, mask, at, lang)
+    };
+    let unknown_symbol = owner.is_none() && is_member(&content, &mask, sym_start);
+    let (dir, file_name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+    // Names under which other files may import the module of the symbol, or its type.
+    let go_package = content
+        .lines()
+        .find_map(|l| l.strip_prefix("package ")?.split_whitespace().next());
+    let own_module = [
+        go_package,
+        dir.rsplit('/').next(),
+        file_name.split('.').next(),
+        caret_qualifier,
+        owner.as_deref(),
+    ];
     let target_files: Vec<&String> = snapshot
         .files
         .iter()
         .filter(|f| languages_compatible(Language::from_path(f), lang))
         .collect();
-    let mut qualified_renamed = 0usize;
 
     for file in target_files {
         let Some(text) = (snapshot.read)(file) else {
@@ -1497,8 +1538,8 @@ pub fn plan_rename_symbol(
         if !text.contains(&old_name) {
             continue;
         }
-        let occs = find_code_ident_occurrences(&text, &old_name, lang, 0, text.len());
-        if occs.is_empty() {
+        let members = TypeMembers::scan(&text, &old_name, lang, declaration.as_ref());
+        if members.occurrences.is_empty() {
             continue;
         }
         // Check if `new_name` already exists in the same file.
@@ -1511,20 +1552,44 @@ pub fn plan_rename_symbol(
             });
         }
         let imported = imported_module_names(&text, Language::from_path(file));
-        for (s, e) in occs {
-            if let Some(q) = member_qualifier(&text, s, lang) {
-                if imported.contains(q) {
-                    continue;
-                }
-                qualified_renamed += 1;
+        // A Go type has methods in any file of its package.
+        let same_module = file == rel_path
+            || lang == Language::Go && file.rsplit_once('/').map_or("", |(d, _)| d) == dir;
+        for &(s, e) in &members.occurrences {
+            let at_caret = file == rel_path && s == sym_start;
+            let qualifier = member_qualifier(&text, s, lang);
+            let is_member = is_member(&text, &members.mask, s);
+            // An unqualified name in another Go package is another symbol.
+            let is_top_level = owner.is_none() && !unknown_symbol;
+            if lang == Language::Go && is_top_level && !same_module && !is_member {
+                continue;
             }
-            plan.edits.push(make_edit(
+            let found_owner = members.owner_of(s);
+            let certain = at_caret
+                || !unknown_symbol
+                    && match &owner {
+                        Some(ty) => {
+                            same_module && [qualifier, found_owner].contains(&Some(ty.as_str()))
+                        }
+                        None => found_owner.is_none() && !is_member,
+                    };
+            if !certain
+                && qualifier.is_some_and(|q| imported.contains(q) && !own_module.contains(&Some(q)))
+            {
+                continue;
+            }
+            let edits = if certain {
+                &mut plan.edits
+            } else {
+                &mut plan.optional_edits
+            };
+            edits.push(make_edit(
                 file,
                 &text,
                 s,
                 e,
                 new_name.clone(),
-                if file == rel_path && s == sym_start {
+                if at_caret {
                     ReferenceKind::Declaration
                 } else {
                     ReferenceKind::Usage
@@ -1532,21 +1597,248 @@ pub fn plan_rename_symbol(
             ));
         }
     }
-    if qualified_renamed > 0 {
+    finish_rename_plan(&mut plan, rel_path, &content, &old_name, sym_start);
+    Ok(plan)
+}
+
+/// Sorts the edits and warns about the optional ones.
+fn finish_rename_plan(
+    plan: &mut RefactorPlan,
+    rel_path: &str,
+    content: &str,
+    old_name: &str,
+    sym_start: usize,
+) {
+    if !plan.optional_edits.is_empty() {
         plan.conflicts.push(RefactorConflict {
             severity: ConflictSeverity::Warning,
             rel_path: rel_path.to_string(),
-            line: line_info_at(&content, sym_start).0,
+            line: line_info_at(content, sym_start).0,
             message: format!(
-                "{qualified_renamed} qualified reference(s) `x.{old_name}` were matched by name \
-                 only and may belong to other types; review them (a language server gives exact \
-                 results)"
+                "{} more reference(s) to '{old_name}' were matched by name only and may belong to \
+                 other types; check those to rename (a language server gives exact results)",
+                plan.optional_edits.len()
             ),
         });
     }
 
-    plan.edits = sort_and_dedup_edits(plan.edits);
-    Ok(plan)
+    plan.edits = sort_and_dedup_edits(std::mem::take(&mut plan.edits));
+    plan.optional_edits = sort_and_dedup_edits(std::mem::take(&mut plan.optional_edits));
+}
+
+/// The uses of one identifier in a file, with the functions and types around them that tell which
+/// type a method or field belongs to.
+struct TypeMembers<'a> {
+    src: &'a str,
+    ident: &'a str,
+    lang: Language,
+    mask: Vec<bool>,
+    /// See [`member_declaration`].
+    declaration: Option<&'a regex::Regex>,
+    occurrences: Vec<(usize, usize)>,
+    functions: Vec<ParsedSignature>,
+    types: Vec<TypeBlock>,
+    /// Types in which `ident` is declared.
+    declared_in: HashSet<String>,
+}
+
+impl<'a> TypeMembers<'a> {
+    fn scan(
+        src: &'a str,
+        ident: &'a str,
+        lang: Language,
+        declaration: Option<&'a regex::Regex>,
+    ) -> Self {
+        let mask = build_code_mask(src, lang);
+        let mut members = Self {
+            src,
+            ident,
+            lang,
+            declaration,
+            occurrences: find_code_ident_occurrences(src, ident, lang, 0, src.len()),
+            functions: scan_functions(src, &mask, lang),
+            types: scan_type_blocks(src, &mask, lang),
+            mask,
+            declared_in: HashSet::new(),
+        };
+        members.declared_in = members
+            .occurrences
+            .iter()
+            .filter(|&&(at, _)| members.declares(at))
+            .filter_map(|&(at, _)| members.type_at(at).map(str::to_string))
+            .collect();
+        members
+    }
+
+    /// Type of which the identifier at `at` is a member: it declares the member there, or the
+    /// member is accessed through `self`. `None` if it is no member or the type is unknown.
+    fn owner_of(&self, at: usize) -> Option<&str> {
+        if is_member_access(self.src, at, self.lang) {
+            let qualifier = member_qualifier(self.src, at, self.lang)?;
+            let is_self = match (self.lang, self.function_at(at)) {
+                (Language::Go, f) => f.and_then(go_receiver).is_some_and(|r| r.0 == qualifier),
+                _ => matches!(
+                    qualifier,
+                    "self" | "this" | "$this" | "Self" | "static" | "cls"
+                ),
+            };
+            return if is_self { self.type_at(at) } else { None };
+        }
+        if self.declares(at) {
+            return self.type_at(at);
+        }
+        // Java members are used without `this` too, unless a parameter hides them.
+        let is_param = || {
+            let params = self.function_at(at).map_or(&[][..], |f| &f.params);
+            params.iter().any(|p| p.name == self.ident)
+        };
+        self.type_at(at).filter(|&ty| {
+            self.lang == Language::Java && self.declared_in.contains(ty) && !is_param()
+        })
+    }
+
+    /// Whether a method or field is declared at `at`.
+    fn declares(&self, at: usize) -> bool {
+        if let Some(f) = self.function_at(at) {
+            return f.name_start == at;
+        }
+        let Some(block) = self.type_block_at(at) else {
+            return false;
+        };
+        let line_start = self.src[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line = self.src[line_start..].lines().next().unwrap_or("");
+        self.declaration
+            .and_then(|re| re.captures(line)?.get(1))
+            .is_some_and(|name| line_start + name.start() == at)
+            && self.src[line_start..at].split_whitespace().last() != Some("new")
+            && self.is_top_level_in(block, at)
+    }
+
+    /// Whether `at` is directly in the body of `block`, and not in the parentheses or body of a
+    /// member that `scan_functions` does not know (`run = () => { ... }`, `static { ... }`).
+    fn is_top_level_in(&self, block: &TypeBlock, at: usize) -> bool {
+        let mut depth = 0i32;
+        for i in block.body_start + 1..at {
+            match self.src.as_bytes()[i] {
+                b'(' | b'[' | b'{' if self.mask[i] => depth += 1,
+                b')' | b']' | b'}' if self.mask[i] => depth -= 1,
+                _ => {}
+            }
+        }
+        depth == 0
+    }
+
+    fn type_at(&self, at: usize) -> Option<&str> {
+        self.function_at(at)
+            .and_then(go_receiver)
+            .map(|(_, ty)| ty)
+            .or_else(|| self.type_block_at(at).map(|t| t.name.as_str()))
+    }
+
+    /// Innermost function around `at`, unless `at` is in a type declared in that function.
+    fn function_at(&self, at: usize) -> Option<&ParsedSignature> {
+        let type_start = self.type_block_at(at).map_or(0, |t| t.body_start);
+        self.functions
+            .iter()
+            .filter(|f| f.name_start <= at && at <= f.body_end)
+            .min_by_key(|f| f.body_end - f.name_start)
+            .filter(|f| f.name_start >= type_start)
+    }
+
+    fn type_block_at(&self, at: usize) -> Option<&TypeBlock> {
+        self.types
+            .iter()
+            .filter(|t| t.body_start < at && at < t.body_end)
+            .min_by_key(|t| t.body_end - t.body_start)
+    }
+}
+
+/// Name and type of a Go receiver: `s *Store[T]` gives `("s", "Store")`.
+fn go_receiver(f: &ParsedSignature) -> Option<(&str, &str)> {
+    let recv = f.receiver_param.as_deref()?.trim();
+    let (name, ty) = recv.split_once(char::is_whitespace).unwrap_or(("", recv));
+    let ty = ty.trim_start().trim_start_matches('*');
+    Some((name, ty.split('[').next().unwrap_or(ty).trim()))
+}
+
+/// Matches a line of a type body that declares the field or bodyless method `ident` (group 1), and
+/// does not merely use a type of that name.
+fn member_declaration(ident: &str, lang: Language) -> Option<regex::Regex> {
+    let id = regex::escape(ident);
+    let pattern = match lang {
+        Language::Go => format!(r"^\s*(?:\w+\s*,\s*)*({id})(?:\(|(?:\s*,\s*\w+)*\s+[\w*\[(])"),
+        Language::Rust => {
+            format!(
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|fn)\s+)*({id})\s*(?:[(<]|:[^:])"
+            )
+        }
+        Language::TypeScript | Language::JavaScript => {
+            format!(r"^\s*(?:[a-z]+\s+)*({id})\s*[?!]?\s*(?:[:=;(<]|$)")
+        }
+        Language::Java => format!(r"^[^=(]*[\w>\]]\s+({id})\s*[=;,(]"),
+        Language::Python => format!(r"^\s*({id})\s*(?::|=[^=])"),
+        Language::Php => format!(r"\bfunction\s+&?({id})\s*\("),
+        _ => return None,
+    };
+    regex::Regex::new(&pattern).ok()
+}
+
+/// Position of the innermost bracket that is still open before `end`.
+fn innermost_open_bracket(src: &str, mask: &[bool], end: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    (0..end).rev().find(|&i| {
+        match src.as_bytes()[i] {
+            b')' | b']' | b'}' if mask[i] => depth += 1,
+            b'(' | b'[' | b'{' if mask[i] && depth == 0 => return true,
+            b'(' | b'[' | b'{' if mask[i] => depth -= 1,
+            _ => {}
+        }
+        false
+    })
+}
+
+/// Whether the identifier at `at` is a key in a literal, which names a field: `T{name: x}`.
+fn is_literal_key(src: &str, mask: &[bool], at: usize, lang: Language) -> bool {
+    if !matches!(
+        lang,
+        Language::Go | Language::Rust | Language::TypeScript | Language::JavaScript
+    ) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let end = (at..src.len()).find(|&i| !is_ident_byte(bytes[i], lang));
+    let after = src[end.unwrap_or(src.len())..].trim_start_matches([' ', '\t']);
+    if !after.starts_with(':') || after.starts_with(":=") || after.starts_with("::") {
+        return false;
+    }
+    let previous = (0..at)
+        .rev()
+        .find(|&i| mask[i] && !bytes[i].is_ascii_whitespace())
+        .filter(|&i| matches!(bytes[i], b'{' | b','));
+    let Some(open) = previous.and_then(|i| innermost_open_bracket(src, mask, i + 1)) else {
+        return false;
+    };
+    let line_start = src[..at].rfind('\n').map_or(0, |i| i + 1);
+    // Not the parameters of a closure: `|a, b: u8|`.
+    let bars = (line_start.max(open)..at)
+        .filter(|&i| mask[i] && bytes[i] == b'|')
+        .count();
+    bytes[open] == b'{'
+        && !(lang == Language::Rust && bars % 2 == 1)
+        // `case A, B:`
+        && !src[line_start..at].trim_start().starts_with("case ")
+}
+
+/// Whether `at` is in an import that names the symbol itself at the end of a path
+/// (`use crate::m::name;`, `import com.x.Name;`): later uses in the file are unqualified.
+fn is_import_line(src: &str, at: usize, lang: Language) -> bool {
+    let (_, _, line) = line_info_at(src, at);
+    let line = line.trim_start();
+    match lang {
+        Language::Rust => strip_rust_visibility(line).starts_with("use "),
+        Language::Java => line.starts_with("import "),
+        _ => false,
+    }
 }
 
 /// Identifier before `.` / `->` / `::` that qualifies the identifier starting at `ident_start`.
@@ -1581,11 +1873,11 @@ fn imported_module_names(text: &str, lang: Language) -> HashSet<String> {
                     let path = l[q + 1..].split('"').next().unwrap_or("");
                     if !alias.is_empty() && alias != "_" && alias != "." {
                         out.insert(alias.to_string());
+                    } else if let Some(names) = go_default_pkg_names(path) {
+                        out.extend(names.into_iter().map(str::to_string));
                     } else if let Some(last) = path.rsplit('/').next() {
                         let name = last.split(['.', '-']).next().unwrap_or(last);
-                        if !name.is_empty() {
-                            out.insert(name.to_string());
-                        }
+                        out.insert(name.to_string());
                     }
                 }
             }
@@ -1688,7 +1980,10 @@ fn is_member_access(src: &str, ident_start: usize, lang: Language) -> bool {
         return false;
     }
     let before = src[..ident_start].trim_end();
-    before.ends_with('.') || before.ends_with("->") || before.ends_with("::")
+    // `..` and `...` are a range and a spread: `0..len`, `f(...args)`.
+    before.ends_with('.') && !before.ends_with("..")
+        || before.ends_with("->")
+        || before.ends_with("::")
 }
 
 fn detect_local_scope(
@@ -2873,69 +3168,110 @@ pub fn plan_extract_parameter(
 #[derive(Debug, Clone)]
 struct TypeBlock {
     name: String,
-    _kind: String,
+    /// Class, struct or `impl`, as opposed to an interface, trait, enum or record.
+    is_class: bool,
     header_line_start: usize,
     body_start: usize,
     body_end: usize,
 }
 
 fn find_enclosing_type_block(src: &str, offset: usize, lang: Language) -> Option<TypeBlock> {
-    let mask = build_code_mask(src, lang);
-    let mut best: Option<TypeBlock> = None;
+    scan_type_blocks(src, &build_code_mask(src, lang), lang)
+        .into_iter()
+        .filter(|t| t.is_class)
+        .filter(|t| t.header_line_start <= offset && offset <= t.body_end)
+        .min_by_key(|t| t.body_end - t.header_line_start)
+}
+
+/// `pub(crate) struct A` gives `struct A`.
+fn strip_rust_visibility(line: &str) -> &str {
+    match line.strip_prefix("pub(") {
+        Some(rest) => rest.split_once(") ").map_or(line, |(_, item)| item),
+        None => line.strip_prefix("pub ").unwrap_or(line),
+    }
+}
+
+fn scan_type_blocks(src: &str, mask: &[bool], lang: Language) -> Vec<TypeBlock> {
+    let mut out = Vec::new();
     let mut pos = 0usize;
     for line in src.split_inclusive('\n') {
         let ls = pos;
         let le = pos + line.len();
         pos = le;
         let t = line.trim();
+        let code_start = ls + (line.len() - line.trim_start().len());
+        if !mask.get(code_start).is_some_and(|&code| code) {
+            continue;
+        }
+        let ident = |s: &str| {
+            let s = s.trim_start();
+            let end = s
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(s.len());
+            (end > 0).then(|| s[..end].to_string())
+        };
         let found = match lang {
-            Language::Go => t.strip_prefix("type ").and_then(|r| {
-                let name = r.split_whitespace().next()?;
-                if t.contains(" struct") {
-                    Some((name.to_string(), "struct".to_string()))
-                } else {
-                    None
-                }
-            }),
+            Language::Go => {
+                // `type X struct {`, but also `X struct {` in a group and `var x = []struct {`.
+                let body = (code_start..le).find(|&i| mask[i] && src.as_bytes()[i] == b'{');
+                let head = body.map_or("", |body| src[code_start..body].trim_end());
+                let is = |word| {
+                    let before = head.strip_suffix(word);
+                    before.is_some_and(|b| b.ends_with([' ', '\t', ']', '*']))
+                };
+                let is_struct = is("struct");
+                let name = ["type ", "var "].iter().find_map(|kw| t.strip_prefix(kw));
+                ident(name.unwrap_or(t))
+                    .filter(|_| is_struct || is("interface"))
+                    .map(|name| (name, is_struct && t.starts_with("type ")))
+            }
             Language::Rust => {
-                let s = t.strip_prefix("pub ").unwrap_or(t);
+                let s = strip_rust_visibility(t);
                 if let Some(r) = s.strip_prefix("struct ") {
-                    r.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .next()
-                        .filter(|n| !n.is_empty())
-                        .map(|n| (n.to_string(), "struct".to_string()))
-                } else if let Some(r) = s.strip_prefix("impl ") {
-                    let head = r.split('{').next().unwrap_or(r).trim();
-                    head.split_whitespace()
-                        .last()
-                        .map(|n| (n.trim_end_matches('{').to_string(), "impl".to_string()))
+                    ident(r).map(|n| (n, true))
+                } else if let Some(r) = s.strip_prefix("trait ") {
+                    ident(r).map(|n| (n, false))
+                } else if let Some(r) = s.strip_prefix("impl").filter(|r| r.starts_with([' ', '<']))
+                {
+                    // `impl<T: Clone> Display for fmt::Store<T> where ... {`
+                    let head = r.split(['{', '\n']).next().unwrap_or(r);
+                    let head = head.split(" where ").next().unwrap_or(head);
+                    let generics = ls + line.len() - line.trim_start().len() + (t.len() - r.len());
+                    let ty = match head.rsplit_once(" for ") {
+                        Some((_, ty)) => ty,
+                        None => matching_brace(src, mask, generics, b'<', b'>')
+                            .and_then(|close| head.get(close + 1 - generics..))
+                            .unwrap_or(head),
+                    };
+                    let path = ty.split('<').next().unwrap_or(ty);
+                    ident(path.rsplit("::").next().unwrap_or(path)).map(|n| (n, true))
                 } else {
                     None
                 }
             }
             Language::TypeScript | Language::JavaScript | Language::Php | Language::Java => {
-                let class_rel = find_kw_in_line(t, "class ");
-                class_rel.and_then(|idx| {
-                    let after = &t[idx + 6..];
-                    let name: String = after
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    (!name.is_empty()).then_some((name, "class".to_string()))
+                let kinds = ["class ", "interface ", "trait ", "enum ", "record "];
+                kinds.iter().find_map(|kw| {
+                    let idx = find_kw_in_line(t, kw).filter(|idx| mask[code_start + idx])?;
+                    let name = ident(&t[idx + kw.len()..])?;
+                    // Not a type: `for (const record of list) {`, `if (x.class in map) {`.
+                    let is_operator = matches!(
+                        name.as_str(),
+                        "in" | "of" | "as" | "is" | "instanceof" | "satisfies" | "and" | "or"
+                    );
+                    (!is_operator).then_some((name, *kw == "class "))
                 })
             }
-            Language::Python => t.strip_prefix("class ").and_then(|r| {
-                let name: String = r
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                (!name.is_empty()).then_some((name, "class".to_string()))
-            }),
+            Language::Python => t
+                .strip_prefix("class ")
+                .and_then(|r| Some((ident(r)?, true))),
             _ => None,
         };
-        let Some((name, kind)) = found else { continue };
+        let Some((name, is_class)) = found else {
+            continue;
+        };
         let (body_start, body_end) = if lang == Language::Python {
-            let Some(colon) = find_code_byte(src, &mask, ls, b':') else {
+            let Some(colon) = find_code_byte(src, mask, ls, b':') else {
                 continue;
             };
             let base = visual_indent_width(line);
@@ -2956,30 +3292,27 @@ fn find_enclosing_type_block(src: &str, offset: usize, lang: Language) -> Option
             }
             (colon, bend)
         } else {
-            let Some(ob) = find_code_byte(src, &mask, ls, b'{') else {
+            let Some(ob) = find_code_byte(src, mask, ls, b'{') else {
                 continue;
             };
-            let Some(cb) = matching_brace(src, &mask, ob, b'{', b'}') else {
+            // `struct Id(u64);` has no body: the brace belongs to something after it.
+            if find_code_byte(src, mask, ls, b';').is_some_and(|end| end < ob) {
+                continue;
+            }
+            let Some(cb) = matching_brace(src, mask, ob, b'{', b'}') else {
                 continue;
             };
             (ob, cb + 1)
         };
-        if ls <= offset && offset <= body_end {
-            let tighter = best
-                .as_ref()
-                .is_none_or(|b| (body_end - ls) < (b.body_end - b.header_line_start));
-            if tighter {
-                best = Some(TypeBlock {
-                    name,
-                    _kind: kind,
-                    header_line_start: ls,
-                    body_start,
-                    body_end,
-                });
-            }
-        }
+        out.push(TypeBlock {
+            name,
+            is_class,
+            header_line_start: ls,
+            body_start,
+            body_end,
+        });
     }
-    best
+    out
 }
 
 pub fn plan_extract_field(

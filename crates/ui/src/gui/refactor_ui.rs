@@ -44,7 +44,7 @@ fn active_ctx(app: &App) -> Option<(String, String, usize, usize, usize)> {
     ))
 }
 
-fn finish_plan(app: &Rc<App>, plan: RefactorPlan, force_preview: bool) {
+fn finish_plan(app: &Rc<App>, mut plan: RefactorPlan, force_preview: bool) {
     if plan.is_empty() && plan.conflicts.is_empty() {
         app.state.borrow_mut().status_message = app.t("status-refactor-no-changes");
         app.refresh_status();
@@ -52,9 +52,10 @@ fn finish_plan(app: &Rc<App>, plan: RefactorPlan, force_preview: bool) {
     }
     let need_preview = force_preview
         || !plan.conflicts.is_empty()
+        || !plan.optional_edits.is_empty()
         || !plan.deleted_files.is_empty()
         || plan.files_affected() > 1;
-    if need_preview && !refactor_preview::show_refactor_plan(app, &plan) {
+    if need_preview && !refactor_preview::show_refactor_plan(app, &mut plan) {
         app.editor.pane_canvas().grab_focus();
         return;
     }

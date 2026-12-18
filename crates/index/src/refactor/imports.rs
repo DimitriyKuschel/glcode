@@ -616,7 +616,7 @@ fn parse_go_import_spec(line: &str) -> Option<(Option<String>, String)> {
 /// (`gopkg.in/yaml.v3` is package `yaml`, `github.com/segmentio/kafka-go` is `kafka`,
 /// `nats.go` is `nats` — but nothing in the path guarantees that); callers must then keep
 /// the import.
-fn go_default_pkg_names(path: &str) -> Option<Vec<&str>> {
+pub(super) fn go_default_pkg_names(path: &str) -> Option<Vec<&str>> {
     fn is_ident(s: &str) -> bool {
         !s.is_empty()
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

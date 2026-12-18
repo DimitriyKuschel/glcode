@@ -58,15 +58,19 @@ fn rename_symbol_across_files_and_local_scope_all_languages() {
         ),
         (
             "cmd/main.go",
-            "package main\nfunc main() {\n\t_ = auth.IssueToken(\"alice\")\n}\n",
+            "package main\n\nimport \"x/auth\"\n\nfunc main() {\n\t_ = auth.IssueToken(\"alice\")\n}\n",
         ),
     ]);
 
     let off = files["auth/service.go"].find("func IssueToken").unwrap() + 6;
-    let plan = with_snapshot(&files, |s| {
+    let mut plan = with_snapshot(&files, |s| {
         plan_rename_symbol(s, "auth/service.go", off, "CreateToken")
     })
     .unwrap();
+    // The call from the other package is only offered.
+    let offered = std::mem::take(&mut plan.optional_edits);
+    assert_eq!(offered.len(), 1);
+    plan.edits.extend(offered);
     let res = apply(&files, &plan);
     assert!(res["auth/service.go"].contains("func CreateToken"));
     assert!(res["auth/service.go"].contains("// IssueToken comment"));
@@ -341,14 +345,320 @@ fn textual_rename_leaves_imported_package_members_alone() {
     let out = apply(&files, &plan);
     let text = &out["client.go"];
     assert!(text.contains("func (c *Cache) Fetch(k string)"), "{text}");
-    assert!(text.contains("c.Fetch(\"a\")"), "{text}");
     assert!(text.contains("http.Get(\"https://x\")"), "{text}");
-    assert!(
-        plan.conflicts
+    // The type of `c` is unknown: its call is offered for review, not renamed.
+    assert!(text.contains("c.Get(\"a\")"), "{text}");
+    let offered: Vec<&str> = plan
+        .optional_edits
+        .iter()
+        .map(|e| e.line_text.trim())
+        .collect();
+    assert_eq!(offered, ["_ = c.Get(\"a\")"]);
+    assert!(plan.conflicts[0].message.contains("matched by name only"));
+}
+
+/// Renames the first `«marked»` identifier of `files` and checks that exactly the `«…»` ones are
+/// renamed and the `‹…›` ones are offered.
+fn assert_renames(files: &[(&str, &str)]) {
+    let (mut sources, mut caret) = (BTreeMap::new(), None);
+    let (mut renamed, mut offered) = (Vec::new(), Vec::new());
+    for (path, marked) in files {
+        let mut src = String::new();
+        for c in marked.chars() {
+            match c {
+                '«' => {
+                    caret.get_or_insert((*path, src.len()));
+                    renamed.push((path.to_string(), src.len()));
+                }
+                '‹' => offered.push((path.to_string(), src.len())),
+                '»' | '›' => {}
+                c => src.push(c),
+            }
+        }
+        sources.insert(path.to_string(), src);
+    }
+    let (path, offset) = caret.unwrap();
+    let plan = with_snapshot(&sources, |s| plan_rename_symbol(s, path, offset, "renamed")).unwrap();
+    let starts = |edits: &[super::ReferenceEdit]| -> Vec<(String, usize)> {
+        edits
             .iter()
-            .any(|c| c.message.contains("qualified reference")),
-        "qualified renames must be flagged for review"
+            .map(|e| (e.rel_path.clone(), e.start))
+            .collect()
+    };
+    renamed.sort();
+    offered.sort();
+    let src = &sources[path];
+    assert_eq!(starts(&plan.edits), renamed, "renamed in {path}:\n{src}");
+    assert_eq!(
+        starts(&plan.optional_edits),
+        offered,
+        "offered in {path}:\n{src}"
     );
+    assert_eq!(plan.conflicts.is_empty(), offered.is_empty());
+}
+
+#[test]
+fn textual_rename_only_offers_members_of_other_types() {
+    assert_renames(&[(
+        "a.go",
+        "package a\n\nimport \"net/http\"\n\ntype Store struct{}\n\nfunc (s *Store) «Get»(k string) string { return k }\n\nfunc (s *Store) All() { s.«Get»(\"\") }\n\nfunc (o *Other) ‹Get›() { o.‹Get›() }\n\ntype Getter interface {\n\t‹Get›(k string) string\n}\n\nfunc main() {\n\tc := &http.Client{}\n\tc.‹Get›(\"u\")\n\thttp.Get(\"u\")\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.ts",
+        "class A {\n  «get»() { this.«get»(); }\n}\nclass B {\n  ‹get›() { this.‹get›(); }\n}\ninterface C {\n  ‹get›(): void;\n}\nnew B().‹get›();\nconst ‹get› = 1;\n",
+    )]);
+    assert_renames(&[(
+        "A.java",
+        "/** This class is one. */\nclass A {\n    int «get»() { return 1; }\n\n    int twice() {\n        return «get»() + this.«get»();\n    }\n}\n/** This class is two. */\nclass B {\n    int ‹get›() { return new A().‹get›(); }\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.py",
+        "class A:\n    def «get»(self):\n        return self.«get»()\n\nclass B:\n    def ‹get›(self):\n        pass\n\nB().‹get›()\n",
+    )]);
+    assert_renames(&[(
+        "a.rs",
+        "impl<T: Clone> A<T> {\n    fn «make»() {}\n    fn f(&self) { Self::«make»(); A::«make»(); B::‹make›(); }\n}\nimpl<T> fmt::Display for B<T> {\n    fn ‹make›() {}\n}\ntrait C {\n    fn ‹make›();\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.php",
+        "<?php\nclass A {\n  function «get»() { $this->«get»(); self::«get»(); }\n}\nclass B {\n  function ‹get›() {}\n}\ninterface C {\n  function ‹get›();\n}\n$b->‹get›();\n",
+    )]);
+}
+
+#[test]
+fn textual_rename_tells_fields_from_types_and_functions() {
+    assert_renames(&[(
+        "a.go",
+        "package a\n\ntype A struct {\n\tID, «Name» string\n}\n\ntype B struct {\n\t‹Name› string\n}\n\nfunc (a *A) F(b B) string { return a.«Name» + b.‹Name› }\n\nvar x = A{‹Name›: \"\"}\n",
+    )]);
+    assert_renames(&[(
+        "a.rs",
+        "pub(crate) struct A<T> {\n    pub «name»: T,\n}\nstruct B {\n    ‹name›: u8,\n}\nimpl<T> A<T> {\n    fn f(&self, b: B) { self.«name»; b.‹name›; }\n}\n",
+    )]);
+    assert_renames(&[(
+        "A.java",
+        "class A {\n    private int «count»;\n\n    void next() {\n        «count»++;\n    }\n\n    void set(int ‹count›) {\n        this.«count» = ‹count›;\n    }\n}\nclass B {\n    int ‹count›;\n}\n",
+    )]);
+    // A type used in other types, and a function with the name of a method.
+    assert_renames(&[(
+        "a.go",
+        "package a\n\ntype «Item» struct{}\n\ntype Box struct {\n\t«Item»\n\tFirst *«Item»\n}\n\nfunc New(i «Item») {}\n",
+    )]);
+    assert_renames(&[(
+        "a.ts",
+        "class «Item» {}\nclass Box {\n  item: «Item»;\n  all: «Item»[] = [];\n  make(): «Item» { return new «Item»(); }\n}\n",
+    )]);
+    assert_renames(&[
+        ("a.ts", "export function «load»() {}\n"),
+        (
+            "b.ts",
+            "import { «load» } from './a';\nclass B {\n  ‹load›() { «load»(); }\n}\nnew B().‹load›();\n",
+        ),
+    ]);
+}
+
+#[test]
+fn textual_rename_finds_the_type_around_a_member() {
+    // Types without a body, bounds with an arrow, and `class` in a string or comment.
+    assert_renames(&[(
+        "a.rs",
+        "struct B;\nstruct Id(u64);\nstruct A<F> {\n    f: F,\n}\nimpl<F: Fn() -> u8> A<F> {\n    fn «get»(&self) { self.«get»(); }\n}\nimpl<F: Fn() -> u8> B<F> {\n    fn ‹get›(&self) {}\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.ts",
+        "class A {\n  label = 'class Foo';\n  «get»() { // class Bar\n    for (const record of list) {\n      this.«get»();\n    }\n    if (x.class in y) {\n      this.«get»();\n    }\n  }\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.go",
+        "package a\n\ntype ID string // not a struct\n\ntype A[K comparable, V any] struct { // not an interface\n\t«Name» string\n}\n\nfunc (a *A[K, V]) F() { a.«Name» = \"\" }\n\ntype B struct {\n\t‹Name› interface{}\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.go",
+        "package a\n\ntype (\n\tA struct {\n\t\t«m» int\n\t}\n\tB struct {\n\t\t‹m› int\n\t}\n)\n\nvar cache struct {\n\t‹m› int\n}\n\nvar list = []struct {\n\t‹m› int\n}{}\n\nfunc (a A) F() {\n\ttype C struct {\n\t\t‹m› int\n\t}\n\tcache.‹m› = a.«m»\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.php",
+        "<?php\ntrait A {\n  function «get»() { $this->«get»(); }\n}\nfunction ‹get›() {}\n",
+    )]);
+    assert_renames(&[(
+        "A.java",
+        "enum A {\n    OK;\n    int «get»() { return this.«get»(); }\n}\nrecord B(int x) {\n    int ‹get›() { return x; }\n}\n",
+    )]);
+    // Uses in class members that are not parsed as functions are not declarations.
+    assert_renames(&[(
+        "a.ts",
+        "function «load»() {}\nclass A {\n  ‹load›() { this.‹load›(); }\n  run = () => {\n    «load»();\n    return «load»();\n  };\n  save(force = false) {\n    «load»();\n  }\n}\n",
+    )]);
+    assert_renames(&[(
+        "A.java",
+        "class «Item» {\n}\nclass Box {\n    private Object x =\n        new «Item»();\n    static {\n        «Item» y = new «Item»();\n    }\n}\n",
+    )]);
+}
+
+#[test]
+fn rename_takes_literal_keys_for_fields() {
+    assert_renames(&[(
+        "a.go",
+        "package a\n\nfunc New(«name» string) *T {\n\tswitch «name» {\n\tcase \"\", «name»:\n\t}\n\treturn &T{‹name›: «name»}\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.rs",
+        "fn make(«name»: u8) -> T {\n    T { id: 1, name: «name» }\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.ts",
+        "function make(«name») {\n  return {\n    name: «name»,\n  };\n}\n",
+    )]);
+    // Typed parameters look alike, but are in parentheses.
+    assert_renames(&[(
+        "a.ts",
+        "function make(a: number, «name»: string) {\n  return [1, { id: f(a), name: «name» }];\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.rs",
+        "fn make(a: u8, «name»: u8) {\n    let f = |x: u8, «name»: u8| g(T { x, name: «name» });\n}\n",
+    )]);
+    // Brackets and commas in strings and comments, and the bars of a pattern.
+    assert_renames(&[(
+        "a.go",
+        "package a\n\nfunc New(«name» string) *T {\n\treturn &T{\n\t\tmsg: \"hello (\", // the\n\t\t‹name›: «name»,\n\t}\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.ts",
+        "class A {\n  f(sep = ')', «name»: string) {\n    return «name»;\n  }\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.rs",
+        "fn make(x: u8, «name»: u8) -> T {\n    match x {\n        1 | 2 => T { name: «name» },\n        _ => T { f: |y: u8, «name»: u8| «name» },\n    }\n}\n",
+    )]);
+    assert_renames(&[(
+        "a.rs",
+        "fn make(«name»: &str) -> T {\n    T { sep: \"|\", name: «name» }\n}\n",
+    )]);
+    // From the key, and for a type with the name of a field.
+    assert_renames(&[(
+        "a.go",
+        "package a\n\ntype T struct {\n\t‹name› string\n}\n\nfunc New(‹name› string) *T { return &T{«name»: ‹name›} }\n",
+    )]);
+    assert_renames(&[(
+        "a.go",
+        "package a\n\ntype «Level» int\n\nvar x = T{‹Level›: «Level»(1)}\n",
+    )]);
+}
+
+#[test]
+fn textual_rename_from_a_use() {
+    // The field, not the parameter of the same name.
+    assert_renames(&[(
+        "a.rs",
+        "impl A {\n    fn set(&mut self, ‹name›: u8) {\n        self.«name» = ‹name›;\n    }\n}\nstruct A {\n    «name»: u8,\n}\n",
+    )]);
+    let setter = "class A:\n    def set(self, name):\n        self.name = name\n";
+    let files = map_of(&[("a.py", setter)]);
+    let caret = setter.find("name =").unwrap();
+    let plan = with_snapshot(&files, |s| plan_rename_symbol(s, "a.py", caret, "title")).unwrap();
+    assert!(apply(&files, &plan)["a.py"].contains("(self, name):\n        self.title = name"));
+    // Through `self`, the type is known; through a variable, only this use is certain.
+    assert_renames(&[
+        ("a.py", "class A:\n    def f(self):\n        self.«get»()\n\n    def «get»(self):\n        pass\n\na.‹get›()\n"),
+    ]);
+    assert_renames(&[(
+        "a.go",
+        "package a\n\nfunc main() { c.«Get»() }\n\nfunc (s *S) ‹Get›() {}\n\nfunc ‹Get›() {}\n",
+    )]);
+    assert_renames(&[
+        (
+            "main.go",
+            "package main\n\nimport \"x/auth\"\n\nfunc main() { auth.«Issue»() }\n",
+        ),
+        (
+            "auth/a.go",
+            "package auth\n\nfunc ‹Issue›() { ‹Issue›() }\n",
+        ),
+    ]);
+    // An import names the symbol itself.
+    assert_renames(&[
+        (
+            "n.rs",
+            "pub(crate) use crate::m::«issue»;\nfn f() { «issue»(); }\n",
+        ),
+        ("m.rs", "pub fn «issue»() {}\n"),
+    ]);
+    assert_renames(&[
+        (
+            "n.rs",
+            "fn f() {\n    use crate::m::«issue»;\n    let «issue» = «issue»();\n}\n",
+        ),
+        ("m.rs", "pub fn «issue»() {}\n"),
+    ]);
+    // A type imported by name.
+    assert_renames(&[
+        ("store.py", "class Store:\n    def «get»():\n        pass\n"),
+        ("app.py", "from store import Store\nStore.‹get›()\n"),
+    ]);
+}
+
+#[test]
+fn textual_rename_keeps_imports_in_step_with_uses() {
+    assert_renames(&[
+        ("src/m.rs", "pub fn «issue»() {}\n"),
+        (
+            "src/n.rs",
+            "use crate::m::«issue»;\nfn f() { «issue»(); x.‹issue›(); }\n",
+        ),
+    ]);
+    assert_renames(&[
+        ("x/Item.java", "package x;\n\npublic class «Item» {\n}\n"),
+        (
+            "y/Box.java",
+            "package y;\n\nimport x.«Item»;\n\nclass Box {\n    private «Item» item;\n}\n",
+        ),
+    ]);
+}
+
+#[test]
+fn textual_rename_across_go_packages() {
+    // Methods of one type in two files of a package, and a type of the same name in another.
+    assert_renames(&[
+        (
+            "s/a.go",
+            "package s\n\ntype Store struct{}\n\nfunc (s *Store) «Get»() {}\n",
+        ),
+        (
+            "s/b.go",
+            "package s\n\nfunc (s Store) All() { s.«Get»() }\n",
+        ),
+        ("t/a.go", "package t\n\nfunc (s *Store) ‹Get›() {}\n"),
+    ]);
+    // An unqualified name in another package is another function.
+    assert_renames(&[
+        ("a.go", "package a\n\nfunc «load»() {}\n"),
+        ("b.go", "package a\n\nfunc f() { «load»() }\n"),
+        (
+            "c/c.go",
+            "package c\n\nimport \"x/a\"\n\nfunc load() { load(); a.‹load›() }\n",
+        ),
+    ]);
+    // `.../chi/v5` is package `chi`; `x/auth` is the package of the renamed function.
+    assert_renames(&[
+        (
+            "a.go",
+            "package auth // import \"x/auth\"\n\nfunc «NewRouter»() {}\n",
+        ),
+        (
+            "m/m.go",
+            "package main\n\nimport (\n\t\"github.com/go-chi/chi/v5\"\n\t\"x/auth\"\n)\n\nfunc main() {\n\tchi.NewRouter()\n\tauth.‹NewRouter›()\n}\n",
+        ),
+    ]);
+}
+
+#[test]
+fn rename_covers_ranges_and_spreads() {
+    assert_renames(&[(
+        "a.rs",
+        "fn f(«n»: usize) {\n    for i in 0..«n» {}\n    x.n;\n}\n",
+    )]);
+    assert_renames(&[("a.ts", "function f(«args») {\n  g(...«args», x.args);\n}\n")]);
 }
 
 #[test]
