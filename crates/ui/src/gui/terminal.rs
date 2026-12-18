@@ -1116,7 +1116,6 @@ impl TerminalView {
         let top_line = grid.viewport_top_line(eff_offset);
         let sel_bg = Rgb::hex(&ui.selection_bg);
         let active_sel = tab.selection.filter(|s| s.alt_screen == is_alt);
-        let (cur_row, cur_col) = grid.cursor();
 
         for row in 0..grid.rows() {
             let y = PAD_Y + row as f64 * ch;
@@ -1241,17 +1240,18 @@ impl TerminalView {
         // Cursor (respect DECTCEM `?25l` hidden cursor used by htop/vim/etc.)
         if eff_offset == 0 && grid.cursor_visible() && !tab.exited {
             let accent = Rgb::hex(&ui.accent);
-            let draw_col = cur_col.min(grid.cols().saturating_sub(1));
-            let cx = PAD_X + draw_col as f64 * cw;
-            let cy = PAD_Y + cur_row as f64 * ch;
+            let (row, col, width) = grid.cursor_cells();
+            let cx = PAD_X + col as f64 * cw;
+            let cy = PAD_Y + row as f64 * ch;
+            let w = width as f64 * cw;
             if self.canvas.has_focus() {
                 accent.set_alpha(cr, 0.75);
-                cr.rectangle(cx, cy, cw, ch);
+                cr.rectangle(cx, cy, w, ch);
                 let _ = cr.fill();
             } else {
                 accent.set_alpha(cr, 0.8);
                 cr.set_line_width(1.0);
-                cr.rectangle(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0);
+                cr.rectangle(cx + 0.5, cy + 0.5, w - 1.0, ch - 1.0);
                 let _ = cr.stroke();
             }
         }

@@ -359,6 +359,19 @@ impl TerminalGrid {
         (self.cursor_row, self.cursor_col)
     }
 
+    /// Returns `(row, first_col, width)` of the cells the cursor is drawn over: a wide character
+    /// is covered whole, and a cursor waiting to wrap stays on the last column.
+    pub fn cursor_cells(&self) -> (usize, usize, usize) {
+        let row = self.cursor_row;
+        let is_spacer = |col: usize| self.cell(row, col).is_some_and(|c| c.spacer);
+        let mut col = self.cursor_col.min(self.cols.saturating_sub(1));
+        if is_spacer(col) {
+            col = col.saturating_sub(1);
+        }
+        let width = if is_spacer(col + 1) { 2 } else { 1 };
+        (row, col, width)
+    }
+
     pub fn is_alt_screen(&self) -> bool {
         self.alt_active
     }
@@ -2484,6 +2497,22 @@ mod wide_char_tests {
             .iter()
             .enumerate()
             .all(|(i, c)| !c.is_wide() || row[i + 1].spacer));
+    }
+
+    #[test]
+    fn cursor_covers_both_cells_of_a_wide_character() {
+        let mut g = TerminalGrid::new(6, 2);
+        g.feed("a中b文".as_bytes());
+        // The cursor waits to wrap past the last column, which is the spacer of `文`.
+        assert_eq!(g.cursor(), (0, 6));
+        assert_eq!(g.cursor_cells(), (0, 4, 2));
+        for (col, expected) in [(1, (0, 1)), (2, (1, 2)), (3, (1, 2)), (4, (3, 1))] {
+            g.feed(format!("\x1b[1;{col}H").as_bytes());
+            assert_eq!(g.cursor_cells(), (0, expected.0, expected.1), "{col}");
+        }
+        // Waiting to wrap after a narrow character.
+        g.feed(b"\x1b[2;1Habcdef");
+        assert_eq!(g.cursor_cells(), (1, 5, 1));
     }
 
     #[test]
