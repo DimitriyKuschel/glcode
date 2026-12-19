@@ -59,24 +59,22 @@ pub fn canonicalize_plain(path: &Path) -> io::Result<PathBuf> {
 /// Turns `\\?\C:\dir` into `C:\dir` and `\\?\UNC\server\share` into `\\server\share`;
 /// other paths, and paths too long for the plain form (MAX_PATH), are returned unchanged.
 pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let Some(s) = path.to_str() else {
-        return path;
-    };
-    let plain = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = s
-        .strip_prefix(r"\\?\")
-        .filter(|r| r.len() >= 3 && r.as_bytes()[1] == b':' && r.as_bytes()[2] == b'\\')
-    {
-        rest.to_string()
-    } else {
-        return path;
-    };
-    if plain.len() < 260 {
-        PathBuf::from(plain)
-    } else {
-        path
+    match path.to_str().and_then(verbatim_to_plain) {
+        Some(plain) if plain.len() < 260 => PathBuf::from(plain),
+        _ => path,
     }
+}
+
+/// The plain spelling of a Windows verbatim path, whatever its length; `None` for other paths.
+/// For text given to other programs (URIs, globs). Use [`strip_verbatim_prefix`] for a path
+/// that will be opened: Windows opens a path longer than MAX_PATH only in the verbatim form.
+pub fn verbatim_to_plain(path: &str) -> Option<String> {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    path.strip_prefix(r"\\?\")
+        .filter(|r| r.len() >= 3 && r.as_bytes()[1] == b':' && r.as_bytes()[2] == b'\\')
+        .map(str::to_string)
 }
 
 #[cfg(test)]

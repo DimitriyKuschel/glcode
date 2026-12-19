@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use glcode_common::paths::{canonicalize_plain, verbatim_to_plain};
 use serde::{Deserialize, Serialize};
 
 use crate::json::{parse_json, JsonValue};
@@ -201,12 +202,14 @@ impl FileWatcher {
         if self.kind & change.kind.watch_kind_bit() == 0 {
             return false;
         }
+        // Servers know the plain form of a Windows path only.
+        let plain = change.path.to_str().and_then(verbatim_to_plain);
+        let path = plain.as_deref().map_or(change.path.as_path(), Path::new);
         match &self.base {
-            Some(base) => change
-                .path
+            Some(base) => path
                 .strip_prefix(base)
                 .is_ok_and(|rel| self.glob.is_match(rel)),
-            None => self.glob.is_match(&change.path),
+            None => self.glob.is_match(path),
         }
     }
 }
@@ -526,11 +529,10 @@ impl ClientShared {
     /// Stores one `publishDiagnostics` notification: it replaces the whole set for its URI
     /// (an empty array clears it). Columns are converted from UTF-16 to characters.
     fn record_published_diagnostics(&self, params: &JsonValue) {
-        let uri = params
-            .get("uri")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+        // Servers may spell a URI in their own way (`c%3A` for `C:`, `a+b` for `a%2Bb`);
+        // documents are looked up by our spelling.
+        let uri = file_uri_to_path(uri).map_or_else(|| uri.to_string(), |p| path_to_file_uri(&p));
         let Some(arr) = params.get("diagnostics").and_then(|v| v.as_array()) else {
             return;
         };
@@ -671,7 +673,9 @@ impl LspClient {
         spec: &LspServerSpec,
         isolated_cache: bool,
     ) -> io::Result<Self> {
-        let canonical = fs::canonicalize(workspace_root)?;
+        // Plain, as it is the server's working directory: `cmd.exe`, which runs npm's `.cmd`
+        // wrappers, replaces a verbatim one with the Windows directory.
+        let canonical = canonicalize_plain(workspace_root)?;
         let exe =
             resolve_server_binary(&spec.binary).unwrap_or_else(|| PathBuf::from(&spec.binary));
         let mut cmd = Command::new(exe);
@@ -1879,18 +1883,19 @@ impl Drop for LspClient {
     }
 }
 
+/// `file:` URI of an absolute path: `/home/u/app` -> `file:///home/u/app`, `C:\app` ->
+/// `file:///C:/app`, `\\server\share\app` -> `file://server/share/app`.
 pub fn path_to_file_uri(path: &Path) -> String {
-    // RFC 3986: keep unreserved characters and `/`; percent-encode every other byte of the
-    // UTF-8 path (`~/Документы/app` -> `file:///home/u/%D0%94...`).
     let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let raw = windows_path_to_uri_path(&raw);
+    // RFC 3986: keep unreserved characters, `/` and `:`; percent-encode every other byte of the
+    // UTF-8 path (`~/Документы/app` -> `file:///home/u/%D0%94...`).
     let mut encoded = String::with_capacity(raw.len() + 8);
     encoded.push_str("file://");
-    if !raw.starts_with('/') {
-        encoded.push('/');
-    }
     for b in raw.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
                 encoded.push(b as char)
             }
             _ => encoded.push_str(&format!("%{b:02X}")),
@@ -1899,10 +1904,14 @@ pub fn path_to_file_uri(path: &Path) -> String {
     encoded
 }
 
+/// Path of a `file:` URI, in any of the spellings servers use.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let stripped = uri.strip_prefix("file://")?;
     // Optional authority (`file://localhost/...`).
-    let stripped = stripped.strip_prefix("localhost").unwrap_or(stripped);
+    let stripped = stripped
+        .strip_prefix("localhost")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(stripped);
     let mut bytes = Vec::with_capacity(stripped.len());
     let src = stripped.as_bytes();
     let mut i = 0;
@@ -1925,7 +1934,35 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
+        let uri_path = String::from_utf8_lossy(&bytes);
+        Some(PathBuf::from(windows_path_from_uri_path(&uri_path)))
+    }
+}
+
+/// What follows `file://` in the URI of a Windows path, before percent-encoding:
+/// `C:\dir` -> `/C:/dir`, `\\server\share` -> `server/share`.
+#[cfg(any(windows, test))]
+fn windows_path_to_uri_path(path: &str) -> String {
+    let plain = verbatim_to_plain(path).unwrap_or_else(|| path.to_string());
+    let slashes = plain.replace('\\', "/");
+    match slashes.strip_prefix("//") {
+        Some(unc) => unc.to_string(),
+        None if slashes.starts_with('/') => slashes,
+        None => format!("/{slashes}"),
+    }
+}
+
+/// The reverse of [`windows_path_to_uri_path`]. Also takes `//server/share` (Java's spelling)
+/// and a lower-case drive letter (VS Code's), which becomes upper-case as in canonical paths.
+#[cfg(any(windows, test))]
+fn windows_path_from_uri_path(uri_path: &str) -> String {
+    let path = uri_path.replace('/', r"\");
+    match path.strip_prefix('\\') {
+        None => format!(r"\\{path}"),
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => {
+            rest[..1].to_ascii_uppercase() + &rest[1..]
+        }
+        Some(_) => path,
     }
 }
 
@@ -2070,6 +2107,68 @@ mod uri_and_position_tests {
     }
 
     #[test]
+    fn windows_paths_convert_to_uri_paths_and_back() {
+        for (path, uri_path) in [
+            (r"C:\Users\dev\app\main.go", "/C:/Users/dev/app/main.go"),
+            (r"C:\", "/C:/"),
+            (r"\\server\share\x.go", "server/share/x.go"),
+        ] {
+            assert_eq!(windows_path_to_uri_path(path), uri_path);
+            assert_eq!(windows_path_from_uri_path(uri_path), path);
+        }
+        // `fs::canonicalize` returns verbatim paths.
+        let verbatim = windows_path_to_uri_path(r"\\?\C:\dev\app");
+        assert_eq!(verbatim, "/C:/dev/app");
+        let verbatim_unc = windows_path_to_uri_path(r"\\?\UNC\server\share\x.go");
+        assert_eq!(verbatim_unc, "server/share/x.go");
+        // Other spellings servers use: `file:///c%3A/...` and `file:////server/...`.
+        assert_eq!(windows_path_from_uri_path("/c:/dev/app"), r"C:\dev\app");
+        let java_unc = windows_path_from_uri_path("//server/share/x.go");
+        assert_eq!(java_unc, r"\\server\share\x.go");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_uris_round_trip() {
+        let uri = path_to_file_uri(Path::new(r"\\?\C:\Users\dev\my app\main.go"));
+        assert_eq!(uri, "file:///C:/Users/dev/my%20app/main.go");
+        let path = Path::new(r"C:\Users\dev\my app\main.go");
+        assert_eq!(file_uri_to_path(&uri).unwrap(), path);
+        let vs_code = "file:///c%3A/Users/dev/my%20app/main.go";
+        assert_eq!(file_uri_to_path(vs_code).unwrap(), path);
+        let unc = path_to_file_uri(Path::new(r"\\server\share\x.go"));
+        assert_eq!(unc, "file://server/share/x.go");
+        let nas = Path::new(r"\\localhost-nas\share\x.go");
+        assert_eq!(file_uri_to_path(&path_to_file_uri(nas)).unwrap(), nas);
+    }
+
+    #[test]
+    fn diagnostics_are_stored_under_our_spelling_of_the_uri() {
+        let (outgoing, _writer) = mpsc::channel();
+        let shared = ClientShared::new(outgoing, Arc::new(AtomicUsize::new(0)));
+        let uri = path_to_file_uri(Path::new("/tmp/a+b/main.go"));
+        assert_eq!(uri, "file:///tmp/a%2Bb/main.go");
+        shared
+            .doc_texts
+            .lock()
+            .unwrap()
+            .insert(uri.clone(), "_ = \"😀\"; x".into());
+
+        // gopls does not encode `+`.
+        let params = parse_json(
+            r#"{"uri": "file:///tmp/a+b/main.go", "diagnostics": [{"message": "undefined: x",
+                "range": {"start": {"line": 0, "character": 10}, "end": {"line": 0, "character": 11}}}]}"#,
+        )
+        .unwrap();
+        shared.record_published_diagnostics(&params);
+        // The column is converted with the document's text: the emoji is two UTF-16 units.
+        let diagnostics = shared.diagnostics.lock().unwrap();
+        assert_eq!(diagnostics[&uri][0].column, 10);
+        // Quick fixes look the raw diagnostics up by the same URI.
+        assert!(shared.raw_diagnostics.lock().unwrap().contains_key(&uri));
+    }
+
+    #[test]
     fn utf16_columns_convert_to_char_columns() {
         let line = "let s = \"😀\"; x";
         // `x` is char column 13, but UTF-16 column 14 (the emoji is two code units).
@@ -2117,6 +2216,27 @@ mod file_watcher_tests {
         assert!(!watched("/work/a/src/main.rs", FileChangeKind::Changed));
         assert!(watched("/lib/util.py", FileChangeKind::Changed));
         assert!(!watched("/lib/pkg/util.py", FileChangeKind::Changed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_watchers_match_verbatim_paths() {
+        let matches = |glob_pattern: &str| {
+            let options = format!(r#"{{"watchers": [{{"globPattern": {glob_pattern}}}]}}"#);
+            let watchers = parse_file_watchers(&parse_json(&options).unwrap());
+            watchers[0].matches(&WatchedFileChange {
+                path: PathBuf::from(r"\\?\C:\dev\app\go.mod"),
+                kind: FileChangeKind::Changed,
+                language_id: String::new(),
+            })
+        };
+        assert!(matches(r#""C:/dev/app/*.mod""#));
+        assert!(matches(
+            r#"{"baseUri": "file:///c%3A/dev/app", "pattern": "go.mod"}"#
+        ));
+        assert!(!matches(
+            r#"{"baseUri": "file:///C:/dev/other", "pattern": "go.mod"}"#
+        ));
     }
 }
 
