@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use glcode_common::paths::verbatim_to_plain;
 use glcode_core::agents::{detect_ai_harnesses_fast, AgentSessionManager, DetectedHarness};
 use glcode_core::gitlab::{lint_gitlab_ci, parse_gitlab_ci_yml, CiLintIssue, GitLabCiConfig};
 use glcode_core::http_client::{
@@ -3784,13 +3785,20 @@ impl WorkbenchState {
 
     /// Workspace-relative path of `abs`, if it lives inside the workspace.
     pub fn rel_path_of(&self, abs: &Path) -> Option<String> {
-        let rel = match abs.strip_prefix(&self.workspace_root) {
-            Ok(rel) => rel.to_path_buf(),
+        // On Windows the canonical root is a verbatim path (`\\?\C:\...`), while language servers
+        // and file managers give plain ones.
+        let plain_root = self.workspace_root.to_str().and_then(verbatim_to_plain);
+        let below_root = abs
+            .strip_prefix(&self.workspace_root)
+            .ok()
+            .or_else(|| abs.strip_prefix(plain_root?).ok());
+        let rel = match below_root {
+            Some(rel) => rel.to_path_buf(),
             // The root is canonical; `abs` may be spelled through a symlink (macOS `/var` ->
             // `/private/var`, a symlinked home or project directory, paths pasted from a file
             // manager). Compare canonical forms; a path that no longer exists (the source of a
             // finished move) is resolved through its parent directory.
-            Err(_) => {
+            None => {
                 let canonical = fs::canonicalize(abs).ok().or_else(|| {
                     let name = abs.file_name()?;
                     Some(fs::canonicalize(abs.parent()?).ok()?.join(name))
