@@ -163,7 +163,7 @@ pub(crate) fn finish_loading(
     let brand = gtk::Label::new(Some("GLCode IDE"));
     add_class(&brand, "glc-splash-title");
     brand.set_halign(gtk::Align::Start);
-    let ver = gtk::Label::new(Some(env!("CARGO_PKG_VERSION")));
+    let ver = gtk::Label::new(Some(crate::VERSION));
     add_class(&ver, "glc-pill");
     add_class(&ver, "glc-accent");
     ver.set_valign(gtk::Align::Center);

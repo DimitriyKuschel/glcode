@@ -124,7 +124,7 @@ fn print_usage() {
          \tglcode import-idea <dir>                        Import .idea run configs & datasources\n\
          \tglcode doctor [dir]                             Inspect SDKs, LSP/DAP tools & workspace\n\
          \tglcode bench [--files N] [--check-budgets]      Run the performance budget benchmark\n",
-        env!("CARGO_PKG_VERSION")
+        glcode_ui::VERSION
     );
 }
 

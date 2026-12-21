@@ -93,7 +93,7 @@ Not every language needs to live in the core repository! GLCode has a first-clas
 
 ## 6. Submitting a Pull Request
 
-1. Branch from an up-to-date `main` (`git checkout -b feat/my-feature`).
+1. Branch from an up-to-date `0.2.0`, the branch of the next release, and open the PR against it. `main` holds the last release and only takes fixes for it.
 2. Keep PRs focused on a single logical change.
 3. Fill out the [Pull Request template](.github/PULL_REQUEST_TEMPLATE.md) completely.
 4. For large architectural changes, open an issue or draft an ADR in `docs/ADR/` before investing significant implementation time.

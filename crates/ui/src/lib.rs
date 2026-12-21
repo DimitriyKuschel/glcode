@@ -28,6 +28,9 @@ pub use workbench::{
 #[cfg(feature = "gui")]
 pub use gui::{launch_desktop_ide, launch_welcome_or_ide, svg_icons_supported};
 
+/// Version and Git commit of this build, for example `0.1.1 (81e616a)` (see `build.rs`).
+pub const VERSION: &str = env!("GLCODE_VERSION");
+
 #[cfg(test)]
 mod tests {
     use super::*;
