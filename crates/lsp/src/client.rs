@@ -791,7 +791,10 @@ impl LspClient {
                 "clientInfo",
                 JsonValue::obj([
                     ("name", JsonValue::String("GLCode".into())),
-                    ("version", JsonValue::String("0.1.0".into())),
+                    (
+                        "version",
+                        JsonValue::String(env!("CARGO_PKG_VERSION").into()),
+                    ),
                 ]),
             ),
             ("rootUri", JsonValue::String(root_uri.clone())),

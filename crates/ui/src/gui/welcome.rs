@@ -142,7 +142,7 @@ pub(crate) fn run_welcome_screen(l10n: &mut Localizer, theme: &Theme) -> Option<
     let name = gtk::Label::new(Some("GLCode"));
     add_class(&name, "glc-bold");
     name.set_halign(gtk::Align::Start);
-    let version = gtk::Label::new(Some(env!("CARGO_PKG_VERSION")));
+    let version = gtk::Label::new(Some(crate::VERSION));
     add_class(&version, "glc-muted");
     add_class(&version, "glc-small");
     version.set_halign(gtk::Align::Start);

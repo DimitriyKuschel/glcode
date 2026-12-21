@@ -57,7 +57,7 @@ Aim to triage new issues within **3 business days**:
 
 ## 3. Pull Request Review Checklist
 
-Every PR merged to `main` **must** pass all CI checks and satisfy the following architectural invariants:
+Every merged PR **must** pass all CI checks and satisfy the following architectural invariants:
 
 - [ ] **Clean-room check:** Zero copied JetBrains (or other proprietary) icons, themes, branding, or source code.
 - [ ] **Backend isolation:** No GUI crate (`gtk`, `gdk`, `cairo-rs`, `pango`, `glib`, `gio`, etc.) added to any of the 14 backend crates. Verify `cargo test --workspace --no-default-features` passes.
