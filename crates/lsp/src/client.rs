@@ -1097,30 +1097,11 @@ impl LspClient {
         col_1based: u32,
         include_declaration: bool,
     ) -> io::Result<Vec<LspLocation>> {
-        let uri = self.resolve_uri(file_path)?;
-        let params = JsonValue::obj([
-            (
-                "textDocument",
-                JsonValue::obj([("uri", JsonValue::String(uri))]),
-            ),
-            (
-                "position",
-                JsonValue::obj([
-                    (
-                        "line",
-                        JsonValue::Number(line_1based.saturating_sub(1) as f64),
-                    ),
-                    (
-                        "character",
-                        JsonValue::Number(col_1based.saturating_sub(1) as f64),
-                    ),
-                ]),
-            ),
-            (
-                "context",
-                JsonValue::obj([("includeDeclaration", JsonValue::Bool(include_declaration))]),
-            ),
-        ]);
+        let mut params = self.pos_params(file_path, line_1based, col_1based)?;
+        if let JsonValue::Object(map) = &mut params {
+            let context = [("includeDeclaration", JsonValue::Bool(include_declaration))];
+            map.insert("context".into(), JsonValue::obj(context));
+        }
         let res = self.request("textDocument/references", params)?;
         Ok(parse_locations(&res))
     }
@@ -1290,27 +1271,10 @@ impl LspClient {
         col_1based: u32,
         new_name: &str,
     ) -> io::Result<LspWorkspaceEdit> {
-        let uri = self.resolve_uri(file_path)?;
-        let params = JsonValue::obj([
-            (
-                "textDocument",
-                JsonValue::obj([("uri", JsonValue::String(uri))]),
-            ),
-            (
-                "position",
-                JsonValue::obj([
-                    (
-                        "line",
-                        JsonValue::Number(line_1based.saturating_sub(1) as f64),
-                    ),
-                    (
-                        "character",
-                        JsonValue::Number(col_1based.saturating_sub(1) as f64),
-                    ),
-                ]),
-            ),
-            ("newName", JsonValue::String(new_name.to_string())),
-        ]);
+        let mut params = self.pos_params(file_path, line_1based, col_1based)?;
+        if let JsonValue::Object(map) = &mut params {
+            map.insert("newName".into(), JsonValue::String(new_name.to_string()));
+        }
         let res = self.request("textDocument/rename", params)?;
         Ok(parse_workspace_edit(&res))
     }
@@ -1663,31 +1627,7 @@ impl LspClient {
         line_1based: u32,
         col_1based: u32,
     ) -> io::Result<Vec<LspLocation>> {
-        let abs = if file_path.is_absolute() {
-            fs::canonicalize(file_path)?
-        } else {
-            fs::canonicalize(self.workspace_root.join(file_path))?
-        };
-        let uri = path_to_file_uri(&abs);
-        let params = JsonValue::obj([
-            (
-                "textDocument",
-                JsonValue::obj([("uri", JsonValue::String(uri))]),
-            ),
-            (
-                "position",
-                JsonValue::obj([
-                    (
-                        "line",
-                        JsonValue::Number(line_1based.saturating_sub(1) as f64),
-                    ),
-                    (
-                        "character",
-                        JsonValue::Number(col_1based.saturating_sub(1) as f64),
-                    ),
-                ]),
-            ),
-        ]);
+        let params = self.pos_params(file_path, line_1based, col_1based)?;
         let res = self.request("textDocument/definition", params)?;
         Ok(parse_locations(&res))
     }
@@ -1699,31 +1639,7 @@ impl LspClient {
         line_1based: u32,
         col_1based: u32,
     ) -> io::Result<Option<String>> {
-        let abs = if file_path.is_absolute() {
-            fs::canonicalize(file_path)?
-        } else {
-            fs::canonicalize(self.workspace_root.join(file_path))?
-        };
-        let uri = path_to_file_uri(&abs);
-        let params = JsonValue::obj([
-            (
-                "textDocument",
-                JsonValue::obj([("uri", JsonValue::String(uri))]),
-            ),
-            (
-                "position",
-                JsonValue::obj([
-                    (
-                        "line",
-                        JsonValue::Number(line_1based.saturating_sub(1) as f64),
-                    ),
-                    (
-                        "character",
-                        JsonValue::Number(col_1based.saturating_sub(1) as f64),
-                    ),
-                ]),
-            ),
-        ]);
+        let params = self.pos_params(file_path, line_1based, col_1based)?;
         let res = self.request("textDocument/hover", params)?;
         let text = res.get("contents").and_then(extract_hover_contents);
         Ok(text)

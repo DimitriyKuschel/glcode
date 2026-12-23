@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Rename, Find Usages, hover and Go to Definition asked the language server about the wrong place when an emoji or another character outside the BMP stood before the caret in the line: they sent the character column, while LSP counts UTF-16 code units. Rename then changed the symbol to the left, and hover and Go to Definition showed it instead of the one at the caret. They now convert the column like completion and the other requests do ([#59](https://github.com/DimitriyKuschel/glcode/issues/59)).
+
 ## [0.1.1] - 2026-12-21
 
 ### Added
