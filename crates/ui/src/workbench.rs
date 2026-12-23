@@ -27,7 +27,7 @@ use glcode_core::run_config::{
     save_run_config, RunConfiguration,
 };
 use glcode_core::security::PerfMonitor;
-use glcode_core::settings::Settings;
+use glcode_core::settings::{EditorSettings, Settings, TerminalSettings};
 use glcode_core::state::{
     Bookmark, ProjectTrustState, SavedTabGroup, SavedWorkspaceLayout, WorkspaceStateDb,
 };
@@ -320,6 +320,9 @@ pub struct WorkbenchState {
     pub status_message: String,
     /// Directories created from the Project view that hold no indexed files yet (shown as empty folders).
     pub extra_dirs: BTreeSet<String>,
+    /// Added to the editor and terminal font sizes by Ctrl+mouse wheel and Increase / Decrease
+    /// Font Size, in pixels. Not saved: Reset Font Size or a restart returns to the set sizes.
+    pub font_zoom: f32,
 }
 
 impl WorkbenchState {
@@ -811,6 +814,7 @@ impl WorkbenchState {
             profiler_snapshot: None,
             status_message,
             extra_dirs: BTreeSet::new(),
+            font_zoom: 0.0,
         };
 
         // Restore saved tabs, pinned state, and tab groups if available; otherwise auto-open first file.
@@ -2384,6 +2388,65 @@ impl WorkbenchState {
         let next = !self.settings.editor.minimap;
         self.set_minimap_enabled(next);
         next
+    }
+
+    /// Applies `edit` to the running settings and to the user's `settings.toml`; the project's
+    /// `.glcode/settings.toml` is not written. Leave the options in
+    /// [`Self::project_setting_keys`] alone: the project file sets their running values.
+    pub fn edit_user_settings(&mut self, edit: impl Fn(&mut Settings)) -> std::io::Result<()> {
+        edit(&mut self.settings);
+        let Some(path) = user_settings_path() else {
+            return Ok(());
+        };
+        let mut user = Settings::load_layered(Some(&path), None);
+        edit(&mut user);
+        user.save_to(&path)
+    }
+
+    /// Options that the project's `.glcode/settings.toml` sets, dotted like `editor.font_size`.
+    /// Empty in Restricted Mode, which does not apply that file.
+    pub fn project_setting_keys(&self) -> BTreeSet<String> {
+        if self.trust_state == ProjectTrustState::Trusted {
+            Settings::project_keys(&self.workspace_root)
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    /// The editor font size with the zoom applied.
+    pub fn editor_font_size(&self) -> f32 {
+        let fallback = EditorSettings::default().font_size;
+        zoomed_font_size(self.settings.editor.font_size, fallback, self.font_zoom)
+    }
+
+    /// The terminal font size with the zoom applied.
+    pub fn terminal_font_size(&self) -> f32 {
+        let fallback = TerminalSettings::default().font_size;
+        zoomed_font_size(self.settings.terminal.font_size, fallback, self.font_zoom)
+    }
+
+    /// Makes the editor and terminal text `steps` pixels larger, or smaller when `steps` is
+    /// negative, until [`Self::reset_font_zoom`] or a restart.
+    pub fn zoom_font(&mut self, steps: i32) {
+        let base = valid_font_size(
+            self.settings.editor.font_size,
+            EditorSettings::default().font_size,
+        );
+        // Clamp the old zoom too: the size in the settings may have changed since.
+        let (lo, hi) = (FONT_SIZE_MIN - base, FONT_SIZE_MAX - base);
+        self.font_zoom = (self.font_zoom.clamp(lo, hi) + steps as f32).clamp(lo, hi);
+        self.report_font_size();
+    }
+
+    /// Returns the editor and terminal to the font sizes in the settings.
+    pub fn reset_font_zoom(&mut self) {
+        self.font_zoom = 0.0;
+        self.report_font_size();
+    }
+
+    fn report_font_size(&mut self) {
+        let size = self.editor_font_size().to_string();
+        self.status_message = self.l10n.t_args("font-size-status", &[("size", &size)]);
     }
 
     /// Persists user-level settings (`theme`, `locale`, `keymap`, `keymap_overrides`, `auto_save_ms`, `disabled_plugins`)
@@ -5755,6 +5818,25 @@ fn now_ms() -> u64 {
 /// Default local directory where user-installed plugins are persisted across sessions.
 pub fn default_user_plugins_dir() -> PathBuf {
     glcode_common::paths::data_file("plugins").unwrap_or_else(|| PathBuf::from(".glcode/plugins"))
+}
+
+/// The smallest and largest font sizes, in pixels, that the editor and the terminal draw.
+pub const FONT_SIZE_MIN: f32 = 6.0;
+pub const FONT_SIZE_MAX: f32 = 72.0;
+
+/// `size` within [`FONT_SIZE_MIN`, `FONT_SIZE_MAX`], or `fallback` when the settings file holds
+/// an unusable size.
+fn valid_font_size(size: f32, fallback: f32) -> f32 {
+    if size.is_finite() && size > 4.0 {
+        size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
+    } else {
+        fallback
+    }
+}
+
+/// `size` (or `fallback`) plus `zoom`, within [`FONT_SIZE_MIN`, `FONT_SIZE_MAX`].
+pub(crate) fn zoomed_font_size(size: f32, fallback: f32, zoom: f32) -> f32 {
+    (valid_font_size(size, fallback) + zoom).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
 }
 
 /// User-level `settings.toml`. `None` in unit tests, so tests never read or write the real

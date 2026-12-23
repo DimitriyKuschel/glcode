@@ -130,6 +130,7 @@ impl Keymap {
                     ("glcode.formatDocument", "Alt+Shift+F"),
                     ("glcode.showContextActions", "Ctrl+."),
                     ("glcode.openKeymap", "Ctrl+K Ctrl+S"),
+                    ("glcode.openSettings", "Ctrl+,"),
                 ];
                 apply_preset_overrides(&mut bindings, overrides);
             }
@@ -733,6 +734,24 @@ fn jetbrains_catalog() -> Vec<KeyBinding> {
         ),
         kb(
             "Window & Tabs",
+            "Alt+Shift+.",
+            "glcode.increaseFontSize",
+            "Increase Font Size",
+        ),
+        kb(
+            "Window & Tabs",
+            "Alt+Shift+,",
+            "glcode.decreaseFontSize",
+            "Decrease Font Size",
+        ),
+        kb(
+            "Window & Tabs",
+            "",
+            "glcode.resetFontSize",
+            "Reset Font Size",
+        ),
+        kb(
+            "Window & Tabs",
             "Ctrl+F4",
             "glcode.closeTab",
             "Close Active Tab",
@@ -772,6 +791,12 @@ fn jetbrains_catalog() -> Vec<KeyBinding> {
             "Ctrl+Alt+K",
             "glcode.openKeymap",
             "Keymap & Shortcuts Settings",
+        ),
+        kb(
+            "Window & Tabs",
+            "Ctrl+Alt+S",
+            "glcode.openSettings",
+            "Settings…",
         ),
         kb("Window & Tabs", "", "glcode.openPlugins", "Plugins…"),
         kb(
@@ -1157,6 +1182,8 @@ mod tests {
 
         let vs = Keymap::for_preset(KeymapPreset::VsCode);
         assert_eq!(vs.resolve("F2"), Some("glcode.rename"));
+        assert_eq!(jb.resolve("Ctrl+Alt+S"), Some("glcode.openSettings"));
+        assert_eq!(vs.resolve("Ctrl+,"), Some("glcode.openSettings"));
         assert!(
             vs.find_conflicts().is_empty(),
             "VS conflicts: {:?}",

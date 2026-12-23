@@ -511,6 +511,75 @@ mod tests {
     }
 
     #[test]
+    fn font_zoom_stays_in_range_and_project_settings_are_reported() {
+        use crate::workbench::{FONT_SIZE_MAX, FONT_SIZE_MIN};
+        let dir =
+            std::env::temp_dir().join(format!("glcode-font-zoom-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".glcode")).unwrap();
+        std::fs::write(
+            dir.join(".glcode/settings.toml"),
+            "[editor]\nline_height = 1.8\n",
+        )
+        .unwrap();
+        let mut wb = WorkbenchState::open_workspace(&dir).unwrap();
+
+        // Restricted Mode does not apply the project's file, so it sets nothing.
+        assert!(wb.project_setting_keys().is_empty());
+        wb.trust_current_project();
+        assert_eq!(wb.settings.editor.line_height, 1.8);
+        assert_eq!(
+            wb.project_setting_keys().into_iter().collect::<Vec<_>>(),
+            ["editor.line_height"]
+        );
+
+        assert_eq!(
+            wb.keymap.resolve("Alt+Shift+."),
+            Some("glcode.increaseFontSize")
+        );
+        assert_eq!(
+            wb.keymap.resolve("Alt+Shift+,"),
+            Some("glcode.decreaseFontSize")
+        );
+        wb.settings.editor.font_size = 13.0;
+        wb.settings.terminal.font_size = 12.5;
+        wb.zoom_font(2);
+        assert_eq!(wb.editor_font_size(), 15.0);
+        assert_eq!(wb.terminal_font_size(), 14.5);
+        assert_eq!(wb.status_message, "Font size: 15");
+        // Zooming past a limit does not pile up steps that the way back has to undo.
+        wb.zoom_font(-100);
+        assert_eq!(wb.editor_font_size(), FONT_SIZE_MIN);
+        wb.zoom_font(1);
+        assert_eq!(wb.editor_font_size(), FONT_SIZE_MIN + 1.0);
+        wb.zoom_font(1000);
+        assert_eq!(wb.editor_font_size(), FONT_SIZE_MAX);
+        // A new size in the settings does not swallow the next step back from a limit.
+        wb.settings.editor.font_size = 20.0;
+        wb.zoom_font(-1);
+        assert_eq!(wb.editor_font_size(), FONT_SIZE_MAX - 1.0);
+        wb.reset_font_zoom();
+        assert_eq!(wb.editor_font_size(), 20.0);
+        // A size above the limit counts as the limit, so one step is one pixel.
+        wb.settings.editor.font_size = 100.0;
+        wb.zoom_font(-1);
+        assert_eq!(wb.editor_font_size(), FONT_SIZE_MAX - 1.0);
+        assert_eq!(wb.terminal_font_size(), 11.5);
+        wb.settings.editor.font_size = 13.0;
+        wb.reset_font_zoom();
+        assert_eq!(wb.editor_font_size(), 13.0);
+        assert_eq!(wb.terminal_font_size(), 12.5);
+        // A size that the settings file holds but the editor cannot use falls back to the default.
+        wb.settings.editor.font_size = 0.0;
+        assert_eq!(wb.editor_font_size(), 13.0);
+
+        // Unit tests have no user settings file; the running settings still change.
+        wb.edit_user_settings(|s| s.editor.tab_size = 2).unwrap();
+        assert_eq!(wb.settings.editor.tab_size, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn live_gutter_diff_recompute_and_single_hunk_rollback_with_undo() {
         use std::process::Command;
 

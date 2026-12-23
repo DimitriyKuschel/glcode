@@ -477,6 +477,19 @@ pub fn default_ide_actions() -> Vec<IdeAction> {
         ),
         act("glcode.unsplit", "Unsplit Editor", "Window", "Ctrl+Alt+\\"),
         act("glcode.toggleMinimap", "Toggle Minimap", "View", "Alt+M"),
+        act(
+            "glcode.increaseFontSize",
+            "Increase Font Size",
+            "View",
+            "Alt+Shift+.",
+        ),
+        act(
+            "glcode.decreaseFontSize",
+            "Decrease Font Size",
+            "View",
+            "Alt+Shift+,",
+        ),
+        act("glcode.resetFontSize", "Reset Font Size", "View", ""),
         act("glcode.saveFile", "Save Active File", "File", "Ctrl+S"),
         act("glcode.saveAll", "Save All Files", "File", "Ctrl+Shift+S"),
         act(
@@ -490,6 +503,12 @@ pub fn default_ide_actions() -> Vec<IdeAction> {
             "Keymap & Keyboard Shortcuts…",
             "Settings",
             "Ctrl+Alt+K",
+        ),
+        act(
+            "glcode.openSettings",
+            "Settings… (Fonts, Line Height, Indentation)",
+            "Settings",
+            "Ctrl+Alt+S",
         ),
         act(
             "glcode.openPlugins",

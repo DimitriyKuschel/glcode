@@ -48,10 +48,53 @@ const STICKY_MAX_LINES: usize = 4000;
 const HOVER_LEAVE_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy)]
-struct Metrics {
-    char_w: f64,
-    line_h: f64,
-    text_dy: f64,
+pub(crate) struct Metrics {
+    pub char_w: f64,
+    pub line_h: f64,
+    pub text_dy: f64,
+}
+
+/// The editor font: `family` at `size_px` pixels.
+pub(crate) fn editor_font(family: &str, size_px: f64) -> pango::FontDescription {
+    let mut desc = pango::FontDescription::new();
+    desc.set_family(family);
+    desc.set_absolute_size(size_px * pango::SCALE as f64);
+    desc
+}
+
+/// Cell width and row height of `desc` with the `line_height` factor from the settings.
+pub(crate) fn measure_font(
+    ctx: &pango::Context,
+    desc: &pango::FontDescription,
+    line_height: f32,
+) -> Metrics {
+    let size_px = desc.size() as f64 / pango::SCALE as f64;
+    let layout = pango::Layout::new(ctx);
+    layout.set_font_description(Some(desc));
+    layout.set_text("MMMMMMMMMMMMMMMMMMMM");
+    let (w, h) = layout.size();
+    let char_w = (w as f64 / pango::SCALE as f64 / 20.0).max(4.0);
+    let natural_h = h as f64 / pango::SCALE as f64;
+    let factor = if line_height > 0.9 {
+        line_height as f64
+    } else {
+        1.45
+    };
+    let line_h = (size_px * factor).max(natural_h + 2.0).round();
+    let text_dy = ((line_h - natural_h) / 2.0).floor();
+    Metrics {
+        char_w,
+        line_h,
+        text_dy,
+    }
+}
+
+/// Sets a tab stop every `tab_size` cells, as the editor draws tabs.
+pub(crate) fn set_tab_stops(layout: &pango::Layout, char_w: f64, tab_size: usize) {
+    let mut tabs = pango::TabArray::new(1, false);
+    let tab_w = char_w * tab_size.max(1) as f64 * pango::SCALE as f64;
+    tabs.set_tab(0, pango::TabAlign::Left, tab_w as i32);
+    layout.set_tabs(Some(&tabs));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -305,37 +348,15 @@ impl EditorView {
         view
     }
 
-    /// Recomputes font description and cell metrics from editor settings.
+    /// Recomputes font description and cell metrics from editor settings and the font zoom.
     pub fn update_font(&self, wb: &WorkbenchState) {
         let es = &wb.settings.editor;
-        let mut desc = pango::FontDescription::new();
-        desc.set_family(&es.font_family);
-        let size_px = if es.font_size > 4.0 {
-            es.font_size as f64
-        } else {
-            13.0
-        };
-        desc.set_absolute_size(size_px * pango::SCALE as f64);
-
-        let ctx = self.canvas.pango_context();
-        let layout = pango::Layout::new(&ctx);
-        layout.set_font_description(Some(&desc));
-        layout.set_text("MMMMMMMMMMMMMMMMMMMM");
-        let (w, h) = layout.size();
-        let char_w = (w as f64 / pango::SCALE as f64 / 20.0).max(4.0);
-        let natural_h = h as f64 / pango::SCALE as f64;
-        let factor = if es.line_height > 0.9 {
-            es.line_height as f64
-        } else {
-            1.45
-        };
-        let line_h = (size_px * factor).max(natural_h + 2.0).round();
-        let text_dy = ((line_h - natural_h) / 2.0).floor();
-        self.metrics.set(Metrics {
-            char_w,
-            line_h,
-            text_dy,
-        });
+        let desc = editor_font(&es.font_family, wb.editor_font_size() as f64);
+        self.metrics.set(measure_font(
+            &self.canvas.pango_context(),
+            &desc,
+            es.line_height,
+        ));
         *self.font.borrow_mut() = desc;
 
         let mut ui =
@@ -437,10 +458,7 @@ impl EditorView {
         let layout = self.canvas.create_pango_layout(Some(&text));
         layout.set_font_description(Some(&self.font.borrow()));
         let m = self.metrics.get();
-        let mut tabs = pango::TabArray::new(1, false);
-        let tab_w = m.char_w * wb.settings.editor.tab_size.max(1) as f64 * pango::SCALE as f64;
-        tabs.set_tab(0, pango::TabAlign::Left, tab_w as i32);
-        layout.set_tabs(Some(&tabs));
+        set_tab_stops(&layout, m.char_w, wb.settings.editor.tab_size);
 
         let attrs = pango::AttrList::new();
         let (r, g, b) = Rgb::hex(&wb.theme.ui.text_primary).to_pango();
@@ -2187,6 +2205,10 @@ pub(crate) fn connect(app: &Rc<App>) {
             let m = ed.metrics.get();
             // One notch: 6 columns horizontally, 3 lines vertically.
             let (mut dx, mut dy) = scroll::notches(ev, (m.char_w * 6.0, m.line_h * 3.0));
+            if ev.state().contains(gdk::ModifierType::CONTROL_MASK) {
+                app.zoom_font_by_wheel(dy);
+                return glib::Propagation::Stop;
+            }
             if ev.state().contains(gdk::ModifierType::SHIFT_MASK) && dx == 0.0 {
                 dx = dy;
                 dy = 0.0;
@@ -3025,6 +3047,10 @@ pub(crate) fn connect(app: &Rc<App>) {
             let m = ed.metrics.get();
             // One notch: 6 columns horizontally, 3 lines vertically.
             let (mut dx, mut dy) = scroll::notches(ev, (m.char_w * 6.0, m.line_h * 3.0));
+            if ev.state().contains(gdk::ModifierType::CONTROL_MASK) {
+                app.zoom_font_by_wheel(dy);
+                return glib::Propagation::Stop;
+            }
             if ev.state().contains(gdk::ModifierType::SHIFT_MASK) && dx == 0.0 {
                 dx = dy;
                 dy = 0.0;
