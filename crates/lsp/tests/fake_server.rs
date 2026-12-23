@@ -70,6 +70,10 @@ fn main() {
             "busy_server_is_not_taken_for_hung",
             busy_server_is_not_taken_for_hung,
         ),
+        (
+            "position_requests_count_columns_in_utf16",
+            position_requests_count_columns_in_utf16,
+        ),
         // Process groups exist on Unix only.
         #[cfg(unix)]
         (
@@ -193,6 +197,51 @@ fn busy_server_is_not_taken_for_hung() {
         assert_timed_out(client.hover(&path, 1, 1));
     }
     assert!(client.is_responsive());
+
+    client.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// LSP columns count UTF-16 code units: an emoji is one character, but two units.
+fn position_requests_count_columns_in_utf16() {
+    let dir = workspace("utf16");
+    let mut client = start_fake_server(&dir, &[]);
+    let path = dir.join("main.go");
+    let line = "\tprint(\"😀😀😀😀\"); ab(); cd()";
+    let text = format!("package main\n\nfunc main() {{\n{line}\n}}\n");
+    std::fs::write(&path, &text).unwrap();
+    client.did_open_text(&path, "go", 1, &text).unwrap();
+
+    // The caret on `cd`: character 23 of line 4, 1-based; UTF-16 column 26, 0-based.
+    let (line_no, col) = (4, 23);
+    let file = path.as_path();
+    client.hover(file, line_no, col).unwrap();
+    client.goto_definition(file, line_no, col).unwrap();
+    client.goto_type_definition(file, line_no, col).unwrap();
+    client.goto_implementation(file, line_no, col).unwrap();
+    client.references(file, line_no, col, true).unwrap();
+    client.completion(file, line_no, col).unwrap();
+    client.signature_help(file, line_no, col).unwrap();
+    client.document_highlight(file, line_no, col).unwrap();
+    client.prepare_rename(file, line_no, col).unwrap();
+    client.rename_workspace(file, line_no, col, "ef").unwrap();
+
+    let at = r#""position":{"character":26,"line":3}"#;
+    let log = [
+        "ready".to_string(),
+        format!("open {}", path_to_file_uri(&path)),
+        format!("textDocument/hover {{{at}}}"),
+        format!("textDocument/definition {{{at}}}"),
+        format!("textDocument/typeDefinition {{{at}}}"),
+        format!("textDocument/implementation {{{at}}}"),
+        format!(r#"textDocument/references {{"context":{{"includeDeclaration":true}},{at}}}"#),
+        format!("textDocument/completion {{{at}}}"),
+        format!("textDocument/signatureHelp {{{at}}}"),
+        format!("textDocument/documentHighlight {{{at}}}"),
+        format!("textDocument/prepareRename {{{at}}}"),
+        format!(r#"textDocument/rename {{"newName":"ef",{at}}}"#),
+    ];
+    assert_eq!(wait_for_log(&mut client, log.len()), log);
 
     client.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -562,6 +611,17 @@ fn fake_server(mode: Mode) {
                     ]),
                 ),
             ])),
+            // A request at a position: log its parameters (except the document) and find
+            // nothing there.
+            (method, Some(id)) if msg.get("params").and_then(|p| p.get("position")).is_some() => {
+                let mut params = msg.get("params").cloned().unwrap_or(JsonValue::Null);
+                if let JsonValue::Object(map) = &mut params {
+                    map.remove("textDocument");
+                }
+                log.push(format!("{method} {}", params.to_json_string()));
+                send(publish_log(&log));
+                send(message(vec![("id", id), ("result", JsonValue::Null)]));
+            }
             ("exit", None) => return,
             _ => {}
         }
