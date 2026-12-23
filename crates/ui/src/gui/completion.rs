@@ -487,6 +487,8 @@ pub(crate) fn show_hover_at(
 
     cs.hover_box.show_all();
     cs.hover_pop.set_pointing_to(&rect);
+    // A timer started for an earlier popup must not hide this one.
+    app.editor.next_hover_gen();
     cs.hover_pop.popup();
     if explicit {
         app.editor.canvas.grab_focus();

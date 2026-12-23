@@ -43,6 +43,9 @@ const MINIMAP_W: f64 = 90.0;
 const MINIMAP_LINE_H: f64 = 2.0;
 const STRIPE_W: f64 = 12.0;
 const STICKY_MAX_LINES: usize = 4000;
+/// How long the hover popup stays after the pointer leaves the editor or the popup: enough to
+/// move from one to the other.
+const HOVER_LEAVE_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy)]
 struct Metrics {
@@ -174,6 +177,7 @@ impl EditorView {
                 | gdk::EventMask::BUTTON_RELEASE_MASK
                 | gdk::EventMask::BUTTON1_MOTION_MASK
                 | gdk::EventMask::POINTER_MOTION_MASK
+                | gdk::EventMask::ENTER_NOTIFY_MASK
                 | gdk::EventMask::LEAVE_NOTIFY_MASK
                 | gdk::EventMask::SCROLL_MASK
                 | gdk::EventMask::SMOOTH_SCROLL_MASK
@@ -346,6 +350,13 @@ impl EditorView {
 
     pub fn reset_split_horizontal_scroll(&self) {
         self.split_scroll_x.set(0.0);
+    }
+
+    /// Starts a new hover generation: dwell and hide timers started for an older one do nothing.
+    pub(crate) fn next_hover_gen(&self) -> u64 {
+        let gen = self.hover_gen.get().wrapping_add(1);
+        self.hover_gen.set(gen);
+        gen
     }
 
     pub fn wake_caret(&self) {
@@ -2919,8 +2930,7 @@ pub(crate) fn connect(app: &Rc<App>) {
             }
 
             // Dwell hover tooltip (380 ms when over text and no modal/completion open)
-            let gen = ed.hover_gen.get().wrapping_add(1);
-            ed.hover_gen.set(gen);
+            let gen = ed.next_hover_gen();
             if zone == PointerZone::Text && !ctrl && !app.code_sense.is_completion_open() {
                 let app2 = Rc::clone(&app);
                 glib::timeout_add_local_once(Duration::from_millis(380), move || {
@@ -2953,9 +2963,7 @@ pub(crate) fn connect(app: &Rc<App>) {
     {
         let app = Rc::clone(app);
         view.canvas.connect_leave_notify_event(move |_, _| {
-            app.editor
-                .hover_gen
-                .set(app.editor.hover_gen.get().wrapping_add(1));
+            hide_hover_unless_pointer_returns(&app);
             if app.editor.hover_gutter_line.replace(None).is_some()
                 || app.editor.hover_diff_hunk.replace(None).is_some()
                 || app.editor.ctrl_hover_span.replace(None).is_some()
@@ -2963,6 +2971,32 @@ pub(crate) fn connect(app: &Rc<App>) {
                 app.editor.canvas.queue_draw();
             }
             app.editor.pointer_zone.set(None);
+            glib::Propagation::Proceed
+        });
+    }
+    // The pointer over the editor or the hover popup keeps the popup open, so that its text can
+    // be selected. Entering counts, not only moving: when the popup opens, its window covers
+    // the pointer until it is cut to the shape of the popup.
+    {
+        let hover_pop = &app.code_sense.hover_pop;
+        hover_pop.add_events(gdk::EventMask::ENTER_NOTIFY_MASK | gdk::EventMask::LEAVE_NOTIFY_MASK);
+        for widget in [
+            view.canvas.upcast_ref::<gtk::Widget>(),
+            hover_pop.upcast_ref(),
+        ] {
+            let app = Rc::clone(app);
+            widget.connect_enter_notify_event(move |_, _| {
+                app.editor.next_hover_gen();
+                glib::Propagation::Proceed
+            });
+        }
+        let app = Rc::clone(app);
+        hover_pop.connect_leave_notify_event(move |_, ev| {
+            // Moving onto a selectable label inside the popup is not leaving it, and neither is
+            // opening the label's context menu (Copy), which grabs the pointer.
+            if ev.mode() == gdk::CrossingMode::Normal && ev.detail() != gdk::NotifyType::Inferior {
+                hide_hover_unless_pointer_returns(&app);
+            }
             glib::Propagation::Proceed
         });
     }
@@ -3062,6 +3096,22 @@ pub(crate) fn connect(app: &Rc<App>) {
             glib::Propagation::Proceed
         });
     }
+    // Another panel getting the focus (a click, Alt+F12) hides the hover popup, which would
+    // cover it. The editor and the popup itself (selecting its text) keep it. The whole window
+    // losing the focus changes nothing here.
+    {
+        let on_focus = Rc::clone(app);
+        app.window.connect_set_focus(move |_, focus| {
+            let app = &on_focus;
+            let keep = focus.is_some_and(|w| {
+                w == app.editor.canvas.upcast_ref::<gtk::Widget>()
+                    || w.is_ancestor(&app.code_sense.hover_pop)
+            });
+            if !keep && app.code_sense.hover_pop.is_visible() {
+                app.code_sense.hide_hover();
+            }
+        });
+    }
 
     // Caret blink (only while primary or split editor is focused).
     {
@@ -3114,6 +3164,22 @@ pub(crate) fn select_current_line(wb: &mut WorkbenchState) {
         };
         tab.doc.cursors = CursorSet::from_selections(vec![Selection::new(start, end)]);
     }
+}
+
+/// Called when the pointer leaves the editor or the hover popup: cancels a pending hover and
+/// hides an open popup after [`HOVER_LEAVE_GRACE`], unless a new hover generation starts by then:
+/// the pointer enters or moves over the editor or enters the popup, or a popup opens.
+fn hide_hover_unless_pointer_returns(app: &Rc<App>) {
+    let gen = app.editor.next_hover_gen();
+    if !app.code_sense.hover_pop.is_visible() {
+        return;
+    }
+    let app = Rc::clone(app);
+    glib::timeout_add_local_once(HOVER_LEAVE_GRACE, move || {
+        if app.editor.hover_gen.get() == gen {
+            app.code_sense.hide_hover();
+        }
+    });
 }
 
 /// Decides whether typing `ch` should auto-open/refresh the Code Completion popup.
