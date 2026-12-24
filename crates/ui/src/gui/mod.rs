@@ -49,6 +49,7 @@ mod refactor_ui;
 mod run_config_dialog;
 mod scroll;
 mod search;
+mod settings_dialog;
 mod style;
 mod tab_groups;
 mod terminal;
@@ -465,6 +466,9 @@ pub(crate) struct Chrome {
     keymap_configure_label: gtk::Label,
     keymap_configure_kbd: gtk::Label,
     plugins_btn: gtk::Button,
+    text_settings_btn: gtk::Button,
+    text_settings_label: gtk::Label,
+    text_settings_kbd: gtk::Label,
     plugins_label: gtk::Label,
     plugins_count_lbl: gtk::Label,
     auto_save_check: gtk::CheckButton,
@@ -730,6 +734,8 @@ pub(crate) struct App {
     auto_save_syncing: Cell<bool>,
     minimap_syncing: Cell<bool>,
     load_badge_gen: Cell<u64>,
+    /// Part of a Ctrl+wheel notch not yet turned into a font size step (touchpads send fractions).
+    font_zoom_wheel: Cell<f64>,
 }
 
 fn icon_button(
@@ -1110,6 +1116,18 @@ fn run_ide_window(
     plugins_btn_box.pack_end(&plugins_count_lbl, false, false, 0);
     plugins_btn.add(&plugins_btn_box);
 
+    let text_settings_btn = gtk::Button::new();
+    add_class(&text_settings_btn, "glc-outline");
+    text_settings_btn.set_margin_start(4);
+    let text_settings_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let text_settings_label = gtk::Label::new(None);
+    text_settings_label.set_halign(gtk::Align::Start);
+    let text_settings_kbd = gtk::Label::new(None);
+    add_class(&text_settings_kbd, "glc-kbd");
+    text_settings_box.pack_start(&text_settings_label, true, true, 0);
+    text_settings_box.pack_end(&text_settings_kbd, false, false, 0);
+    text_settings_btn.add(&text_settings_box);
+
     let auto_save_check = gtk::CheckButton::new();
     auto_save_check.set_margin_start(6);
     auto_save_check.set_margin_top(4);
@@ -1129,6 +1147,7 @@ fn run_ide_window(
     sp_box.pack_start(&km_row, false, false, 0);
     sp_box.pack_start(&keymap_configure_btn, false, false, 0);
     sp_box.pack_start(&plugins_btn, false, false, 0);
+    sp_box.pack_start(&text_settings_btn, false, false, 0);
     sp_box.pack_start(
         &gtk::Separator::new(gtk::Orientation::Horizontal),
         false,
@@ -1207,7 +1226,7 @@ fn run_ide_window(
     let terminal_view = terminal::TerminalView::new(
         &wb.workspace_root,
         &wb.settings.terminal.font_family,
-        wb.settings.terminal.font_size,
+        wb.terminal_font_size(),
         &wb.l10n.t("ui-terminal-local"),
     );
     let search_popup = search::SearchPopup::new();
@@ -1562,6 +1581,9 @@ fn run_ide_window(
         keymap_configure_label,
         keymap_configure_kbd,
         plugins_btn,
+        text_settings_btn,
+        text_settings_label,
+        text_settings_kbd,
         plugins_label,
         plugins_count_lbl,
         auto_save_check,
@@ -1655,6 +1677,7 @@ fn run_ide_window(
         auto_save_gen: Cell::new(0),
         auto_save_syncing: Cell::new(false),
         minimap_syncing: Cell::new(false),
+        font_zoom_wheel: Cell::new(0.0),
         load_badge_gen: Cell::new(0),
     });
 
@@ -1934,14 +1957,19 @@ impl App {
             );
             c.minimap_btn.set_tooltip_text(Some(&minimap_tip));
             c.settings_btn.set_tooltip_text(Some(&format!(
-                "{} · {} · {}",
+                "{} · {} · {} · {}",
                 t("ui-theme"),
                 t("ui-language"),
-                with_sc(t("ui-keymap"), sc("glcode.openKeymap"))
+                with_sc(t("ui-keymap"), sc("glcode.openKeymap")),
+                with_sc(t("settings-title"), sc("glcode.openSettings"))
             )));
             c.theme_title.set_text(&t("ui-theme").to_uppercase());
             c.lang_title.set_text(&t("ui-language").to_uppercase());
             c.keymap_title.set_text(&t("ui-keymap").to_uppercase());
+            c.text_settings_label.set_text(&t("settings-open"));
+            set_kbd(&c.text_settings_kbd, "glcode.openSettings");
+            c.text_settings_btn
+                .set_tooltip_text(Some(&t("settings-open-hint")));
             c.keymap_configure_label.set_text(&t("ui-keymap-configure"));
             set_kbd(&c.keymap_configure_kbd, "glcode.openKeymap");
             c.keymap_configure_btn.set_tooltip_text(Some(&with_sc(
@@ -3582,6 +3610,41 @@ impl App {
         self.refresh_status();
     }
 
+    /// Redraws the editors and terminals with the font, line height and tab size from the
+    /// settings and the font zoom.
+    pub fn apply_text_settings(self: &Rc<Self>) {
+        let (family, size) = {
+            let wb = self.state.borrow();
+            self.editor.update_font(&wb);
+            (
+                wb.settings.terminal.font_family.clone(),
+                wb.terminal_font_size(),
+            )
+        };
+        self.terminal.set_font(&family, size);
+        self.editor.canvas.queue_draw();
+        if self.editor.split_box.is_visible() {
+            self.editor.split_canvas.queue_draw();
+        }
+    }
+
+    /// Increase / Decrease Font Size: `steps` pixels larger, or smaller when negative.
+    pub fn zoom_font(self: &Rc<Self>, steps: i32) {
+        self.state.borrow_mut().zoom_font(steps);
+        self.apply_text_settings();
+        self.refresh_status();
+    }
+
+    /// Ctrl+mouse wheel over the editor or the terminal: wheel up makes the text larger.
+    pub fn zoom_font_by_wheel(self: &Rc<Self>, notches: f64) {
+        let acc = self.font_zoom_wheel.get() - notches;
+        let steps = acc.trunc();
+        self.font_zoom_wheel.set(acc - steps);
+        if steps != 0.0 {
+            self.zoom_font(steps as i32);
+        }
+    }
+
     pub fn set_editor_split(self: &Rc<Self>, orient: SplitOrientation) {
         let initial_scroll = {
             let mut wb = self.state.borrow_mut();
@@ -3955,6 +4018,13 @@ impl App {
             "glcode.splitHorizontal" => self.set_editor_split(SplitOrientation::Horizontal),
             "glcode.unsplit" => self.set_editor_split(SplitOrientation::Single),
             "glcode.toggleMinimap" => self.toggle_minimap(),
+            "glcode.increaseFontSize" => self.zoom_font(1),
+            "glcode.decreaseFontSize" => self.zoom_font(-1),
+            "glcode.resetFontSize" => {
+                self.state.borrow_mut().reset_font_zoom();
+                self.apply_text_settings();
+                self.refresh_status();
+            }
             "glcode.closeTab" => {
                 let idx = self.state.borrow().active_tab;
                 self.close_tab(idx);
@@ -3970,6 +4040,7 @@ impl App {
             "glcode.saveAll" => self.save_all(),
             "glcode.reloadFromDisk" | "glcode.synchronize" => self.synchronize_from_disk(),
             "glcode.openKeymap" => keymap_dialog::show_keymap_dialog(self),
+            "glcode.openSettings" => settings_dialog::show_settings_dialog(self),
             "glcode.openPlugins" => plugins_dialog::show_plugins_dialog(self, None),
             "glcode.markdown.modeWysiwyg" => self.set_markdown_mode(MarkdownViewMode::Wysiwyg),
             "glcode.markdown.modeLive" => self.set_markdown_mode(MarkdownViewMode::LiveSplit),
@@ -4377,6 +4448,7 @@ impl App {
 
     fn trust_project(self: &Rc<Self>) {
         self.state.borrow_mut().trust_current_project();
+        self.apply_text_settings();
         self.refresh_header();
         self.refresh_status();
     }
@@ -4477,8 +4549,9 @@ impl App {
         let _ = self.run_proc.stop();
         let cur_l10n = self.state.borrow().l10n.clone();
         match loading::load_workspace_with_splash(&dir, &cur_l10n, Some(&self.window)) {
-            Ok(new_wb) => {
+            Ok(mut new_wb) => {
                 self.state.borrow().save_workspace_layout();
+                new_wb.font_zoom = self.state.borrow().font_zoom;
                 let root = new_wb.workspace_root.clone();
                 let scan_cfg = new_wb.scan_config();
                 let seed = new_wb.seeded_watcher();
@@ -4488,7 +4561,7 @@ impl App {
                 self.editor.split_box.hide();
                 self.panels.reset_tree_state();
                 apply_theme_css(&self.css, &self.state.borrow().theme);
-                self.editor.update_font(&self.state.borrow());
+                self.apply_text_settings();
                 self.terminal.reset_for_workspace(self, &root);
                 self.panels.agents_panel.refresh_harnesses_strip(self);
                 self.panels.integrations_panel.reload_for_workspace(self);
@@ -4767,6 +4840,15 @@ fn connect_chrome(app: &Rc<App>) {
                 pop.popdown();
             }
             keymap_dialog::show_keymap_dialog(&app);
+        });
+    }
+    {
+        let app = Rc::clone(app);
+        c.text_settings_btn.connect_clicked(move |_| {
+            if let Some(pop) = app.chrome.settings_btn.popover() {
+                pop.popdown();
+            }
+            settings_dialog::show_settings_dialog(&app);
         });
     }
     {
@@ -5146,6 +5228,7 @@ fn handle_global_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
                     | "glcode.actionPalette"
                     | "glcode.findInFiles"
                     | "glcode.openKeymap"
+                    | "glcode.openSettings"
                     | "glcode.openPlugins"
                     | "glcode.markdown.modeWysiwyg"
                     | "glcode.markdown.modeLive"
@@ -5197,6 +5280,9 @@ fn handle_global_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
                 | "glcode.splitHorizontal"
                 | "glcode.unsplit"
                 | "glcode.toggleMinimap"
+                | "glcode.increaseFontSize"
+                | "glcode.decreaseFontSize"
+                | "glcode.resetFontSize"
                 | "glcode.buildProject"
                 | "glcode.stopRun"
                 | "glcode.editRunConfigurations"
@@ -5217,6 +5303,7 @@ fn handle_global_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
                 | "glcode.toggleBookmarkMnemonic"
                 | "glcode.showBookmarks"
                 | "glcode.openKeymap"
+                | "glcode.openSettings"
                 | "glcode.openPlugins"
                 | "glcode.markdown.modeWysiwyg"
                 | "glcode.markdown.modeLive"

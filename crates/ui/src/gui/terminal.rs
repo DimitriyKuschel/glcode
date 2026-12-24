@@ -114,7 +114,7 @@ const PAD_X: f64 = 10.0;
 const PAD_Y: f64 = 6.0;
 
 impl TerminalView {
-    pub fn new(cwd: &Path, font_family: &str, font_size: f32, default_label: &str) -> Self {
+    pub fn new(cwd: &Path, font_family: &str, font_size_px: f32, default_label: &str) -> Self {
         // ---- Terminal tab bar ----
         let tab_strip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         let tab_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -183,17 +183,6 @@ impl TerminalView {
         root.pack_start(&bar, false, false, 0);
         root.pack_start(&canvas, true, true, 0);
 
-        let mut desc = pango::FontDescription::new();
-        desc.set_family(&format!(
-            "{font_family}, JetBrains Mono, DejaVu Sans Mono, monospace"
-        ));
-        let size = if font_size > 4.0 {
-            font_size as f64
-        } else {
-            12.5
-        };
-        desc.set_absolute_size(size * pango::SCALE as f64);
-
         let view = Self {
             root,
             canvas,
@@ -209,7 +198,7 @@ impl TerminalView {
             next_group_seq: Cell::new(1),
             active_id: Cell::new(0),
             next_id: Cell::new(1),
-            font: RefCell::new(desc),
+            font: RefCell::new(terminal_font(font_family, font_size_px)),
             cell: Cell::new((7.5, 17.0)),
             tabs_signature: RefCell::new(String::new()),
             pointer_cursor: Cell::new(""),
@@ -221,6 +210,14 @@ impl TerminalView {
 
     pub fn has_focus(&self) -> bool {
         self.canvas.has_focus()
+    }
+
+    /// Switches all terminal tabs to another font; the next draw resizes the active session to
+    /// the new cell size, and another tab is resized when it is opened.
+    pub fn set_font(&self, family: &str, size_px: f32) {
+        *self.font.borrow_mut() = terminal_font(family, size_px);
+        self.measure();
+        self.canvas.queue_draw();
     }
 
     pub fn focus(&self) {
@@ -2073,6 +2070,15 @@ fn ansi_palette(theme: &Theme) -> [Rgb; 16] {
     out
 }
 
+fn terminal_font(family: &str, size_px: f32) -> pango::FontDescription {
+    let mut desc = pango::FontDescription::new();
+    desc.set_family(&format!(
+        "{family}, JetBrains Mono, DejaVu Sans Mono, monospace"
+    ));
+    desc.set_absolute_size(size_px as f64 * pango::SCALE as f64);
+    desc
+}
+
 fn gdk_mods(state: gdk::ModifierType) -> KeyModifiers {
     KeyModifiers {
         shift: state.contains(gdk::ModifierType::SHIFT_MASK),
@@ -2570,6 +2576,10 @@ pub(crate) fn connect(app: &Rc<App>) {
             let (px, py) = ev.position();
             let (col, row) = t.cell_at(px, py);
             let mods = gdk_mods(ev.state());
+            if mods.ctrl {
+                app.zoom_font_by_wheel(dy);
+                return glib::Propagation::Stop;
+            }
 
             let (tracking, alt_screen) = t
                 .with_active_tab(|tab| {

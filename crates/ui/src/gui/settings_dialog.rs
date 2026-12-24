@@ -1,0 +1,406 @@
+//! Settings dialog for text in the editor and the terminal: font, size, line height and
+//! indentation. A change applies to the open editors and terminals at once and is saved to the
+//! user's `settings.toml`. An option that the project's `.glcode/settings.toml` sets is shown
+//! read-only, with a note: the project's value wins over the user's.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use glcode_core::settings::{EditorSettings, Settings, TerminalSettings};
+use gtk::prelude::*;
+
+use super::editor::{editor_font, measure_font, set_tab_stops};
+use super::style::{add_class, Rgb};
+use super::App;
+use crate::workbench::{zoomed_font_size, FONT_SIZE_MAX, FONT_SIZE_MIN};
+
+const PREVIEW_TEXT: &str = "func greet(name string) string {
+\tif name == \"\" {
+\t\treturn \"Hello, world\" // 0O lI1 => != <= {}
+\t}
+\treturn \"Hello, \" + name
+}";
+
+/// Opens the Settings dialog (gear menu → Settings…, `Ctrl+Alt+S`).
+pub(crate) fn show_settings_dialog(app: &Rc<App>) {
+    let (s, project_keys) = {
+        let wb = app.state.borrow();
+        (wb.settings.clone(), wb.project_setting_keys())
+    };
+    let dialog = gtk::Dialog::with_buttons(
+        Some(&app.t("settings-title")),
+        Some(&app.window),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        &[(&app.t("ui-close"), gtk::ResponseType::Close)],
+    );
+    dialog.set_default_size(620, -1);
+    add_class(&dialog, "glc-popup");
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(10);
+    content.set_margin_bottom(8);
+
+    let mut form = Form {
+        grid: gtk::Grid::new(),
+        rows: 0,
+        project_keys,
+        note: app.t("settings-project-value"),
+        note_hint: app.t("settings-project-value-hint"),
+    };
+    form.grid.set_row_spacing(6);
+    form.grid.set_column_spacing(12);
+
+    let ctx = dialog.pango_context();
+    let mono_fonts = font_families(&ctx, true);
+    let all_fonts = font_families(&ctx, false);
+
+    // Editor font
+    form.section(&app.t("settings-editor-font"));
+    let editor_family = font_combo(&mono_fonts, &s.editor.font_family);
+    form.row(
+        "editor.font_family",
+        &app.t("settings-font"),
+        &editor_family,
+    );
+    let all_fonts_check = gtk::CheckButton::with_label(&app.t("settings-all-fonts"));
+    form.row("", "", &all_fonts_check);
+    let editor_size = spin(
+        FONT_SIZE_MIN,
+        FONT_SIZE_MAX,
+        0.5,
+        1,
+        zoomed_font_size(s.editor.font_size, EditorSettings::default().font_size, 0.0),
+    );
+    form.row("editor.font_size", &app.t("settings-size"), &editor_size);
+    let line_height = spin(1.0, 3.0, 0.05, 2, s.editor.line_height);
+    form.row(
+        "editor.line_height",
+        &app.t("settings-line-height"),
+        &line_height,
+    );
+    let preview = gtk::DrawingArea::new();
+    preview.set_size_request(-1, 150);
+    let preview_frame = gtk::Frame::new(None);
+    preview_frame.add(&preview);
+    form.grid.attach(&preview_frame, 0, form.rows, 3, 1);
+    form.rows += 1;
+
+    // Terminal font
+    form.section(&app.t("settings-terminal-font"));
+    let terminal_family = font_combo(&mono_fonts, &s.terminal.font_family);
+    form.row(
+        "terminal.font_family",
+        &app.t("settings-font"),
+        &terminal_family,
+    );
+    let terminal_size = spin(
+        FONT_SIZE_MIN,
+        FONT_SIZE_MAX,
+        0.5,
+        1,
+        zoomed_font_size(
+            s.terminal.font_size,
+            TerminalSettings::default().font_size,
+            0.0,
+        ),
+    );
+    form.row(
+        "terminal.font_size",
+        &app.t("settings-size"),
+        &terminal_size,
+    );
+
+    // Indentation
+    form.section(&app.t("settings-indentation"));
+    let tab_size = spin(1.0, 16.0, 1.0, 0, s.editor.tab_size as f32);
+    form.row("editor.tab_size", &app.t("settings-tab-size"), &tab_size);
+    let insert_spaces = gtk::CheckButton::with_label(&app.t("settings-insert-spaces"));
+    insert_spaces.set_active(s.editor.insert_spaces);
+    form.row("editor.insert_spaces", "", &insert_spaces);
+
+    content.pack_start(&form.grid, false, false, 0);
+    let reset = gtk::Button::with_label(&app.t("settings-reset"));
+    add_class(&reset, "glc-outline");
+    reset.set_halign(gtk::Align::Start);
+    reset.set_margin_top(6);
+    content.pack_start(&reset, false, false, 0);
+
+    {
+        let app = Rc::clone(app);
+        let size = editor_size.clone();
+        preview.connect_draw(move |w, cr| {
+            draw_preview(&app, w, cr, size.value());
+            glib::Propagation::Stop
+        });
+    }
+
+    let writer = Writer {
+        app: Rc::clone(app),
+        preview: preview.clone(),
+    };
+    {
+        let ed = writer.clone();
+        on_font_change(&editor_family, move |family| {
+            ed.change(|s| &mut s.editor.font_family, family)
+        });
+    }
+    {
+        let ed = writer.clone();
+        on_font_change(&terminal_family, move |family| {
+            ed.change(|s| &mut s.terminal.font_family, family)
+        });
+    }
+    {
+        let ed = writer.clone();
+        editor_size.connect_value_changed(move |sb| {
+            ed.end_zoom();
+            ed.change(|s| &mut s.editor.font_size, sb.value() as f32)
+        });
+    }
+    {
+        let ed = writer.clone();
+        line_height.connect_value_changed(move |sb| {
+            ed.change(|s| &mut s.editor.line_height, sb.value() as f32)
+        });
+    }
+    {
+        let ed = writer.clone();
+        terminal_size.connect_value_changed(move |sb| {
+            ed.end_zoom();
+            ed.change(|s| &mut s.terminal.font_size, sb.value() as f32)
+        });
+    }
+    {
+        let ed = writer.clone();
+        tab_size.connect_value_changed(move |sb| {
+            ed.change(|s| &mut s.editor.tab_size, sb.value() as usize)
+        });
+    }
+    {
+        let ed = writer.clone();
+        insert_spaces.connect_toggled(move |chk| {
+            ed.change(|s| &mut s.editor.insert_spaces, chk.is_active())
+        });
+    }
+    {
+        let combos = [editor_family.clone(), terminal_family.clone()];
+        all_fonts_check.connect_toggled(move |chk| {
+            let fonts = if chk.is_active() {
+                &all_fonts
+            } else {
+                &mono_fonts
+            };
+            for combo in &combos {
+                // Refilling the list leaves the typed or chosen family in the entry as it is.
+                combo.remove_all();
+                for family in fonts {
+                    combo.append_text(family);
+                }
+            }
+        });
+    }
+    reset.connect_clicked(move |_| {
+        writer.end_zoom();
+        // Each control saves its own default; options set by the project stay read-only.
+        let (e, t) = (EditorSettings::default(), TerminalSettings::default());
+        let set_family = |combo: &gtk::ComboBoxText, family: &str| {
+            if let Some(entry) = combo_entry(combo).filter(|_| combo.is_sensitive()) {
+                entry.set_text(family);
+            }
+        };
+        set_family(&editor_family, &e.font_family);
+        set_family(&terminal_family, &t.font_family);
+        for (spin, value) in [
+            (&editor_size, e.font_size),
+            (&line_height, e.line_height),
+            (&terminal_size, t.font_size),
+            (&tab_size, e.tab_size as f32),
+        ] {
+            if spin.is_sensitive() {
+                spin.set_value(decimal(value));
+            }
+        }
+        if insert_spaces.is_sensitive() {
+            insert_spaces.set_active(e.insert_spaces);
+        }
+    });
+
+    dialog.show_all();
+    let _ = dialog.run();
+    dialog.hide();
+    unsafe {
+        dialog.destroy();
+    }
+}
+
+/// Saves the changes the dialog's controls make and shows them in the editors and terminals.
+#[derive(Clone)]
+struct Writer {
+    app: Rc<App>,
+    preview: gtk::DrawingArea,
+}
+
+impl Writer {
+    /// A font size set in the dialog is the size to see, so the Ctrl+wheel zoom ends.
+    fn end_zoom(&self) {
+        {
+            let mut wb = self.app.state.borrow_mut();
+            if std::mem::take(&mut wb.font_zoom) == 0.0 {
+                return;
+            }
+            // "Font size: …" from the zoom no longer holds.
+            wb.status_message.clear();
+        }
+        self.app.apply_text_settings();
+        self.app.refresh_status();
+    }
+
+    /// Sets the option that `field` points to, unless it already has `value`.
+    fn change<T: Clone + PartialEq>(&self, field: fn(&mut Settings) -> &mut T, value: T) {
+        let result = {
+            let mut wb = self.app.state.borrow_mut();
+            if *field(&mut wb.settings) == value {
+                return;
+            }
+            wb.edit_user_settings(|s| *field(s) = value.clone())
+        };
+        if let Err(err) = result {
+            let mut wb = self.app.state.borrow_mut();
+            wb.status_message = wb
+                .l10n
+                .t_args("settings-save-failed", &[("error", &err.to_string())]);
+        }
+        self.app.apply_text_settings();
+        self.app.refresh_status();
+        self.preview.queue_draw();
+    }
+}
+
+/// The dialog's rows: a label, a control and, for an option the project sets, a note.
+struct Form {
+    grid: gtk::Grid,
+    rows: i32,
+    project_keys: BTreeSet<String>,
+    note: String,
+    note_hint: String,
+}
+
+impl Form {
+    fn section(&mut self, title: &str) {
+        let label = gtk::Label::new(Some(&title.to_uppercase()));
+        add_class(&label, "glc-section-title");
+        label.set_halign(gtk::Align::Start);
+        if self.rows > 0 {
+            label.set_margin_top(10);
+        }
+        self.grid.attach(&label, 0, self.rows, 3, 1);
+        self.rows += 1;
+    }
+
+    /// Adds `control` for the option `key` (dotted, as in `settings.toml`).
+    fn row(&mut self, key: &str, label: &str, control: &impl IsA<gtk::Widget>) {
+        let caption = gtk::Label::new(Some(label));
+        caption.set_halign(gtk::Align::Start);
+        self.grid.attach(&caption, 0, self.rows, 1, 1);
+        if self.project_keys.contains(key) {
+            control.set_sensitive(false);
+            self.grid.attach(control, 1, self.rows, 1, 1);
+            let note = gtk::Label::new(Some(&self.note));
+            add_class(&note, "glc-muted");
+            note.set_tooltip_text(Some(&self.note_hint));
+            self.grid.attach(&note, 2, self.rows, 1, 1);
+        } else {
+            self.grid.attach(control, 1, self.rows, 2, 1);
+        }
+        self.rows += 1;
+    }
+}
+
+/// Installed font families, sorted by name; only monospace ones when `monospace` is set.
+fn font_families(ctx: &pango::Context, monospace: bool) -> Vec<String> {
+    let mut names: Vec<String> = ctx
+        .list_families()
+        .iter()
+        .filter(|f| !monospace || f.is_monospace())
+        .map(|f| f.name().to_string())
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names
+}
+
+/// A font family list whose entry also takes a list typed by hand, such as `Fira Code, monospace`.
+fn font_combo(families: &[String], current: &str) -> gtk::ComboBoxText {
+    let combo = gtk::ComboBoxText::with_entry();
+    combo.set_hexpand(true);
+    for family in families {
+        combo.append_text(family);
+    }
+    if let Some(entry) = combo_entry(&combo) {
+        entry.set_text(current);
+    }
+    combo
+}
+
+fn combo_entry(combo: &gtk::ComboBoxText) -> Option<gtk::Entry> {
+    combo.child()?.downcast().ok()
+}
+
+/// Calls `apply` with the family chosen from the list or typed; an empty entry changes nothing.
+fn on_font_change(combo: &gtk::ComboBoxText, apply: impl Fn(String) + 'static) {
+    combo.connect_changed(move |combo| {
+        let family = combo_entry(combo)
+            .map(|e| e.text().trim().to_string())
+            .unwrap_or_default();
+        if !family.is_empty() {
+            apply(family);
+        }
+    });
+}
+
+/// `value` as the decimal that `settings.toml` holds: `1.45`, not `1.4500000476837158`. A spin
+/// button started from the latter steps (with the wheel) to `1.4000000476837158`, saved as
+/// `1.4000001`.
+fn decimal(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or(f64::from(value))
+}
+
+fn spin(min: f32, max: f32, step: f64, digits: u32, value: f32) -> gtk::SpinButton {
+    let spin = gtk::SpinButton::with_range(min as f64, max as f64, step);
+    spin.set_digits(digits);
+    spin.set_value(decimal(value));
+    spin.set_halign(gtk::Align::Start);
+    spin
+}
+
+/// Sample code in the editor's font, line height, tab size and colors, at the dialog's size
+/// (without the Ctrl+wheel zoom).
+fn draw_preview(app: &App, area: &gtk::DrawingArea, cr: &cairo::Context, size_px: f64) {
+    let wb = app.state.borrow();
+    let es = &wb.settings.editor;
+    Rgb::hex(&wb.theme.ui.editor_bg).set(cr);
+    let _ = cr.paint();
+    let ctx = area.pango_context();
+    let desc = editor_font(&es.font_family, size_px);
+    let m = measure_font(&ctx, &desc, es.line_height);
+    let sc = area.style_context();
+    let (r, g, b) = Rgb::hex(&wb.theme.ui.text_primary).to_pango();
+    let attrs = pango::AttrList::new();
+    attrs.insert(pango::AttrColor::new_foreground(r, g, b));
+    for (i, line) in PREVIEW_TEXT.lines().enumerate() {
+        let layout = pango::Layout::new(&ctx);
+        layout.set_font_description(Some(&desc));
+        layout.set_attributes(Some(&attrs));
+        set_tab_stops(&layout, m.char_w, es.tab_size);
+        layout.set_text(line);
+        gtk::render_layout(
+            &sc,
+            cr,
+            12.0,
+            8.0 + i as f64 * m.line_h + m.text_dy,
+            &layout,
+        );
+    }
+}

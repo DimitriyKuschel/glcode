@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- A Settings dialog for text in the editor and the terminal: font family, size, line height, tab size and spaces or tabs. Open it from the gear menu, with `Ctrl+Alt+S` in the JetBrains keymap or with `Ctrl+,` in the VS Code one. The font lists show installed monospace fonts and, with a checkbox, all fonts; you can also type a list like `Fira Code, monospace`. A sample shows the editor font as you change it. Open editors and terminals take a change at once, without a restart, and GLCode saves it to your `settings.toml`. An option that the project's `.glcode/settings.toml` sets is read-only in the dialog and marked "Set by the project". **Reset to Defaults** resets the other options ([#61](https://github.com/DimitriyKuschel/glcode/issues/61)).
+- Font zoom: `Ctrl` + mouse wheel over the editor or the terminal, or **Increase Font Size** (`Alt+Shift+.`) and **Decrease Font Size** (`Alt+Shift+,`), makes the text in all editors and terminals larger or smaller. **Reset Font Size**, which has no shortcut until you bind one, returns to the sizes from the settings. GLCode does not save the zoom ([#61](https://github.com/DimitriyKuschel/glcode/issues/61)).
+
 ### Fixed
+- GLCode wrote decimal settings such as the line height to `settings.toml` with float noise (`line_height = 1.4500000476837158`); it now writes `1.45`.
+- Trusting a project applied its `.glcode/settings.toml` font and line height only after a restart; the editor and the terminal now pick them up at once. Opening another project in the same window now also applies its terminal font.
 - The documentation popup that opens when the mouse rests on a symbol stayed on screen after the mouse left the editor, also over the terminal, where clicks, typing and `Esc` did not close it. It now closes when the mouse leaves both the editor and the popup, or when another panel gets the focus. It stays open while the mouse is over it, so its text can still be selected and copied ([#62](https://github.com/DimitriyKuschel/glcode/issues/62)).
 - Rename, Find Usages, hover and Go to Definition asked the language server about the wrong place when an emoji or another character outside the BMP stood before the caret in the line: they sent the character column, while LSP counts UTF-16 code units. Rename then changed the symbol to the left, and hover and Go to Definition showed it instead of the one at the caret. They now convert the column like completion and the other requests do ([#59](https://github.com/DimitriyKuschel/glcode/issues/59)).
 

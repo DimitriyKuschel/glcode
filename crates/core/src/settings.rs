@@ -1,7 +1,7 @@
 //! Hierarchical settings (`settings.toml` user + `.glcode/settings.toml` project),
 //! searchable schema metadata, JSON Schema export, and Settings Sync bundles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -27,6 +27,7 @@ pub struct Settings {
     /// Preferred Markdown view mode ("wysiwyg" | "live" | "preview" | "source").
     #[serde(default = "default_markdown_view_mode")]
     pub markdown_view_mode: String,
+    #[serde(serialize_with = "shortest_f32")]
     pub ui_scale: f32,
     pub ui_density: String, // "compact" | "normal"
     pub ui_font: String,
@@ -43,7 +44,9 @@ pub struct Settings {
 #[serde(default)]
 pub struct EditorSettings {
     pub font_family: String,
+    #[serde(serialize_with = "shortest_f32")]
     pub font_size: f32,
+    #[serde(serialize_with = "shortest_f32")]
     pub line_height: f32,
     pub font_ligatures: bool,
     pub tab_size: usize,
@@ -62,6 +65,7 @@ pub struct EditorSettings {
 #[serde(default)]
 pub struct TerminalSettings {
     pub font_family: String,
+    #[serde(serialize_with = "shortest_f32")]
     pub font_size: f32,
     pub default_shell: Option<String>,
     pub scrollback_lines: usize,
@@ -251,6 +255,25 @@ impl Settings {
         merged
     }
 
+    /// Keys that the project's `.glcode/settings.toml` sets, dotted like `editor.font_size`.
+    /// Empty when the file is missing or [`Self::load_layered`] skips it as invalid.
+    pub fn project_keys(project_root: &Path) -> BTreeSet<String> {
+        fn collect(prefix: &str, value: &serde_json::Value, keys: &mut BTreeSet<String>) {
+            if let serde_json::Value::Object(map) = value {
+                for (k, v) in map {
+                    collect(&format!("{prefix}{k}."), v, keys);
+                }
+            } else if let Some(key) = prefix.strip_suffix('.') {
+                keys.insert(key.to_string());
+            }
+        }
+        let mut keys = BTreeSet::new();
+        if let Some(layer) = read_toml_layer(&project_root.join(".glcode/settings.toml")) {
+            collect("", &layer, &mut keys);
+        }
+        keys
+    }
+
     pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
         toml::to_string_pretty(self)
     }
@@ -264,6 +287,13 @@ impl Settings {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         glcode_common::atomic_write(path, body.as_bytes())
     }
+}
+
+/// TOML has 64-bit floats only, so an `f32` like `1.55` would be written as
+/// `1.5499999523162842`. Writes the shortest decimal that reads back as the same `f32`.
+fn shortest_f32<S: serde::Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    let decimal = value.to_string().parse().unwrap_or(f64::from(*value));
+    serializer.serialize_f64(decimal)
 }
 
 fn default_markdown_view_mode() -> String {
@@ -522,6 +552,19 @@ mod tests {
         assert!(!search_settings("php").is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn writes_f32_settings_as_short_decimals() {
+        let mut s = Settings::default();
+        s.editor.line_height = 1.55;
+        s.terminal.font_size = 13.3;
+        let toml = s.to_toml_string().unwrap();
+        assert!(toml.contains("line_height = 1.55\n"), "{toml}");
+        assert!(toml.contains("font_size = 13.3\n"), "{toml}");
+        assert!(toml.contains("ui_scale = 1.0\n"), "{toml}");
+        let back: Settings = toml::from_str(&toml).unwrap();
+        assert_eq!(back, s);
+    }
 }
 
 #[cfg(test)]
@@ -557,6 +600,31 @@ mod layering_tests {
         .unwrap();
         let s = Settings::load_layered(Some(&user), Some(&dir.join("proj")));
         assert_eq!(s.locale, "ru");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_keys_lists_what_the_project_layer_sets() {
+        let dir = std::env::temp_dir().join(format!("glcode-project-keys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".glcode")).unwrap();
+        assert!(Settings::project_keys(&dir).is_empty());
+
+        fs::write(
+            dir.join(".glcode/settings.toml"),
+            "theme = \"nordic-dusk\"\n[editor]\nfont_size = 15.0\n[terminal]\n[indexer]\nexcluded_dirs = [\"out\"]\n",
+        )
+        .unwrap();
+        let keys: Vec<String> = Settings::project_keys(&dir).into_iter().collect();
+        assert_eq!(keys, ["editor.font_size", "indexer.excluded_dirs", "theme"]);
+
+        // A file that load_layered skips overrides nothing.
+        fs::write(
+            dir.join(".glcode/settings.toml"),
+            "[editor]\nfont_size = \"big\"\n",
+        )
+        .unwrap();
+        assert!(Settings::project_keys(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
