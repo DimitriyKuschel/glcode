@@ -5,6 +5,7 @@
 //! every control render as a white box with unreadable text. This stylesheet resets those
 //! properties explicitly and rebuilds every widget from GLCode's own clean-room theme tokens.
 
+use glcode_core::settings::Settings;
 use glcode_core::themes::{Theme, ThemeAppearance};
 use gtk::prelude::*;
 
@@ -91,15 +92,87 @@ pub(crate) fn file_type_color(name: &str) -> &'static str {
     }
 }
 
-/// Applies the theme stylesheet and the matching light/dark GTK variant (for dialogs we don't style).
-pub(crate) fn apply_theme_css(provider: &gtk::CssProvider, theme: &Theme) {
+/// Interface text size that the stylesheet's sizes are written for.
+const BASE_UI_FONT_PX: f64 = 13.0;
+pub(crate) const UI_FONT_SIZE_MIN: f32 = 8.0;
+pub(crate) const UI_FONT_SIZE_MAX: f32 = 32.0;
+
+/// Loads a stylesheet from [`theme_css`] and picks the light/dark GTK variant that matches the
+/// theme's `appearance` (for dialogs we don't style).
+pub(crate) fn load_theme_css(provider: &gtk::CssProvider, appearance: ThemeAppearance, css: &str) {
     if let Some(settings) = gtk::Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(theme.appearance != ThemeAppearance::Light);
+        settings.set_gtk_application_prefer_dark_theme(appearance != ThemeAppearance::Light);
     }
-    let _ = provider.load_from_data(build_css(theme).as_bytes());
+    let _ = provider.load_from_data(css.as_bytes());
 }
 
-fn build_css(theme: &Theme) -> String {
+/// The theme stylesheet in the interface font from `settings`. Every text size in it scales
+/// with `ui_font_size`; the editor and the terminal canvases have their own fonts.
+pub(crate) fn theme_css(theme: &Theme, settings: &Settings) -> String {
+    let css = build_css(theme, &css_font_family(&settings.ui_font));
+    scale_font_sizes(&css, f64::from(ui_font_size(settings)) / BASE_UI_FONT_PX)
+}
+
+/// `ui_font_size` within the range the Settings dialog offers; the default if it is no size.
+pub(crate) fn ui_font_size(settings: &Settings) -> f32 {
+    let size = settings.ui_font_size;
+    if size.is_finite() && size > 0.0 {
+        size.clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX)
+    } else {
+        BASE_UI_FONT_PX as f32
+    }
+}
+
+/// A family list from `settings.toml` (`Inter, Ubuntu, Sans`) as a CSS `font-family` value.
+/// Names are quoted, so a typed name cannot break the stylesheet, which GTK would then drop
+/// as a whole; `sans-serif` comes last for characters the listed fonts lack.
+fn css_font_family(list: &str) -> String {
+    const GENERIC: [&str; 5] = ["sans-serif", "serif", "monospace", "cursive", "fantasy"];
+    let mut families: Vec<String> = list
+        .split(',')
+        .map(|name| name.trim().replace(char::is_control, ""))
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            let lower = name.to_ascii_lowercase();
+            if GENERIC.contains(&lower.as_str()) {
+                lower
+            } else {
+                format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+            }
+        })
+        .collect();
+    if !families.iter().any(|f| f == "sans-serif") {
+        families.push("sans-serif".into());
+    }
+    families.join(", ")
+}
+
+/// Multiplies every `font-size: <n>px` in `css` by `factor`.
+fn scale_font_sizes(css: &str, factor: f64) -> String {
+    const KEY: &str = "font-size:";
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(at) = rest.find(KEY) {
+        let (head, tail) = rest.split_at(at + KEY.len());
+        out.push_str(head);
+        let value = tail.trim_start();
+        let digits = value
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(value.len());
+        rest = match value[..digits].parse::<f64>() {
+            Ok(px) if value[digits..].starts_with("px") => {
+                let scaled = (px * factor * 100.0).round() / 100.0;
+                out.push_str(&format!(" {scaled}"));
+                &value[digits..]
+            }
+            _ => tail,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+fn build_css(theme: &Theme, ui_family: &str) -> String {
     let u = &theme.ui;
     let fg = Rgb::hex(&u.text_primary);
     let panel = Rgb::hex(&u.panel_bg);
@@ -162,7 +235,7 @@ fn build_css(theme: &Theme) -> String {
 window, dialog, .background {{
     background-color: @glc_window;
     color: @glc_fg;
-    font-family: "Inter", "Ubuntu", "Cantarell", "Noto Sans", sans-serif;
+    font-family: {ui_family};
     font-size: 13px;
 }}
 label {{ color: inherit; }}
@@ -1285,5 +1358,65 @@ pub(crate) fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
         ctx.add_class(class);
     } else {
         ctx.remove_class(class);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glcode_core::themes::find_theme;
+
+    #[test]
+    fn interface_font_and_size_come_from_settings() {
+        let theme = find_theme("obsidian-slate");
+        let mut s = Settings::default();
+        let css = theme_css(&theme, &s);
+        assert!(
+            css.contains(
+                "font-family: \"Inter\", \"Ubuntu\", \"Sans\", sans-serif;\n    font-size: 13px;"
+            ),
+            "{css}"
+        );
+        assert!(css.contains(".glc-small { font-size: 11.5px; }"));
+
+        s.ui_font = "Fira Sans".into();
+        s.ui_font_size = 19.5;
+        let css = theme_css(&theme, &s);
+        assert!(css.contains("font-family: \"Fira Sans\", sans-serif;\n    font-size: 19.5px;"));
+        assert!(css.contains(".glc-small { font-size: 17.25px; }"));
+        assert!(!css.contains("font-size: 13px;"));
+
+        for (configured, used) in [(100.0, UI_FONT_SIZE_MAX), (2.0, UI_FONT_SIZE_MIN)] {
+            s.ui_font_size = configured;
+            assert_eq!(ui_font_size(&s), used);
+        }
+        for invalid in [0.0, -3.0, f32::NAN, f32::INFINITY] {
+            s.ui_font_size = invalid;
+            assert_eq!(ui_font_size(&s), 13.0);
+        }
+    }
+
+    #[test]
+    fn family_lists_are_quoted_for_css() {
+        assert_eq!(css_font_family(""), "sans-serif");
+        assert_eq!(
+            css_font_family(" Noto Sans ,, SERIF, sans-serif"),
+            "\"Noto Sans\", serif, sans-serif"
+        );
+        // A typed name cannot end the string or the rule.
+        assert_eq!(
+            css_font_family("My \"Font\"}\n; x\\"),
+            r#""My \"Font\"}; x\\", sans-serif"#
+        );
+    }
+
+    #[test]
+    fn scales_only_pixel_font_sizes() {
+        assert_eq!(
+            scale_font_sizes("a { font-size: 13px; } b { font-size:11.5px }", 2.0),
+            "a { font-size: 26px; } b { font-size: 23px }"
+        );
+        let other = "a { font-size: 1.2em; min-height: 13px; }";
+        assert_eq!(scale_font_sizes(other, 2.0), other);
     }
 }

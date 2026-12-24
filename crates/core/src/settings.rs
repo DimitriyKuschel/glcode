@@ -30,7 +30,11 @@ pub struct Settings {
     #[serde(serialize_with = "shortest_f32")]
     pub ui_scale: f32,
     pub ui_density: String, // "compact" | "normal"
+    /// Interface font families, such as `Inter, Ubuntu, Sans`.
     pub ui_font: String,
+    /// Interface text size in px. The theme's other text sizes scale with it.
+    #[serde(serialize_with = "shortest_f32")]
+    pub ui_font_size: f32,
     pub editor: EditorSettings,
     pub terminal: TerminalSettings,
     pub indexer: IndexerSettings,
@@ -111,6 +115,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             ui_density: "normal".into(),
             ui_font: "Inter, Ubuntu, Sans".into(),
+            ui_font_size: 13.0,
             editor: EditorSettings::default(),
             terminal: TerminalSettings::default(),
             indexer: IndexerSettings::default(),
@@ -356,6 +361,23 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             description: "Global UI zoom factor (0.75 - 2.0)".into(),
             value_type: "number".into(),
             default_value: "1.0".into(),
+        },
+        SettingDescriptor {
+            key: "ui_font".into(),
+            category: "Appearance".into(),
+            title: "Interface Font".into(),
+            description: "Font families for menus, panels and dialogs".into(),
+            value_type: "string".into(),
+            default_value: "Inter, Ubuntu, Sans".into(),
+        },
+        SettingDescriptor {
+            key: "ui_font_size".into(),
+            category: "Appearance".into(),
+            title: "Interface Font Size".into(),
+            description: "Interface text size in px (8 - 32); other interface text scales with it"
+                .into(),
+            value_type: "number".into(),
+            default_value: "13.0".into(),
         },
         SettingDescriptor {
             key: "editor.font_size".into(),
