@@ -1,18 +1,24 @@
-//! Settings dialog for text in the editor and the terminal: font, size, line height and
-//! indentation. A change applies to the open editors and terminals at once and is saved to the
-//! user's `settings.toml`. An option that the project's `.glcode/settings.toml` sets is shown
-//! read-only, with a note: the project's value wins over the user's.
+//! Settings dialog for text in the interface, the editor and the terminal: font, size, line
+//! height and indentation. A change applies to the window, the open editors and terminals at
+//! once and is saved to the user's `settings.toml`. An option that the project's
+//! `.glcode/settings.toml` sets is shown read-only, with a note: the project's value wins over
+//! the user's.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Duration;
 
 use glcode_core::settings::{EditorSettings, Settings, TerminalSettings};
 use gtk::prelude::*;
 
 use super::editor::{editor_font, measure_font, set_tab_stops};
-use super::style::{add_class, Rgb};
+use super::style::{add_class, ui_font_size, Rgb, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN};
 use super::App;
 use crate::workbench::{zoomed_font_size, FONT_SIZE_MAX, FONT_SIZE_MIN};
+
+/// How long the interface font must stay unchanged before the window is restyled with it.
+const RESTYLE_DELAY: Duration = Duration::from_millis(400);
 
 const PREVIEW_TEXT: &str = "func greet(name string) string {
 \tif name == \"\" {
@@ -55,6 +61,13 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     let ctx = dialog.pango_context();
     let mono_fonts = font_families(&ctx, true);
     let all_fonts = font_families(&ctx, false);
+
+    // Interface
+    form.section(&app.t("settings-interface"));
+    let ui_family = font_combo(&all_fonts, &s.ui_font);
+    form.row("ui_font", &app.t("settings-font"), &ui_family);
+    let ui_size = spin(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX, 0.5, 1, ui_font_size(&s));
+    form.row("ui_font_size", &app.t("settings-size"), &ui_size);
 
     // Editor font
     form.section(&app.t("settings-editor-font"));
@@ -139,7 +152,22 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     let writer = Writer {
         app: Rc::clone(app),
         preview: preview.clone(),
+        restyle_gen: Rc::new(Cell::new(0)),
     };
+    {
+        let ed = writer.clone();
+        on_font_change(&ui_family, move |family| {
+            ed.change(|s| &mut s.ui_font, family);
+            ed.restyle_soon();
+        });
+    }
+    {
+        let ed = writer.clone();
+        ui_size.connect_value_changed(move |sb| {
+            ed.change(|s| &mut s.ui_font_size, sb.value() as f32);
+            ed.restyle_soon();
+        });
+    }
     {
         let ed = writer.clone();
         on_font_change(&editor_family, move |family| {
@@ -204,15 +232,21 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     reset.connect_clicked(move |_| {
         writer.end_zoom();
         // Each control saves its own default; options set by the project stay read-only.
-        let (e, t) = (EditorSettings::default(), TerminalSettings::default());
+        let (d, e, t) = (
+            Settings::default(),
+            EditorSettings::default(),
+            TerminalSettings::default(),
+        );
         let set_family = |combo: &gtk::ComboBoxText, family: &str| {
             if let Some(entry) = combo_entry(combo).filter(|_| combo.is_sensitive()) {
                 entry.set_text(family);
             }
         };
+        set_family(&ui_family, &d.ui_font);
         set_family(&editor_family, &e.font_family);
         set_family(&terminal_family, &t.font_family);
         for (spin, value) in [
+            (&ui_size, d.ui_font_size),
             (&editor_size, e.font_size),
             (&line_height, e.line_height),
             (&terminal_size, t.font_size),
@@ -240,9 +274,26 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
 struct Writer {
     app: Rc<App>,
     preview: gtk::DrawingArea,
+    /// Bumped by every interface font change; only the last one restyles the window.
+    restyle_gen: Rc<Cell<u64>>,
 }
 
 impl Writer {
+    /// Restyles the window with the interface font once it has stopped changing for
+    /// [`RESTYLE_DELAY`]. A restyle reloads the whole stylesheet, which takes tens of ms, and a
+    /// larger font moves this dialog's controls: restyling on every click of "+" would move the
+    /// button away from the pointer while it is being clicked.
+    fn restyle_soon(&self) {
+        let gen = self.restyle_gen.get().wrapping_add(1);
+        self.restyle_gen.set(gen);
+        let (app, restyle_gen) = (Rc::clone(&self.app), Rc::clone(&self.restyle_gen));
+        glib::timeout_add_local_once(RESTYLE_DELAY, move || {
+            if restyle_gen.get() == gen {
+                app.apply_css();
+            }
+        });
+    }
+
     /// A font size set in the dialog is the size to see, so the Ctrl+wheel zoom ends.
     fn end_zoom(&self) {
         {

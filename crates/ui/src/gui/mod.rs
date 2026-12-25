@@ -70,7 +70,7 @@ use glcode_core::l10n::{Locale, Localizer};
 use glcode_core::security::{current_process_memory, format_duration_ms, format_memory_kb};
 use glcode_core::settings::Settings;
 use glcode_core::state::ProjectTrustState;
-use glcode_core::themes::{builtin_themes, find_theme, Theme};
+use glcode_core::themes::{builtin_themes, find_theme};
 use glcode_editor::MarkdownViewMode;
 use glcode_index::refactor::RefactorActionId;
 use glcode_index::scanner::ScanConfig;
@@ -84,7 +84,7 @@ use crate::workbench::WorkbenchState;
 
 pub use assets::svg_icons_supported;
 use assets::{icon_image, set_icon};
-use style::{add_class, apply_theme_css, file_type_color, set_class, Rgb};
+use style::{add_class, file_type_color, load_theme_css, set_class, theme_css, Rgb};
 
 // ----------------------------------------------------------------------------------------
 // Public entry points
@@ -117,7 +117,8 @@ pub fn launch_welcome_or_ide(initial_dir: Option<&Path>) -> Result<(), String> {
     let base_settings = Settings::load_layered(user_settings.as_deref(), initial_dir);
     let theme = find_theme(&base_settings.theme);
     startup::mark("settings + theme lookup");
-    apply_theme_css(&css_provider, &theme);
+    let applied_css = theme_css(&theme, &base_settings);
+    load_theme_css(&css_provider, theme.appearance, &applied_css);
     if let Some(screen) = gdk::Screen::default() {
         gtk::StyleContext::add_provider_for_screen(
             &screen,
@@ -136,7 +137,7 @@ pub fn launch_welcome_or_ide(initial_dir: Option<&Path>) -> Result<(), String> {
         },
     };
 
-    run_ide_window(pending, css_provider, &theme, &l10n)
+    run_ide_window(pending, css_provider, applied_css, &l10n)
 }
 
 /// Builds and measures an unshown window with a header bar and window buttons, so the icon
@@ -710,6 +711,8 @@ impl Drop for FsWatchWorker {
 pub(crate) struct App {
     pub state: RefCell<WorkbenchState>,
     css: gtk::CssProvider,
+    /// The stylesheet `css` holds, from [`theme_css`].
+    css_text: RefCell<String>,
     window: gtk::Window,
     chrome: Chrome,
     pub panels: panels::Panels,
@@ -772,7 +775,7 @@ fn icon_label_box(
 fn run_ide_window(
     pending: loading::PendingLoad,
     css: gtk::CssProvider,
-    applied_theme: &Theme,
+    applied_css: String,
     initial_l10n: &Localizer,
 ) -> Result<(), String> {
     // While the loader thread works, pay GTK's one-time costs (icon theme for the window
@@ -781,9 +784,11 @@ fn run_ide_window(
     startup::mark("gtk warm-up");
     let wb = loading::finish_loading(pending, initial_l10n, None)?;
     startup::mark("workspace loaded (main thread)");
-    // The project may override the theme; re-parsing an identical stylesheet costs ~40 ms.
-    if wb.theme != *applied_theme {
-        apply_theme_css(&css, &wb.theme);
+    // The project may override the theme or the interface font; re-parsing an identical
+    // stylesheet costs ~40 ms.
+    let css_text = theme_css(&wb.theme, &wb.settings);
+    if css_text != applied_css {
+        load_theme_css(&css, wb.theme.appearance, &css_text);
         startup::mark("theme css (workspace)");
     }
 
@@ -1654,6 +1659,7 @@ fn run_ide_window(
     let app = Rc::new(App {
         state: RefCell::new(wb),
         css,
+        css_text: RefCell::new(css_text),
         window: window.clone(),
         chrome,
         panels,
@@ -3610,6 +3616,19 @@ impl App {
         self.refresh_status();
     }
 
+    /// Reloads the stylesheet when the theme or the interface font changed.
+    pub fn apply_css(&self) {
+        // GTK restyles the widgets while it loads, so the state stays unborrowed meanwhile.
+        let (css, appearance) = {
+            let wb = self.state.borrow();
+            (theme_css(&wb.theme, &wb.settings), wb.theme.appearance)
+        };
+        if *self.css_text.borrow() != css {
+            load_theme_css(&self.css, appearance, &css);
+            *self.css_text.borrow_mut() = css;
+        }
+    }
+
     /// Redraws the editors and terminals with the font, line height and tab size from the
     /// settings and the font zoom.
     pub fn apply_text_settings(self: &Rc<Self>) {
@@ -4448,6 +4467,7 @@ impl App {
 
     fn trust_project(self: &Rc<Self>) {
         self.state.borrow_mut().trust_current_project();
+        self.apply_css();
         self.apply_text_settings();
         self.refresh_header();
         self.refresh_status();
@@ -4455,7 +4475,7 @@ impl App {
 
     fn switch_theme(self: &Rc<Self>, id: &str) {
         self.state.borrow_mut().switch_theme(id);
-        apply_theme_css(&self.css, &self.state.borrow().theme);
+        self.apply_css();
         self.apply_icons();
         self.refresh_all();
         self.terminal.canvas.queue_draw();
@@ -4560,7 +4580,7 @@ impl App {
                 self.start_deferred_verification();
                 self.editor.split_box.hide();
                 self.panels.reset_tree_state();
-                apply_theme_css(&self.css, &self.state.borrow().theme);
+                self.apply_css();
                 self.apply_text_settings();
                 self.terminal.reset_for_workspace(self, &root);
                 self.panels.agents_panel.refresh_harnesses_strip(self);
