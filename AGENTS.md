@@ -5,7 +5,7 @@ Purpose: **GLCode** is a clean-room, full-featured polyglot desktop IDE written 
 ## Cargo Workspace Structure (16 Crates)
 
 - `crates/common` (`glcode-common`) — Small shared helpers used instead of per-crate copies: crash-safe `atomic_write` / owner-only `write_private`, per-user config/data paths (`GLCODE_CONFIG_DIR` / `GLCODE_DATA_DIR` overrides), POSIX `shell_quote` and executable lookup, `.env` parsing, process-group termination, JS regex literal scanning. Depends only on `dirs` and `libc`.
-- `crates/core` (`glcode-core`) — Workspace core: project/monorepo/script/SDK detection, Restricted Mode / project trust and SQLite state, layered settings (`settings.toml` + Settings Sync), 8 original TOML themes + VS Code theme import, keymaps (`jetbrains`/`vscode`/`vim`/`emacs` + Double-Shift), Fluent localization (`en`/`ru`/`de`/`fr`/`uk`), run configurations (`.glcode/run/*.toml` + `.env`), secret masking & process supervisor, SARIF linters, HTTP client (`.http`), Flamegraph profiler + diff, GitLab MR/CI + suggestion apply, AI CLI harnesses (Claude Code, Codex CLI, Antigravity CLI) + MCP server, `.idea` importer.
+- `crates/core` (`glcode-core`) — Workspace core: project/monorepo/script/SDK detection, Restricted Mode / project trust and SQLite state, layered settings (`settings.toml` + Settings Sync), 8 original TOML themes + VS Code theme import, keymaps (`jetbrains`/`vscode`/`vim`/`emacs` + Double-Shift), Fluent localization (`en`/`ru`/`de`/`fr`/`uk`), run configurations (`.glcode/run/*.toml` + `.env`), secret masking & process supervisor, SARIF linters, HTTP client (`.http`), built-in static web server for Open In → Browser (`web_server`), Flamegraph profiler + diff, GitLab MR/CI + suggestion apply, AI CLI harnesses (Claude Code, Codex CLI, Antigravity CLI) + MCP server, `.idea` importer.
 - `crates/editor` (`glcode-editor`) — Rope buffer (line & UTF-16 LSP metrics), multi-cursors & rectangular selection, transactional undo/redo tree, crash-recovery WAL & 30-day local history, incremental syntax highlighting + semantic tokens, folding/structure/breadcrumbs/sticky scroll, postfix templates (Go, Rust, TS/JS, Python, PHP), Live Templates, Surround With, Emmet, language injections, Markdown WYSIWYG/Live Split/Preview studio, lazy viewer for large files (>10 MiB / 1 GiB) and hex viewer.
 - `crates/index` (`glcode-index`) — 3-layer incremental indexer (multi-language symbols, trigrams, project metadata + run markers + unified Endpoints panel for CodeIgniter 3/4, Swoole, Laravel/Symfony, Next/Nuxt/NestJS/SvelteKit, FastAPI/Django, Spring Boot, Go), binary cache `.glcode/index.bin`, Search Everywhere (CamelHump + Dumb Mode), Find/Replace in Files (regex + glob + preview), debounced watcher.
 - `crates/lsp` (`glcode-lsp`) — Multi-server LSP 3.17+ client (`gopls`, `rust-analyzer`, `typescript-language-server`, `basedpyright`+`ruff`, `phpactor`/`intelephense`, HTML/CSS/Tailwind, `jdtls`, `yaml-language-server`, `taplo`), test runners (`go test -json`, `cargo test`, `pytest`), and LCOV/Cobertura coverage parsers.
@@ -71,8 +71,8 @@ desktop GUI yet**. Do not describe them as shipped features:
 - **Large files:** files above the threshold open as a read-only preview of their first 2 MiB.
 
 Restricted Mode: until a project is trusted, its `.glcode/settings.toml` and saved data sources
-are not loaded and language servers, run configurations, `docker compose up`, AI agents/review
-and integrations do not run.
+are not loaded and language servers, run configurations, `docker compose up`, AI agents/review,
+integrations and the built-in web server do not run.
 
 ## Build & Verification Commands
 

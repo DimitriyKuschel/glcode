@@ -4,6 +4,7 @@
 //! popups that break submenu grabs (see `project_menu.rs`).
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 use glcode_index::refactor::RefactorActionId;
@@ -919,6 +920,26 @@ pub(crate) fn show_tab_context_menu(app: &Rc<App>, tab_idx: usize, ev: &gdk::Eve
                 super::project_menu::reveal_path_in_file_manager(&a, &path);
             }
         }));
+    }
+    let page = {
+        let wb = app.state.borrow();
+        wb.open_tabs
+            .get(tab_idx)
+            .filter(|t| glcode_core::web_server::is_previewable(Path::new(&t.rel_path)))
+            .map(|t| wb.abs_path(&t.rel_path))
+    };
+    if let Some(path) = page {
+        let a = Rc::clone(app);
+        let label = format!(
+            "{} → {}",
+            t("ctx-open-in").replace('_', ""),
+            t("ctx-open-browser")
+        );
+        // Run during `activate`, as the Project view's Open In items do: launched later, the
+        // browser misses the click's event and may stay behind the IDE on Wayland.
+        let item = gtk::MenuItem::with_label(&label);
+        item.connect_activate(move |_| super::project_menu::open_in_browser(&a, &path));
+        menu.append(&item);
     }
     {
         let a = Rc::clone(app);

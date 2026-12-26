@@ -1,8 +1,9 @@
 //! Project view context menu (right click, Menu key) and the actions behind it:
 //! New File / Directory (also Alt+Insert), Cut / Copy / Paste (interoperable with desktop file
 //! managers through `x-special/gnome-copied-files` and `text/uri-list`), Copy Path, Find in
-//! Files scoped to a directory, Rename (Shift+F6), Delete to Trash, Run, Open In, Git Add /
-//! Rollback and Reload from Disk. Every listed item is backed by a working action.
+//! Files scoped to a directory, Rename (Shift+F6), Delete to Trash, Run, Open In (also a browser,
+//! over the built-in web server), Git Add / Rollback and Reload from Disk. Every listed item is
+//! backed by a working action.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use super::style::{add_class, file_type_color};
 use super::{find, App, BottomTool};
 use crate::fileops::TransferMode;
 use crate::icons::IconId;
+use glcode_core::web_server;
 use glcode_index::refactor::{MovePlan, PathMove};
 
 /// A selected Project view row: workspace-relative path (`""` = project root).
@@ -42,6 +44,7 @@ enum OpenIn {
     FileManager,
     Terminal,
     DefaultApp,
+    Browser,
 }
 
 thread_local! {
@@ -442,10 +445,16 @@ fn build_menu(app: &Rc<App>, targets: &[Target]) -> gtk::Menu {
         if !target.is_dir {
             entries.push((OpenIn::DefaultApp, IconId::ExternalLink, "ctx-open-default"));
         }
+        if !target.is_dir && web_server::is_previewable(Path::new(&target.rel)) {
+            entries.push((OpenIn::Browser, IconId::ExternalLink, "ctx-open-browser"));
+        }
         for (kind, icon, key) in entries {
             let item = menu_item(&look, Some((icon, &look.muted)), &t(key), false, None);
             let tg = target.clone();
-            if matches!(kind, OpenIn::FileManager | OpenIn::DefaultApp) {
+            if matches!(
+                kind,
+                OpenIn::FileManager | OpenIn::DefaultApp | OpenIn::Browser
+            ) {
                 // Run directly during `activate` while the Wayland/X11 event serial &
                 // timestamp are still live so `xdg_activation_v1` raises the external window.
                 let app = Rc::clone(app);
@@ -1529,6 +1538,33 @@ fn open_in_file_manager_fallback(
     );
 }
 
+/// Opens `abs` in the default web browser: over the built-in web server when it serves the
+/// file, otherwise as a `file://` URL ([`App::preview_url`]).
+pub(crate) fn open_in_browser(app: &Rc<App>, abs: &Path) {
+    // The browser reads the file from disk: save it first, as leaving the window would.
+    app.auto_save_dirty_tabs();
+    let (url, status) = app.preview_url(abs);
+    let ts = gtk::current_event_time();
+    let ctx = app.window.display().app_launch_context();
+    if let Some(ctx) = &ctx {
+        ctx.set_timestamp(ts);
+    }
+    // The `http` handler is the browser, also for a `file://` URL that would open elsewhere
+    // by default (an SVG in an image viewer).
+    let launched = gio::AppInfo::default_for_uri_scheme("http")
+        .is_some_and(|browser| browser.launch_uris(&[&url], ctx.as_ref()).is_ok());
+    if !launched && gtk::show_uri_on_window(Some(&app.window), &url, ts).is_err() {
+        let _ = Command::new("xdg-open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    app.state.borrow_mut().status_message = status;
+    app.refresh_status();
+}
+
 fn launch_default_app(app: &Rc<App>, abs: &Path) {
     let (ctx, ts, startup_id) = make_launch_context(app, abs, None);
     let uri = gio::File::for_path(abs).uri().to_string();
@@ -1608,6 +1644,7 @@ fn action_open_in(app: &Rc<App>, target: &Target, kind: OpenIn) {
     match kind {
         OpenIn::FileManager => reveal_path_in_file_manager(app, &abs),
         OpenIn::DefaultApp => launch_default_app(app, &abs),
+        OpenIn::Browser => open_in_browser(app, &abs),
         OpenIn::Terminal => {
             let dir = if abs.is_dir() {
                 abs

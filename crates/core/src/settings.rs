@@ -40,6 +40,7 @@ pub struct Settings {
     pub indexer: IndexerSettings,
     pub lsp: LspSettings,
     pub ai: AiSettings,
+    pub web_server: WebServerSettings,
     pub telemetry_opt_in: bool,
     pub update_channel: String, // "stable" | "beta" | "nightly"
 }
@@ -103,6 +104,19 @@ pub struct AiSettings {
     pub excluded_file_globs: Vec<String>,
 }
 
+/// The built-in web server behind Open In → Browser ([`crate::web_server`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebServerSettings {
+    /// Off: Open In → Browser opens the file itself (`file://`).
+    pub enabled: bool,
+    /// Port on 127.0.0.1. When it is busy, the server takes the next free one.
+    pub port: u16,
+    /// Directory served at `/`, relative to the project root, such as `dist`; empty serves
+    /// the project root.
+    pub root: String,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -121,6 +135,7 @@ impl Default for Settings {
             indexer: IndexerSettings::default(),
             lsp: LspSettings::default(),
             ai: AiSettings::default(),
+            web_server: WebServerSettings::default(),
             telemetry_opt_in: false,
             update_channel: "stable".into(),
         }
@@ -207,6 +222,16 @@ impl Default for AiSettings {
     }
 }
 
+impl Default for WebServerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: 63380,
+            root: String::new(),
+        }
+    }
+}
+
 /// Metadata entry for the searchable Settings UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingDescriptor {
@@ -224,7 +249,8 @@ impl Settings {
     /// A layer that does not parse (syntax or type error, e.g. `tab_size = "4"`) is skipped
     /// instead of silently resetting *everything* to defaults. The project layer comes from the
     /// repository, so it may tighten but never weaken protections: AI exclusion globs are the
-    /// union of both layers and the indexer's file-size limit can only go down.
+    /// union of both layers, the indexer's file-size limit can only go down and the built-in web
+    /// server stays off when the user turned it off.
     pub fn load_layered(user_path: Option<&Path>, project_root: Option<&Path>) -> Self {
         let user_layer = user_path.and_then(read_toml_layer);
         let project_layer =
@@ -257,6 +283,7 @@ impl Settings {
             .indexer
             .max_file_size_mb
             .min(user_only.indexer.max_file_size_mb);
+        merged.web_server.enabled &= user_only.web_server.enabled;
         merged
     }
 
@@ -437,6 +464,32 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             default_value: "false".into(),
         },
         SettingDescriptor {
+            key: "web_server.enabled".into(),
+            category: "Web Server".into(),
+            title: "Built-in Web Server".into(),
+            description: "Open In > Browser serves pages over http://127.0.0.1; off opens the file"
+                .into(),
+            value_type: "boolean".into(),
+            default_value: "true".into(),
+        },
+        SettingDescriptor {
+            key: "web_server.port".into(),
+            category: "Web Server".into(),
+            title: "Web Server Port".into(),
+            description: "Port on 127.0.0.1; the next free one is used when it is busy".into(),
+            value_type: "integer".into(),
+            default_value: "63380".into(),
+        },
+        SettingDescriptor {
+            key: "web_server.root".into(),
+            category: "Web Server".into(),
+            title: "Web Server Root".into(),
+            description: "Project directory served at / (such as dist); empty serves the project"
+                .into(),
+            value_type: "string".into(),
+            default_value: "".into(),
+        },
+        SettingDescriptor {
             key: "telemetry_opt_in".into(),
             category: "Privacy".into(),
             title: "Opt-In Crash Telemetry".into(),
@@ -613,6 +666,25 @@ mod layering_tests {
             s.indexer.max_file_size_mb,
             Settings::default().indexer.max_file_size_mb
         );
+
+        // The project may turn the web server off, but not back on after the user did.
+        fs::write(
+            dir.join("proj/.glcode/settings.toml"),
+            "[web_server]\nenabled = false\n",
+        )
+        .unwrap();
+        let s = Settings::load_layered(Some(&user), Some(&dir.join("proj")));
+        assert!(!s.web_server.enabled);
+        let user_off = dir.join("settings-off.toml");
+        fs::write(&user_off, "[web_server]\nenabled = false\n").unwrap();
+        fs::write(
+            dir.join("proj/.glcode/settings.toml"),
+            "[web_server]\nenabled = true\nport = 8001\n",
+        )
+        .unwrap();
+        let s = Settings::load_layered(Some(&user_off), Some(&dir.join("proj")));
+        assert!(!s.web_server.enabled);
+        assert_eq!(s.web_server.port, 8001);
 
         // A type error in the project file does not wipe the user's settings.
         fs::write(

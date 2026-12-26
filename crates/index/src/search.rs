@@ -499,6 +499,12 @@ pub fn default_ide_actions() -> Vec<IdeAction> {
             "Ctrl+Alt+Y",
         ),
         act(
+            "glcode.openInBrowser",
+            "Open in Browser (Built-in Web Server)",
+            "File",
+            "",
+        ),
+        act(
             "glcode.openKeymap",
             "Keymap & Keyboard Shortcuts…",
             "Settings",
