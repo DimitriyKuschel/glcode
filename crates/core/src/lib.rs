@@ -1,7 +1,7 @@
 //! `glcode-core`: workspace host engine, settings, themes, keymaps, localization,
 //! SQLite workspace state & project trust, run configs, security/supervisor,
 //! linters (SARIF), HTTP client, profiler, GitLab MR/CI, AI agent harnesses & MCP server,
-//! and JetBrains `.idea` importer.
+//! JetBrains `.idea` importer, and the built-in web server for browser previews.
 
 pub mod agents;
 pub mod gitlab;
@@ -18,3 +18,4 @@ pub mod security;
 pub mod settings;
 pub mod state;
 pub mod themes;
+pub mod web_server;

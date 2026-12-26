@@ -71,6 +71,7 @@ use glcode_core::security::{current_process_memory, format_duration_ms, format_m
 use glcode_core::settings::Settings;
 use glcode_core::state::ProjectTrustState;
 use glcode_core::themes::{builtin_themes, find_theme};
+use glcode_core::web_server::{self, StaticServer};
 use glcode_editor::MarkdownViewMode;
 use glcode_index::refactor::RefactorActionId;
 use glcode_index::scanner::ScanConfig;
@@ -739,6 +740,9 @@ pub(crate) struct App {
     load_badge_gen: Cell<u64>,
     /// Part of a Ctrl+wheel notch not yet turned into a font size step (touchpads send fractions).
     font_zoom_wheel: Cell<f64>,
+    /// The built-in web server for Open In → Browser, with the port setting it started with.
+    /// It starts on first use ([`App::preview_url`]).
+    web_server: RefCell<Option<(u16, StaticServer)>>,
 }
 
 fn icon_button(
@@ -1685,6 +1689,7 @@ fn run_ide_window(
         minimap_syncing: Cell::new(false),
         font_zoom_wheel: Cell::new(0.0),
         load_badge_gen: Cell::new(0),
+        web_server: RefCell::new(None),
     });
 
     editor::connect(&app);
@@ -4058,6 +4063,15 @@ impl App {
             "glcode.saveFile" => self.save_active(),
             "glcode.saveAll" => self.save_all(),
             "glcode.reloadFromDisk" | "glcode.synchronize" => self.synchronize_from_disk(),
+            "glcode.openInBrowser" => {
+                let abs = {
+                    let wb = self.state.borrow();
+                    wb.active_tab().map(|t| wb.abs_path(&t.rel_path))
+                };
+                if let Some(abs) = abs {
+                    project_menu::open_in_browser(self, &abs);
+                }
+            }
             "glcode.openKeymap" => keymap_dialog::show_keymap_dialog(self),
             "glcode.openSettings" => settings_dialog::show_settings_dialog(self),
             "glcode.openPlugins" => plugins_dialog::show_plugins_dialog(self, None),
@@ -4473,6 +4487,65 @@ impl App {
         self.refresh_status();
     }
 
+    /// The URL that shows `abs` in a browser, and a status line saying how it opens. The
+    /// built-in web server starts on first use and serves trusted projects only; otherwise the
+    /// file opens as a `file://` URL.
+    fn preview_url(&self, abs: &Path) -> (String, String) {
+        let file_url = gio::File::for_path(abs).uri().to_string();
+        let (settings, trusted, project) = {
+            let wb = self.state.borrow();
+            (
+                wb.settings.web_server.clone(),
+                wb.trust_state == ProjectTrustState::Trusted,
+                wb.workspace_root.clone(),
+            )
+        };
+        let opened = |url: &str| self.t_args("web-server-opened", &[("url", url)]);
+        let failed = |err: std::io::Error| {
+            let status = self.t_args("web-server-failed", &[("error", &err.to_string())]);
+            (file_url.clone(), status)
+        };
+        if !settings.enabled {
+            return (file_url.clone(), opened(&file_url));
+        }
+        if !trusted {
+            return (file_url.clone(), self.t("web-server-restricted"));
+        }
+        let root = match web_server::document_root(&project, &settings.root) {
+            Ok(root) => root,
+            Err(err) => return failed(err),
+        };
+        let mut slot = self.web_server.borrow_mut();
+        let current = slot
+            .as_ref()
+            .is_some_and(|(port, server)| *port == settings.port && server.root() == root);
+        if !current {
+            // Stop the old server first: it may hold the configured port.
+            *slot = None;
+            match StaticServer::start(&root, settings.port) {
+                Ok(server) => *slot = Some((settings.port, server)),
+                Err(err) => return failed(err),
+            }
+        }
+        let url = slot.as_ref().and_then(|(_, server)| server.url_for(abs));
+        drop(slot);
+        match url {
+            Some(url) => {
+                let status = opened(&url);
+                (url, status)
+            }
+            None => {
+                let file = abs
+                    .strip_prefix(&project)
+                    .unwrap_or(abs)
+                    .display()
+                    .to_string();
+                let status = self.t_args("web-server-not-served", &[("file", &file)]);
+                (file_url, status)
+            }
+        }
+    }
+
     fn switch_theme(self: &Rc<Self>, id: &str) {
         self.state.borrow_mut().switch_theme(id);
         self.apply_css();
@@ -4576,6 +4649,8 @@ impl App {
                 let scan_cfg = new_wb.scan_config();
                 let seed = new_wb.seeded_watcher();
                 *self.state.borrow_mut() = new_wb;
+                // Stop serving the previous project.
+                self.web_server.replace(None);
                 self.fs_watch.switch_root(seed, scan_cfg);
                 self.start_deferred_verification();
                 self.editor.split_box.hide();
@@ -5293,6 +5368,7 @@ fn handle_global_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
                 | "glcode.saveFile"
                 | "glcode.saveAll"
                 | "glcode.reloadFromDisk"
+                | "glcode.openInBrowser"
                 | "glcode.closeTab"
                 | "glcode.nextTab"
                 | "glcode.prevTab"

@@ -788,6 +788,12 @@ fn jetbrains_catalog() -> Vec<KeyBinding> {
         ),
         kb(
             "Window & Tabs",
+            "",
+            "glcode.openInBrowser",
+            "Open in Browser",
+        ),
+        kb(
+            "Window & Tabs",
             "Ctrl+Alt+K",
             "glcode.openKeymap",
             "Keymap & Shortcuts Settings",
