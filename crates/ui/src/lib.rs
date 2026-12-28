@@ -511,6 +511,58 @@ mod tests {
     }
 
     #[test]
+    fn renaming_an_open_file_drops_what_servers_reported_for_the_old_path() {
+        use glcode_core::linters::{Diagnostic, DiagnosticSeverity};
+        let dir =
+            std::env::temp_dir().join(format!("glcode-rename-diags-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/util.go"),
+            "package main\n\nfunc helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.go"), "package main\n").unwrap();
+        let mut wb = WorkbenchState::open_workspace(&dir).unwrap();
+        wb.open_file("src/util.go", None).unwrap();
+
+        let problem = |rel: &str| Diagnostic {
+            rel_path: rel.into(),
+            line: 3,
+            column: 6,
+            severity: DiagnosticSeverity::Error,
+            code: None,
+            source: "gopls".into(),
+            message: "helper redeclared in this block".into(),
+            quick_fix_hint: None,
+        };
+        wb.diagnostics = vec![problem("src/util.go"), problem("main.go")];
+        wb.active_tab_mut()
+            .unwrap()
+            .doc
+            .diagnostics
+            .push(glcode_editor::EditorDiagnostic {
+                start_line: 2,
+                start_col: 5,
+                end_line: 2,
+                end_col: 11,
+                severity: glcode_editor::DiagnosticSeverity::Error,
+                message: "helper redeclared in this block".into(),
+                source: Some("gopls".into()),
+                code: None,
+            });
+
+        // Moving the directory moves the open file; its problems belonged to the old path.
+        wb.rename_entry("src", "lib").unwrap();
+        let tab = wb.active_tab().unwrap();
+        assert_eq!(tab.rel_path, "lib/util.go");
+        assert!(tab.doc.diagnostics.is_empty());
+        let left: Vec<&str> = wb.diagnostics.iter().map(|d| d.rel_path.as_str()).collect();
+        assert_eq!(left, ["main.go"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn startup_settings_read_the_project_file_only_once_trusted() {
         use crate::workbench::trusted_settings_root;
         use glcode_core::state::WorkspaceStateDb;

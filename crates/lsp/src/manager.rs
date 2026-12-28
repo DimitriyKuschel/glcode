@@ -422,11 +422,12 @@ impl LspManager {
     }
 
     pub fn notify_change(&mut self, abs_path: &Path, language_id: &str, text: &str) {
-        let ver = self
-            .opened_docs
-            .get(abs_path)
-            .map(|(_, v, _)| v + 1)
-            .unwrap_or(2);
+        // `didChange` needs a matching `didOpen`: servers ignore changes to a document they
+        // were never told about, so such a document is opened instead.
+        let Some(ver) = self.opened_docs.get(abs_path).map(|(_, v, _)| v + 1) else {
+            self.notify_open(abs_path, language_id, text);
+            return;
+        };
         self.opened_docs.insert(
             abs_path.to_path_buf(),
             (language_id.to_string(), ver, text.to_string()),
@@ -1189,8 +1190,9 @@ mod tests {
         })
     }
 
-    /// Registers worker `worker` as the running "fake" server, as `spawn_worker` would.
-    fn run_fake_server(mgr: &mut LspManager, worker: u64) {
+    /// Registers worker `worker` as the running "fake" server, as `spawn_worker` would, and
+    /// returns what the manager sends that worker.
+    fn run_fake_server(mgr: &mut LspManager, worker: u64) -> mpsc::Receiver<WorkerCmd> {
         let spec = LspServerSpec {
             id: "fake".into(),
             display_name: "fake".into(),
@@ -1201,8 +1203,7 @@ mod tests {
             license: String::new(),
             sha256_checksum: None,
         };
-        // The receiver is dropped: commands to the worker, like `Shutdown`, go nowhere.
-        let (tx, _) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         mgr.servers.insert(
             "fake".into(),
             RunningServer {
@@ -1212,6 +1213,28 @@ mod tests {
                 _handle: thread::spawn(|| {}),
             },
         );
+        rx
+    }
+
+    #[test]
+    fn a_change_to_a_document_the_servers_do_not_have_opens_it() {
+        let mut mgr = LspManager::new(std::env::temp_dir(), "phpactor".into(), true);
+        let commands = run_fake_server(&mut mgr, 1);
+        let doc = std::env::temp_dir().join("renamed.fake");
+
+        mgr.notify_change(&doc, "fake", "a");
+        mgr.notify_change(&doc, "fake", "ab");
+        mgr.notify_close(&doc, "fake");
+        let sent: Vec<String> = commands
+            .try_iter()
+            .map(|cmd| match cmd {
+                WorkerCmd::DidOpen { version, text, .. } => format!("open v{version} {text}"),
+                WorkerCmd::DidChange { version, text, .. } => format!("change v{version} {text}"),
+                WorkerCmd::DidClose { .. } => "close".into(),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(sent, ["open v1 a", "change v2 ab", "close"]);
     }
 
     #[test]

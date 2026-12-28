@@ -74,6 +74,12 @@ fn main() {
             "positions_are_converted_to_and_from_utf16",
             positions_are_converted_to_and_from_utf16,
         ),
+        // Needs a symlink to stand in for a case-insensitive filesystem on Linux.
+        #[cfg(unix)]
+        (
+            "did_close_after_a_case_only_rename_closes_the_old_uri",
+            did_close_after_a_case_only_rename_closes_the_old_uri,
+        ),
         // Process groups exist on Unix only.
         #[cfg(unix)]
         (
@@ -197,6 +203,46 @@ fn busy_server_is_not_taken_for_hung() {
         assert_timed_out(client.hover(&path, 1, 1));
     }
     assert!(client.is_responsive());
+
+    client.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On a case-insensitive filesystem the old path of a case-only rename (`util.go` ->
+/// `Util.go`) still resolves, to the new name.
+#[cfg(unix)]
+fn did_close_after_a_case_only_rename_closes_the_old_uri() {
+    let dir = workspace("case-rename");
+    let mut client = start_fake_server(&dir, &[]);
+    let old = dir.join("util.go");
+    let new = dir.join("Util.go");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let in_dir = dir.join("src/main.go");
+    for file in [&old, &in_dir] {
+        std::fs::write(file, "package main\n").unwrap();
+        client
+            .did_open_text(file, "go", 1, "package main\n")
+            .unwrap();
+    }
+    // A renamed file, and a file in a renamed directory. A case-insensitive filesystem (macOS)
+    // still finds the old names by itself; elsewhere a symlink stands in for that.
+    for (from, to) in [(old.clone(), new), (dir.join("src"), dir.join("Src"))] {
+        std::fs::rename(&from, &to).unwrap();
+        if !from.exists() {
+            std::os::unix::fs::symlink(&to, &from).unwrap();
+        }
+    }
+
+    client.did_close(&old).unwrap();
+    client.did_close(&in_dir).unwrap();
+    let log = [
+        "ready".to_string(),
+        format!("open {}", path_to_file_uri(&old)),
+        format!("open {}", path_to_file_uri(&in_dir)),
+        format!("close {}", path_to_file_uri(&old)),
+        format!("close {}", path_to_file_uri(&in_dir)),
+    ];
+    assert_eq!(wait_for_log(&mut client, log.len()), log);
 
     client.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
