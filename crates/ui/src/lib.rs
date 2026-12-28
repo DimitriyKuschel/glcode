@@ -511,6 +511,43 @@ mod tests {
     }
 
     #[test]
+    fn startup_settings_read_the_project_file_only_once_trusted() {
+        use crate::workbench::trusted_settings_root;
+        use glcode_core::state::WorkspaceStateDb;
+        let dir = std::env::temp_dir().join(format!(
+            "glcode-startup-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.canonicalize().unwrap();
+
+        // Without a project file the state database stays closed.
+        assert_eq!(
+            trusted_settings_root(&dir, || panic!("opened the state database")),
+            None
+        );
+
+        std::fs::create_dir_all(dir.join(".glcode")).unwrap();
+        std::fs::write(
+            dir.join(".glcode/settings.toml"),
+            "theme = \"paper-daylight\"\n",
+        )
+        .unwrap();
+        let untrusted = WorkspaceStateDb::open_in_memory().unwrap();
+        assert_eq!(trusted_settings_root(&dir, || Some(untrusted)), None);
+        assert_eq!(trusted_settings_root(&dir, || None), None);
+
+        let trusted = WorkspaceStateDb::open_in_memory().unwrap();
+        trusted.set_trusted(&canonical, true).unwrap();
+        assert_eq!(
+            trusted_settings_root(&dir, || Some(trusted)),
+            Some(canonical)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn font_zoom_stays_in_range_and_project_settings_are_reported() {
         use crate::workbench::{FONT_SIZE_MAX, FONT_SIZE_MIN};
         let dir =

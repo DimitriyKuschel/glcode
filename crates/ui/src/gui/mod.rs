@@ -68,7 +68,6 @@ use glcode_common::startup;
 use glcode_core::keymaps::KeymapPreset;
 use glcode_core::l10n::{Locale, Localizer};
 use glcode_core::security::{current_process_memory, format_duration_ms, format_memory_kb};
-use glcode_core::settings::Settings;
 use glcode_core::state::ProjectTrustState;
 use glcode_core::themes::{builtin_themes, find_theme};
 use glcode_core::web_server::{self, StaticServer};
@@ -114,8 +113,7 @@ pub fn launch_welcome_or_ide(initial_dir: Option<&Path>) -> Result<(), String> {
             eprintln!("glcode css: line {}: {err}", section.start_line() + 1);
         }
     });
-    let user_settings = crate::workbench::user_settings_path();
-    let base_settings = Settings::load_layered(user_settings.as_deref(), initial_dir);
+    let base_settings = crate::workbench::startup_settings(initial_dir);
     let theme = find_theme(&base_settings.theme);
     startup::mark("settings + theme lookup");
     let applied_css = theme_css(&theme, &base_settings);

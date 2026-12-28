@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 /// Trust status for a project root.
@@ -107,6 +108,16 @@ impl WorkspaceStateDb {
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
+    }
+
+    /// Opens a database that already exists, for a quick lookup on the GUI thread before the
+    /// first frame. Unlike [`Self::open`] it never creates the file or the schema (a lookup on
+    /// a database without the schema finds nothing) and waits at most 150 ms for a lock.
+    pub fn open_existing(db_path: &Path) -> Result<Self, rusqlite::Error> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(db_path, flags)?;
+        conn.busy_timeout(Duration::from_millis(150))?;
+        Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
@@ -481,6 +492,33 @@ impl WorkspaceStateDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_existing_reads_trust_without_creating_anything() {
+        let dir =
+            std::env::temp_dir().join(format!("glcode-state-existing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+        let ws = Path::new("/tmp/sample-ws");
+
+        assert!(WorkspaceStateDb::open_existing(&db_path).is_err());
+        assert!(!db_path.exists());
+
+        // An empty file, as the loader thread leaves it before it creates the schema.
+        fs::write(&db_path, b"").unwrap();
+        let empty = WorkspaceStateDb::open_existing(&db_path).unwrap();
+        assert_eq!(empty.trust_state(ws), ProjectTrustState::Restricted);
+        drop(empty);
+
+        WorkspaceStateDb::open(&db_path)
+            .unwrap()
+            .set_trusted(ws, true)
+            .unwrap();
+        let existing = WorkspaceStateDb::open_existing(&db_path).unwrap();
+        assert_eq!(existing.trust_state(ws), ProjectTrustState::Trusted);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn enforces_restricted_mode_and_persists_layouts_and_bookmarks() {

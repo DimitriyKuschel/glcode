@@ -5856,6 +5856,36 @@ pub fn user_state_db_path() -> Option<PathBuf> {
     glcode_common::paths::data_file("state.sqlite")
 }
 
+/// Settings for what GLCode shows before the workspace has opened: the start-up stylesheet
+/// and the loading window. Restricted Mode applies as in
+/// [`WorkbenchState::open_workspace_deferred_with_progress`]: a project's
+/// `.glcode/settings.toml` counts only once the user trusts the project. The state database
+/// is opened only for a project that has that file, so a plain start pays one `stat`. It is
+/// opened with [`WorkspaceStateDb::open_existing`]: the loader thread creates and migrates
+/// the database at the same moment, and the GUI thread must not wait on it for long.
+pub fn startup_settings(project_root: Option<&Path>) -> Settings {
+    let project = project_root.and_then(|root| {
+        trusted_settings_root(root, || {
+            user_state_db_path().and_then(|p| WorkspaceStateDb::open_existing(&p).ok())
+        })
+    });
+    Settings::load_layered(user_settings_path().as_deref(), project.as_deref())
+}
+
+/// `root`, canonicalized, when it has a `.glcode/settings.toml` and `state_db` says the user
+/// trusts it.
+pub(crate) fn trusted_settings_root(
+    root: &Path,
+    state_db: impl FnOnce() -> Option<WorkspaceStateDb>,
+) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(root).ok()?;
+    if !canonical.join(".glcode/settings.toml").is_file() {
+        return None;
+    }
+    let trusted = state_db()?.trust_state(&canonical) == ProjectTrustState::Trusted;
+    trusted.then_some(canonical)
+}
+
 #[cfg(not(test))]
 fn persist_db_password_vault(key: &str, pw: &str) -> Result<(), String> {
     glcode_db::save_db_password(key, pw)
