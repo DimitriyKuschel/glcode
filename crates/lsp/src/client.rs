@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::json::{parse_json, JsonValue};
 use crate::registry::LspServerSpec;
 
-/// Resolved LSP source location (1-based line and column for editor display).
+/// Resolved LSP source location: 1-based line and character column for editor display (the
+/// client converts the server's UTF-16 columns).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspLocation {
     pub uri: String,
@@ -310,6 +311,10 @@ const SERVER_STOP_GRACE: Duration = Duration::from_millis(500);
 const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
 /// Largest message accepted from a server (a corrupt `Content-Length` must not allocate GiBs).
 const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Files larger than this keep the server's columns in locations instead of being read from
+/// disk to convert them: GLCode opens such files as a read-only preview, and a minified
+/// bundle can be one line of that size.
+const MAX_LOCATION_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 type PendingReply = mpsc::Sender<Result<JsonValue, String>>;
 
@@ -390,6 +395,79 @@ impl ClientShared {
             Some(line) => utf16_to_char_col(line, utf16_col0 as usize) as u32,
             None => utf16_col0,
         }
+    }
+
+    /// Converts the UTF-16 columns of `locations`, as [`parse_single_location`] leaves them,
+    /// into character columns. It uses the text the server sees: the open document, or the
+    /// file on disk for a document this client has not opened (a definition in another
+    /// package, most references). A column whose line cannot be read stays as it is.
+    fn locations_to_char_cols<'a>(&self, locations: impl IntoIterator<Item = &'a mut LspLocation>) {
+        let mut by_file: HashMap<String, Vec<&mut LspLocation>> = HashMap::new();
+        for loc in locations {
+            // Documents are keyed by our spelling of the URI, as in diagnostics.
+            let key = loc
+                .path
+                .as_deref()
+                .map_or_else(|| loc.uri.clone(), path_to_file_uri);
+            by_file.entry(key).or_default().push(loc);
+        }
+        for (uri, locs) in by_file {
+            let wanted: BTreeSet<u32> = locs
+                .iter()
+                .flat_map(|l| [l.start_line, l.end_line])
+                .collect();
+            let lines = self.lines_seen_by_server(&uri, locs[0].path.as_deref(), &wanted);
+            let to_char = |line: u32, col: u32| match lines.get(&line) {
+                Some(text) => utf16_to_char_col(text, col.saturating_sub(1) as usize) as u32 + 1,
+                None => col,
+            };
+            for loc in locs {
+                loc.start_col = to_char(loc.start_line, loc.start_col);
+                loc.end_col = to_char(loc.end_line, loc.end_col);
+            }
+        }
+    }
+
+    /// The 1-based lines `wanted` of `uri`: from the open document, otherwise from `path` on
+    /// disk (up to [`MAX_LOCATION_FILE_BYTES`]), read once up to the last wanted line.
+    fn lines_seen_by_server(
+        &self,
+        uri: &str,
+        path: Option<&Path>,
+        wanted: &BTreeSet<u32>,
+    ) -> HashMap<u32, String> {
+        let Some(&last) = wanted.last() else {
+            return HashMap::new();
+        };
+        let texts = self.doc_texts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(text) = texts.get(uri) {
+            return (1..=last)
+                .zip(text.split('\n'))
+                .filter(|(n, _)| wanted.contains(n))
+                .map(|(n, line)| (n, line.strip_suffix('\r').unwrap_or(line).to_string()))
+                .collect();
+        }
+        drop(texts);
+        let Some(file) = path.and_then(|p| fs::File::open(p).ok()).filter(|f| {
+            f.metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_LOCATION_FILE_BYTES)
+        }) else {
+            return HashMap::new();
+        };
+        let mut reader = BufReader::new(file);
+        let mut lines = HashMap::new();
+        let mut buf = Vec::new();
+        for n in 1..=last {
+            buf.clear();
+            if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
+                break;
+            }
+            if wanted.contains(&n) {
+                let line = String::from_utf8_lossy(&buf);
+                lines.insert(n, line.trim_end_matches(['\n', '\r']).to_string());
+            }
+        }
+        lines
     }
 
     /// Reader thread: routes every message from the server until it closes stdout.
@@ -1076,7 +1154,7 @@ impl LspClient {
     ) -> io::Result<Vec<LspLocation>> {
         let params = self.pos_params(file_path, line_1based, col_1based)?;
         let res = self.request("textDocument/implementation", params)?;
-        Ok(parse_locations(&res))
+        Ok(self.char_locations(&res))
     }
 
     pub fn goto_type_definition(
@@ -1087,7 +1165,7 @@ impl LspClient {
     ) -> io::Result<Vec<LspLocation>> {
         let params = self.pos_params(file_path, line_1based, col_1based)?;
         let res = self.request("textDocument/typeDefinition", params)?;
-        Ok(parse_locations(&res))
+        Ok(self.char_locations(&res))
     }
 
     pub fn references(
@@ -1103,7 +1181,7 @@ impl LspClient {
             map.insert("context".into(), JsonValue::obj(context));
         }
         let res = self.request("textDocument/references", params)?;
-        Ok(parse_locations(&res))
+        Ok(self.char_locations(&res))
     }
 
     pub fn completion(
@@ -1228,6 +1306,7 @@ impl LspClient {
         line_1based: u32,
         col_1based: u32,
     ) -> io::Result<Option<LspPrepareRename>> {
+        let uri = self.resolve_uri(file_path)?;
         let params = self.pos_params(file_path, line_1based, col_1based)?;
         let res = self.request("textDocument/prepareRename", params)?;
         if matches!(res, JsonValue::Null) {
@@ -1240,11 +1319,13 @@ impl LspClient {
         let Some(end) = range.get("end") else {
             return Ok(None);
         };
+        let (start_line, start_col) = self.char_position(&uri, start);
+        let (end_line, end_col) = self.char_position(&uri, end);
         Ok(Some(LspPrepareRename {
-            start_line: start.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
-            start_col: start.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
-            end_line: end.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
-            end_col: end.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+            start_line,
+            start_col,
+            end_line,
+            end_col,
             placeholder: res
                 .get("placeholder")
                 .and_then(|v| v.as_str())
@@ -1387,6 +1468,7 @@ impl LspClient {
         line_1based: u32,
         col_1based: u32,
     ) -> io::Result<Vec<LspDocumentHighlight>> {
+        let uri = self.resolve_uri(file_path)?;
         let params = self.pos_params(file_path, line_1based, col_1based)?;
         let res = self.request("textDocument/documentHighlight", params)?;
         let mut out = Vec::new();
@@ -1401,12 +1483,13 @@ impl LspClient {
                 let Some(end) = range.get("end") else {
                     continue;
                 };
+                let (start_line, start_col) = self.char_position(&uri, start);
+                let (end_line, end_col) = self.char_position(&uri, end);
                 out.push(LspDocumentHighlight {
-                    start_line: start.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
-                    start_col: start.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32
-                        + 1,
-                    end_line: end.get("line").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
-                    end_col: end.get("character").and_then(|v| v.as_i64()).unwrap_or(0) as u32 + 1,
+                    start_line,
+                    start_col,
+                    end_line,
+                    end_col,
                     kind: item.get("kind").and_then(|v| v.as_i64()).unwrap_or(1),
                 });
             }
@@ -1585,6 +1668,23 @@ impl LspClient {
         self.shared.utf16_col_to_char(uri, line0, utf16_col0)
     }
 
+    /// An LSP `Position` in the open document `uri` as a 1-based line and character column.
+    fn char_position(&self, uri: &str, pos: &JsonValue) -> (u32, u32) {
+        let field = |name: &str| pos.get(name).and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u32;
+        let line0 = field("line");
+        (
+            line0 + 1,
+            self.utf16_col_to_char(uri, line0, field("character")) + 1,
+        )
+    }
+
+    /// The locations in a definition/references answer, with character columns.
+    fn char_locations(&self, res: &JsonValue) -> Vec<LspLocation> {
+        let mut locations = parse_locations(res);
+        self.shared.locations_to_char_cols(&mut locations);
+        locations
+    }
+
     fn resolve_uri(&self, file_path: &Path) -> io::Result<String> {
         let abs = self.workspace_root.join(file_path);
         // A file deleted on disk (its tab is closed, or still edited) has no canonical path:
@@ -1629,7 +1729,7 @@ impl LspClient {
     ) -> io::Result<Vec<LspLocation>> {
         let params = self.pos_params(file_path, line_1based, col_1based)?;
         let res = self.request("textDocument/definition", params)?;
-        Ok(parse_locations(&res))
+        Ok(self.char_locations(&res))
     }
 
     /// Queries `textDocument/hover` at 1-based `(line, col)` in `file_path`.
@@ -1673,6 +1773,8 @@ impl LspClient {
                 }
             }
         }
+        self.shared
+            .locations_to_char_cols(out.iter_mut().map(|s| &mut s.location));
         Ok(out)
     }
 
@@ -2085,6 +2187,55 @@ mod uri_and_position_tests {
         assert_eq!(diagnostics[&uri][0].column, 10);
         // Quick fixes look the raw diagnostics up by the same URI.
         assert!(shared.raw_diagnostics.lock().unwrap().contains_key(&uri));
+    }
+
+    #[test]
+    fn location_columns_are_converted_with_the_text_the_server_sees() {
+        let (outgoing, _writer) = mpsc::channel();
+        let shared = ClientShared::new(outgoing, Arc::new(AtomicUsize::new(0)));
+        let uri = path_to_file_uri(Path::new("/tmp/a+b/main.go"));
+        let text = "😀 x\n_ = \"😀😀\"; y\n";
+        shared.doc_texts.lock().unwrap().insert(uri, text.into());
+
+        // gopls does not encode `+`. The first range spans two lines; the second file cannot
+        // be read.
+        let answer = parse_json(
+            r#"[{"uri": "file:///tmp/a+b/main.go", "range": {"start": {"line": 0, "character": 3},
+                    "end": {"line": 1, "character": 12}}},
+                {"uri": "file:///nonexistent/glcode/x.go", "range": {"start": {"line": 0,
+                    "character": 3}, "end": {"line": 0, "character": 4}}}]"#,
+        )
+        .unwrap();
+        let mut locations = parse_locations(&answer);
+        shared.locations_to_char_cols(&mut locations);
+        let cols: Vec<_> = locations
+            .iter()
+            .map(|l| (l.start_line, l.start_col, l.end_line, l.end_col))
+            .collect();
+        // `x` is character 3 (1-based) after one emoji, `y` character 11 after two. A file
+        // that cannot be read keeps the server's columns.
+        assert_eq!(cols, [(1, 3, 2, 11), (1, 4, 1, 5)]);
+
+        // A file on disk is read for its columns, unless it is too large.
+        let dir = std::env::temp_dir().join(format!("glcode-location-cols-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.go");
+        let large = dir.join("large.js");
+        fs::write(&small, "😀 x\n").unwrap();
+        fs::write(&large, "😀 x\n").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&large).unwrap();
+        file.set_len(MAX_LOCATION_FILE_BYTES + 1).unwrap();
+        let mut locations: Vec<LspLocation> = [&small, &large]
+            .map(|p| {
+                let uri = path_to_file_uri(p);
+                let range = r#""range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 4}}"#;
+                parse_single_location(&parse_json(&format!(r#"{{"uri": "{uri}", {range}}}"#)).unwrap()).unwrap()
+            })
+            .into();
+        shared.locations_to_char_cols(&mut locations);
+        let starts: Vec<_> = locations.iter().map(|l| l.start_col).collect();
+        assert_eq!(starts, [3, 4]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
