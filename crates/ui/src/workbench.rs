@@ -3939,22 +3939,57 @@ impl WorkbenchState {
     /// Points open tabs (and remembered empty dirs) at `new` after `old` was renamed/moved.
     fn remap_open_paths(&mut self, old: &str, new: &str) {
         let root = self.workspace_root.clone();
-        for tab in &mut self.open_tabs {
-            if let Some(mapped) = remap_rel_path(&tab.rel_path, old, new) {
-                let abs = root.join(&mapped);
-                tab.rel_path = mapped;
-                tab.doc.path = Some(abs.clone());
-                let lang = EditorLanguage::from_path(&abs);
-                if lang != tab.doc.language {
-                    if tab.doc.dirty {
-                        tab.doc.language = lang;
-                        tab.doc.highlighter.set_language(lang);
-                    } else {
-                        let _ = tab.doc.reload_from_disk();
-                    }
+        for idx in 0..self.open_tabs.len() {
+            let tab = &mut self.open_tabs[idx];
+            let Some(mapped) = remap_rel_path(&tab.rel_path, old, new) else {
+                continue;
+            };
+            let old_rel = std::mem::replace(&mut tab.rel_path, mapped);
+            let old_lsp_lang = editor_lang_to_lsp_id(tab.doc.language);
+            let abs = root.join(&tab.rel_path);
+            tab.doc.path = Some(abs.clone());
+            let lang = EditorLanguage::from_path(&abs);
+            if lang != tab.doc.language {
+                if tab.doc.dirty {
+                    tab.doc.language = lang;
+                    tab.doc.highlighter.set_language(lang);
+                } else {
+                    let _ = tab.doc.reload_from_disk();
+                }
+            }
+            // What the servers reported belongs to the old document; they report again for
+            // the new one.
+            tab.doc.diagnostics.clear();
+            tab.doc.inlay_hints.clear();
+            // The language servers have the document open under its old path: close it there
+            // and open it under the new one (with its language, which may have changed), or
+            // they keep compiling the old file and ignore edits made under the new path.
+            if !old_lsp_lang.is_empty() {
+                self.lsp.notify_close(&root.join(&old_rel), old_lsp_lang);
+            }
+            self.lsp_synced_versions.remove(&old_rel);
+            let tab = &self.open_tabs[idx];
+            let lsp_lang = editor_lang_to_lsp_id(tab.doc.language);
+            if !lsp_lang.is_empty() && !tab.doc.is_large_file() {
+                self.lsp
+                    .notify_open(&abs, lsp_lang, &tab.doc.buffer.to_string());
+                self.lsp_synced_versions
+                    .insert(tab.rel_path.clone(), tab.doc.content_version());
+                if self.settings.editor.inlay_hints {
+                    let end_ln = tab.doc.buffer.line_count().min(400) as u32;
+                    self.lsp.request_inlay_hints_async(
+                        &tab.rel_path,
+                        &abs,
+                        lsp_lang,
+                        1,
+                        end_ln.max(1),
+                    );
                 }
             }
         }
+        // Problems of files that no longer exist under these paths.
+        self.diagnostics
+            .retain(|d| !fileops::rel_is_same_or_inside(&d.rel_path, old));
         let dirs: Vec<String> = self.extra_dirs.iter().cloned().collect();
         self.extra_dirs = dirs
             .into_iter()

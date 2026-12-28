@@ -1090,12 +1090,34 @@ impl LspClient {
     }
 
     pub fn did_close(&mut self, file_path: &Path) -> io::Result<()> {
-        let uri = self.resolve_uri(file_path)?;
-        self.shared
+        // After a case-only rename on a case-insensitive filesystem (`util.go` -> `Util.go`,
+        // or its directory `src` -> `Src`) the old path still resolves, to the new name: close
+        // the URI the document was opened with. That is the path as given or, below a
+        // symlinked directory, its file name in the resolved directory; otherwise the resolved
+        // path, as for a symlinked file.
+        let abs = self.workspace_root.join(file_path);
+        let as_given = path_to_file_uri(&abs);
+        let in_resolved_dir = || {
+            abs.parent()
+                .and_then(|dir| fs::canonicalize(dir).ok())
+                .zip(abs.file_name())
+                .map(|(dir, name)| path_to_file_uri(&dir.join(name)))
+        };
+        let mut texts = self
+            .shared
             .doc_texts
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&uri);
+            .unwrap_or_else(|e| e.into_inner());
+        let uri = if texts.contains_key(&as_given) {
+            as_given
+        } else {
+            match in_resolved_dir().filter(|uri| texts.contains_key(uri)) {
+                Some(uri) => uri,
+                None => self.resolve_uri(file_path)?,
+            }
+        };
+        texts.remove(&uri);
+        drop(texts);
         self.notify(
             "textDocument/didClose",
             JsonValue::obj([(
