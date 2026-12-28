@@ -79,9 +79,11 @@ cargo build --release
 install -Dm755 target/release/glcode ~/.local/bin/glcode
 ```
 
-### Optional Desktop Entry (`.desktop`)
+### Desktop Entry (`.desktop`)
 
-To integrate GLCode into GNOME, KDE Plasma, Hyprland, or other freedesktop launchers:
+On its first start GLCode creates `~/.local/share/applications/glcode.desktop` (under `$XDG_DATA_HOME` if set) and the hicolor icon, so GNOME, KDE Plasma and other freedesktop launchers show it in the dock. The entry carries a `# Managed by GLCode` line and keeps its `Exec=` line for as long as the program in it can be started: starting another build once (a debug build, a worktree, a copy in `/tmp`) does not take it over. When that program is gone, the next GLCode you start takes the entry over. To point the icon at another build, delete the file and start that build.
+
+To write the entry yourself, remove the `# Managed by GLCode` line: GLCode leaves a file without it alone. For example:
 
 ```ini
 # ~/.local/share/applications/glcode.desktop
