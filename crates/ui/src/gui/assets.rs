@@ -150,31 +150,58 @@ fn ensure_xdg_desktop_icon() {
     // Create or update a GLCode-managed `.desktop` entry so Wayland matches `app_id = "glcode"`.
     let apps_dir = data_dir.join("applications");
     let desktop_path = apps_dir.join("glcode.desktop");
-    let should_write_desktop = match std::fs::read_to_string(&desktop_path) {
-        Ok(existing) => existing.contains("# Managed by GLCode"),
-        Err(_) => true,
+    let Ok(running) = super::current_executable_path() else {
+        return;
     };
-    if should_write_desktop {
-        if let Ok(exe) = super::current_executable_path() {
-            let _ = std::fs::create_dir_all(&apps_dir);
-            let exec_cmd = shell_quote_desktop_exec(&exe);
-            let entry = format!(
-                "[Desktop Entry]\n\
-                 # Managed by GLCode\n\
-                 Type=Application\n\
-                 Name=GLCode\n\
-                 Comment=Native Rust Polyglot Desktop IDE\n\
-                 Exec={exec_cmd} gui %F\n\
-                 Icon={}\n\
-                 Terminal=false\n\
-                 Categories=Development;IDE;\n\
-                 StartupWMClass=glcode\n\
-                 StartupNotify=true\n",
-                icon_512.display()
-            );
-            let _ = std::fs::write(&desktop_path, entry);
-        }
+    let existing = std::fs::read_to_string(&desktop_path).ok();
+    if let Some(entry) = desktop_entry_update(existing.as_deref(), &running, &icon_512) {
+        let _ = std::fs::create_dir_all(&apps_dir);
+        // Atomic: a process that exits mid-write (`--startup-probe` quits after the first
+        // frame) must not leave an empty file, which would count as the user's own.
+        let _ = glcode_common::atomic_write(&desktop_path, entry.as_bytes());
     }
+}
+
+/// Marks a `.desktop` entry GLCode may rewrite; a file without it is the user's own.
+const DESKTOP_ENTRY_MARKER: &str = "# Managed by GLCode";
+
+/// The `.desktop` entry to write over `existing`, or `None` to leave the file as it is.
+///
+/// A managed entry keeps its `Exec=` line while the program it starts can be launched:
+/// starting another build once (a debug build, a worktree, a copy in `/tmp`) must not take
+/// the dock icon over, or the icon breaks when that build is deleted. `running` takes over
+/// only a missing entry or one whose program is gone, and only if it can be launched itself.
+fn desktop_entry_update(
+    existing: Option<&str>,
+    running: &std::path::Path,
+    icon: &std::path::Path,
+) -> Option<String> {
+    if existing.is_some_and(|e| !e.contains(DESKTOP_ENTRY_MARKER)) {
+        return None;
+    }
+    let kept = existing
+        .and_then(desktop_exec_line)
+        .filter(|exec| desktop_exec_program(exec).is_some_and(|p| launchable(&p)));
+    let exec = match kept {
+        Some(exec) => exec.to_string(),
+        None if launchable(running) => format!("{} gui %F", shell_quote_desktop_exec(running)),
+        None => return None,
+    };
+    let entry = format!(
+        "[Desktop Entry]\n\
+         {DESKTOP_ENTRY_MARKER}\n\
+         Type=Application\n\
+         Name=GLCode\n\
+         Comment=Native Rust Polyglot Desktop IDE\n\
+         Exec={exec}\n\
+         Icon={}\n\
+         Terminal=false\n\
+         Categories=Development;IDE;\n\
+         StartupWMClass=glcode\n\
+         StartupNotify=true\n",
+        icon.display()
+    );
+    (existing != Some(entry.as_str())).then_some(entry)
 }
 
 fn shell_quote_desktop_exec(exe: &std::path::Path) -> String {
@@ -184,6 +211,41 @@ fn shell_quote_desktop_exec(exe: &std::path::Path) -> String {
     } else {
         s.into_owned()
     }
+}
+
+/// A program a launcher can start: an absolute path to an executable file, but not
+/// `/proc/self/exe`, which `current_executable_path` falls back to when the running binary
+/// has been deleted.
+fn launchable(program: &std::path::Path) -> bool {
+    program.is_absolute() && !program.starts_with("/proc") && glcode_common::is_executable(program)
+}
+
+/// The value of the `Exec=` line.
+fn desktop_exec_line(entry: &str) -> Option<&str> {
+    entry
+        .lines()
+        .find_map(|l| l.strip_prefix("Exec="))
+        .map(str::trim)
+}
+
+/// The program at the start of an `Exec=` value, read back the way
+/// [`shell_quote_desktop_exec`] writes it.
+fn desktop_exec_program(exec: &str) -> Option<std::path::PathBuf> {
+    let program = match exec.strip_prefix('"') {
+        Some(quoted) => {
+            let mut out = String::new();
+            let mut chars = quoted.chars();
+            loop {
+                match chars.next()? {
+                    '"' => break out,
+                    '\\' => out.push(chars.next()?),
+                    c => out.push(c),
+                }
+            }
+        }
+        None => exec.split_whitespace().next()?.to_string(),
+    };
+    (!program.is_empty()).then(|| program.into())
 }
 
 /// Returns a `size`×`size` logical-pixel surface rendered at `scale`× device resolution.
@@ -218,5 +280,102 @@ pub(crate) fn icon_image(icon: IconId, color: &str, size: i32, scale: i32) -> gt
 pub(crate) fn set_icon(image: &gtk::Image, icon: IconId, color: &str, size: i32, scale: i32) {
     if let Some(surface) = icon_surface(icon, color, size, scale) {
         image.set_from_surface(Some(&surface));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn program_of(entry: &str) -> Option<PathBuf> {
+        desktop_exec_line(entry).and_then(desktop_exec_program)
+    }
+
+    /// An executable file at `path`.
+    #[cfg(unix)]
+    fn fake_binary(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_entry_keeps_launching_the_build_it_names() {
+        let dir = std::env::temp_dir().join(format!("glcode-desktop-entry-{}", std::process::id()));
+        let usual = dir.join("my builds/target/release/glcode");
+        let other = dir.join("glcode-test/debug/glcode");
+        fake_binary(&usual);
+        fake_binary(&other);
+        let icon = Path::new("/icons/glcode.png");
+
+        // No entry yet: the running build gets it.
+        let first = desktop_entry_update(None, &usual, icon).unwrap();
+        assert!(
+            first.contains("Exec=\"") && first.contains("my builds"),
+            "{first}"
+        );
+        assert_eq!(program_of(&first).as_deref(), Some(usual.as_path()));
+        // The same build again changes nothing.
+        assert_eq!(desktop_entry_update(Some(&first), &usual, icon), None);
+
+        // Another build started once does not take the entry over while the usual one exists.
+        assert_eq!(desktop_entry_update(Some(&first), &other, icon), None);
+        // Other lines are still kept up to date, with the same command.
+        let moved_icon = desktop_entry_update(Some(&first), &other, Path::new("/new/icon.png"));
+        let moved_icon = moved_icon.unwrap();
+        assert!(moved_icon.contains("Icon=/new/icon.png"));
+        assert_eq!(program_of(&moved_icon).as_deref(), Some(usual.as_path()));
+
+        // A command that starts the build through a wrapper is kept as it is.
+        let wrapped = first.replace("Exec=", "Exec=/usr/bin/env GDK_BACKEND=x11 ");
+        assert_eq!(desktop_entry_update(Some(&wrapped), &other, icon), None);
+
+        // Once its binary is gone, or can no longer be executed, the running build takes over.
+        std::fs::remove_file(&usual).unwrap();
+        let taken = desktop_entry_update(Some(&first), &other, icon).unwrap();
+        assert_eq!(program_of(&taken).as_deref(), Some(other.as_path()));
+        std::fs::write(&usual, b"").unwrap();
+        let taken = desktop_entry_update(Some(&first), &other, icon).unwrap();
+        assert_eq!(program_of(&taken).as_deref(), Some(other.as_path()));
+
+        // A deleted running binary (`/proc/self/exe`) never ends up in the entry, and an entry
+        // that has it is repaired by the next real build.
+        let proc_exe = Path::new("/proc/self/exe");
+        assert_eq!(desktop_entry_update(None, proc_exe, icon), None);
+        assert_eq!(desktop_entry_update(Some(&first), proc_exe, icon), None);
+        let stuck = first.replace(&shell_quote_desktop_exec(&usual), "/proc/self/exe");
+        let repaired = desktop_entry_update(Some(&stuck), &other, icon).unwrap();
+        assert_eq!(program_of(&repaired).as_deref(), Some(other.as_path()));
+
+        // A file without the marker is the user's own.
+        let own = "[Desktop Entry]\nExec=/opt/glcode/glcode gui %F\n";
+        assert_eq!(desktop_entry_update(Some(own), &other, icon), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_program_is_read_back_as_written() {
+        for path in [
+            "/usr/bin/glcode",
+            "/home/a b/glcode",
+            "/tmp/say \"hi\"\\/glcode",
+        ] {
+            let entry = format!(
+                "Name=GLCode\nExec={} gui %F\n",
+                shell_quote_desktop_exec(Path::new(path))
+            );
+            assert_eq!(
+                program_of(&entry).as_deref(),
+                Some(Path::new(path)),
+                "{entry}"
+            );
+        }
+        assert_eq!(program_of("Name=GLCode\n"), None);
+        assert_eq!(program_of("Exec=\"/unterminated gui\n"), None);
+        assert!(!launchable(Path::new("glcode")));
+        assert!(!launchable(Path::new("/")));
     }
 }
