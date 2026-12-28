@@ -71,8 +71,8 @@ fn main() {
             busy_server_is_not_taken_for_hung,
         ),
         (
-            "position_requests_count_columns_in_utf16",
-            position_requests_count_columns_in_utf16,
+            "positions_are_converted_to_and_from_utf16",
+            positions_are_converted_to_and_from_utf16,
         ),
         // Process groups exist on Unix only.
         #[cfg(unix)]
@@ -202,8 +202,9 @@ fn busy_server_is_not_taken_for_hung() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// LSP columns count UTF-16 code units: an emoji is one character, but two units.
-fn position_requests_count_columns_in_utf16() {
+/// LSP columns count UTF-16 code units: an emoji is one character, but two units. Requests
+/// send the caret's column in units, and the columns in answers come back as characters.
+fn positions_are_converted_to_and_from_utf16() {
     let dir = workspace("utf16");
     let mut client = start_fake_server(&dir, &[]);
     let path = dir.join("main.go");
@@ -211,20 +212,49 @@ fn position_requests_count_columns_in_utf16() {
     let text = format!("package main\n\nfunc main() {{\n{line}\n}}\n");
     std::fs::write(&path, &text).unwrap();
     client.did_open_text(&path, "go", 1, &text).unwrap();
+    // Not open in the client, like a definition in another package: its columns are
+    // converted with the file on disk.
+    std::fs::write(
+        dir.join("other.go"),
+        "package main\r\n\r\n/* 😀😀 */ var z = 1\r\n",
+    )
+    .unwrap();
 
     // The caret on `cd`: character 23 of line 4, 1-based; UTF-16 column 26, 0-based.
     let (line_no, col) = (4, 23);
     let file = path.as_path();
     client.hover(file, line_no, col).unwrap();
-    client.goto_definition(file, line_no, col).unwrap();
+    let definition = client.goto_definition(file, line_no, col).unwrap();
     client.goto_type_definition(file, line_no, col).unwrap();
     client.goto_implementation(file, line_no, col).unwrap();
-    client.references(file, line_no, col, true).unwrap();
+    let references = client.references(file, line_no, col, true).unwrap();
     client.completion(file, line_no, col).unwrap();
     client.signature_help(file, line_no, col).unwrap();
-    client.document_highlight(file, line_no, col).unwrap();
-    client.prepare_rename(file, line_no, col).unwrap();
+    let highlights = client.document_highlight(file, line_no, col).unwrap();
+    let prepared = client.prepare_rename(file, line_no, col).unwrap().unwrap();
     client.rename_workspace(file, line_no, col, "ef").unwrap();
+
+    // `z` in other.go: UTF-16 columns 15..16, characters 14..15 (1-based).
+    let cols = |l: &glcode_lsp::LspLocation| (l.start_line, l.start_col, l.end_line, l.end_col);
+    assert_eq!(
+        definition.iter().map(cols).collect::<Vec<_>>(),
+        [(3, 14, 3, 15)]
+    );
+    // `cd` in main.go: UTF-16 columns 26..28, characters 23..25 (1-based).
+    assert_eq!(
+        references.iter().map(cols).collect::<Vec<_>>(),
+        [(3, 14, 3, 15), (4, 23, 4, 25)]
+    );
+    let h = &highlights[0];
+    assert_eq!(
+        (h.start_line, h.start_col, h.end_line, h.end_col),
+        (4, 23, 4, 25)
+    );
+    let p = &prepared;
+    assert_eq!(
+        (p.start_line, p.start_col, p.end_line, p.end_col),
+        (4, 23, 4, 25)
+    );
 
     let at = r#""position":{"character":26,"line":3}"#;
     let log = [
@@ -611,20 +641,56 @@ fn fake_server(mode: Mode) {
                     ]),
                 ),
             ])),
-            // A request at a position: log its parameters (except the document) and find
-            // nothing there.
+            // A request at a position: log its parameters (except the document) and answer
+            // like `answer_at`.
             (method, Some(id)) if msg.get("params").and_then(|p| p.get("position")).is_some() => {
+                let doc = text_document_uri(&msg);
                 let mut params = msg.get("params").cloned().unwrap_or(JsonValue::Null);
                 if let JsonValue::Object(map) = &mut params {
                     map.remove("textDocument");
                 }
                 log.push(format!("{method} {}", params.to_json_string()));
                 send(publish_log(&log));
-                send(message(vec![("id", id), ("result", JsonValue::Null)]));
+                let result = answer_at(method, &doc, &root_uri);
+                send(message(vec![("id", id), ("result", result)]));
             }
             ("exit", None) => return,
             _ => {}
         }
+    }
+}
+
+/// What the fake server finds at any position, in UTF-16 columns: `cd` on line 4 of the
+/// requested document (26..28) and `z` on line 3 of `other.go` (15..16), both after emoji.
+fn answer_at(method: &str, doc: &str, root_uri: &str) -> JsonValue {
+    let range = |line: f64, from: f64, to: f64| {
+        let pos = |character: f64| {
+            JsonValue::obj([
+                ("line", JsonValue::Number(line)),
+                ("character", JsonValue::Number(character)),
+            ])
+        };
+        JsonValue::obj([("start", pos(from)), ("end", pos(to))])
+    };
+    let location = |uri: String, range: JsonValue| {
+        JsonValue::obj([("uri", JsonValue::String(uri)), ("range", range)])
+    };
+    let other = || {
+        let uri = format!("{}/other.go", root_uri.trim_end_matches('/'));
+        location(uri, range(2.0, 15.0, 16.0))
+    };
+    let cd = || range(3.0, 26.0, 28.0);
+    match method {
+        "textDocument/definition" => other(),
+        "textDocument/references" => JsonValue::Array(vec![other(), location(doc.into(), cd())]),
+        "textDocument/documentHighlight" => {
+            JsonValue::Array(vec![JsonValue::obj([("range", cd())])])
+        }
+        "textDocument/prepareRename" => JsonValue::obj([
+            ("range", cd()),
+            ("placeholder", JsonValue::String("cd".into())),
+        ]),
+        _ => JsonValue::Null,
     }
 }
 
