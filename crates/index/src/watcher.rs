@@ -158,6 +158,11 @@ impl WorkspaceWatcher {
         self.seeded
     }
 
+    /// Whether the baseline has `rel`: a file the scan tracks (not ignored or excluded).
+    pub fn tracks_file(&self, rel: &str) -> bool {
+        self.stamps.contains_key(rel)
+    }
+
     pub fn new(root: PathBuf, debounce: Duration) -> Self {
         Self::with_config(root, debounce, &ScanConfig::default())
     }

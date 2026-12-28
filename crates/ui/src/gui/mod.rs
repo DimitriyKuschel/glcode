@@ -543,6 +543,10 @@ enum WatchCmd {
     PollNow,
     /// A native file-system notification arrived (polled after a short debounce).
     FsEvent,
+    /// The IDE saved these files (workspace-relative): take their new stamps, so the save is
+    /// not reported as an external change. Unlike a resync this leaves changes others made
+    /// meanwhile to be reported, and costs a `stat` per file instead of another tree walk.
+    Saved(Vec<String>),
     Resync(ScanConfig),
     SwitchRoot(Box<WorkspaceWatcher>, ScanConfig),
     Stop,
@@ -622,6 +626,7 @@ impl FsWatchWorker {
                         None if notifier.is_some() => FS_SAFETY_POLL,
                         None => Duration::from_millis(750),
                     };
+                    let mut resync = None;
                     let poll = match cmd_rx.recv_timeout(timeout) {
                         Ok(WatchCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok(WatchCmd::SwitchRoot(seed, new_cfg)) => {
@@ -633,11 +638,22 @@ impl FsWatchWorker {
                             pending_since = Some(Instant::now());
                             false
                         }
-                        Ok(WatchCmd::Resync(new_cfg)) => {
-                            active_cfg = new_cfg;
-                            watcher.resync(&active_cfg);
-                            sync_watches(&mut notifier, &watcher);
+                        Ok(WatchCmd::Saved(paths)) => {
+                            // Only files the scan tracks: an ignored or excluded file added
+                            // here would be reported deleted by the next scan. A new file is
+                            // left to that scan as well.
+                            for rel in &paths {
+                                if watcher.tracks_file(rel) {
+                                    watcher.record_file(rel);
+                                }
+                            }
                             false
+                        }
+                        Ok(WatchCmd::Resync(new_cfg)) => {
+                            resync = Some(new_cfg);
+                            // A change seen but not scanned yet is reported first: the new
+                            // baseline would contain it, and it would never be reported.
+                            pending_since.is_some()
                         }
                         Ok(WatchCmd::FsEvent) => {
                             pending_since.get_or_insert_with(Instant::now);
@@ -657,6 +673,15 @@ impl FsWatchWorker {
                                 break;
                             }
                         }
+                    }
+                    // The scan above already took a new baseline with the same rules (an
+                    // unseeded watcher does not scan: it still needs the resync).
+                    if let Some(new_cfg) =
+                        resync.filter(|cfg| !(poll && watcher.is_seeded() && *cfg == active_cfg))
+                    {
+                        active_cfg = new_cfg;
+                        watcher.resync(&active_cfg);
+                        sync_watches(&mut notifier, &watcher);
                     }
                 }
             });
@@ -678,6 +703,12 @@ impl FsWatchWorker {
 
     fn resync(&self, cfg: ScanConfig) {
         let _ = self.cmd_tx.send(WatchCmd::Resync(cfg));
+    }
+
+    fn saved(&self, paths: Vec<String>) {
+        if !paths.is_empty() {
+            let _ = self.cmd_tx.send(WatchCmd::Saved(paths));
+        }
     }
 
     fn switch_root(&self, seed: WorkspaceWatcher, cfg: ScanConfig) {
@@ -3037,6 +3068,7 @@ impl App {
     }
 
     fn after_batch_save(self: &Rc<Self>, saved: &[String], auto: bool) {
+        self.fs_watch.saved(saved.to_vec());
         {
             let mut wb = self.state.borrow_mut();
             let prefix = if auto { "Auto-saved" } else { "Saved" };
@@ -3053,7 +3085,6 @@ impl App {
         panels::refresh_project_tree(self);
         self.refresh_header();
         self.refresh_editor_chrome();
-        self.resync_fs_watcher();
     }
 
     fn schedule_structure_refresh(self: &Rc<Self>) {
@@ -3099,8 +3130,7 @@ impl App {
             .state
             .borrow_mut()
             .sync_external_changes_and_git_status();
-        let cfg = self.state.borrow().scan_config();
-        self.fs_watch.resync(cfg);
+        self.adopt_workbench_fs_baseline();
         let refreshed_tree = report.fs_changed
             || report.git_changed
             || !report.reloaded_tabs.is_empty()
@@ -3114,16 +3144,28 @@ impl App {
         self.fs_watch.resync(cfg);
     }
 
+    /// Hands the workbench's baseline to the background watcher after the workbench has just
+    /// scanned the tree itself. A resync would walk the tree again and report what the
+    /// workbench has already applied (after a Git checkout: every file it changed); changes
+    /// made since the workbench's scan are still reported.
+    fn adopt_workbench_fs_baseline(&self) {
+        let (seed, cfg) = {
+            let wb = self.state.borrow();
+            (wb.seeded_watcher(), wb.scan_config())
+        };
+        if seed.is_seeded() {
+            self.fs_watch.switch_root(seed, cfg);
+        } else {
+            self.fs_watch.resync(cfg);
+        }
+    }
+
     /// Full unconditional synchronization from disk ("Reload All from Disk" / `Ctrl+Alt+Y`):
     /// refreshes file tree, index, open clean tabs, Git status/graph/branches, and Services.
     pub(crate) fn synchronize_from_disk(self: &Rc<Self>) {
         let _ = self.fs_watch.drain_merged();
-        let cfg = {
-            let mut wb = self.state.borrow_mut();
-            wb.reload_from_disk();
-            wb.scan_config()
-        };
-        self.fs_watch.resync(cfg);
+        self.state.borrow_mut().reload_from_disk();
+        self.adopt_workbench_fs_baseline();
         self.refresh_all();
         self.editor.canvas.queue_draw();
         if self.editor.split_box.is_visible() {
@@ -3234,6 +3276,9 @@ impl App {
             match resp {
                 gtk::ResponseType::Yes => {
                     let res = self.state.borrow_mut().save_tab(cur_idx);
+                    if res.is_ok() {
+                        self.fs_watch.saved(vec![name.clone()]);
+                    }
                     if let Err(err) = res {
                         self.refresh_status();
                         self.show_error_dialog(&self.t("ui-unsaved-title"), &err);
@@ -4253,20 +4298,23 @@ impl App {
         } else {
             None
         };
-        let res = {
+        let (res, rel) = {
             let mut wb = self.state.borrow_mut();
+            let idx = save_split_idx.unwrap_or(wb.active_tab);
+            let rel = wb.open_tabs.get(idx).map(|t| t.rel_path.clone());
             if let Some(sec) = save_split_idx {
                 let orig = wb.active_tab;
                 wb.active_tab = sec;
                 let r = wb.save_active_file();
                 wb.active_tab = orig;
-                r
+                (r, rel)
             } else {
-                wb.save_active_file()
+                (wb.save_active_file(), rel)
             }
         };
-        if let Err(err) = res {
-            self.state.borrow_mut().status_message = err;
+        match res {
+            Ok(()) => self.fs_watch.saved(rel.into_iter().collect()),
+            Err(err) => self.state.borrow_mut().status_message = err,
         }
         self.state.borrow_mut().refresh_git();
         panels::refresh_todos(self);
@@ -4277,7 +4325,6 @@ impl App {
         panels::refresh_structure(self);
         self.refresh_header();
         self.refresh_editor_chrome();
-        self.resync_fs_watcher();
     }
 
     pub(crate) fn sync_run_controls(&self) {
@@ -5540,6 +5587,76 @@ mod fs_watch_worker_tests {
         let settled = worker.scan_count();
         std::thread::sleep(Duration::from_millis(800));
         assert!(worker.scan_count() <= settled + 1);
+        worker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A workspace with `a.go`, `b.go` and an ignored `debug.log`, and a worker watching it,
+    /// ready for events.
+    fn watched_workspace(tag: &str) -> (std::path::PathBuf, FsWatchWorker) {
+        let dir = std::env::temp_dir().join(format!("glcode-watch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.go", "b.go", "debug.log"] {
+            std::fs::write(dir.join(f), "package main\n").unwrap();
+        }
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        let cfg = ScanConfig::default();
+        let seed = WorkspaceWatcher::with_config(dir.clone(), Duration::ZERO, &cfg);
+        let worker = FsWatchWorker::spawn(seed, cfg);
+        std::thread::sleep(Duration::from_millis(300));
+        (dir, worker)
+    }
+
+    /// Everything the worker reports within `wait`, as one debug string.
+    fn reported(worker: &FsWatchWorker, wait: Duration) -> String {
+        let deadline = Instant::now() + wait;
+        let mut all = String::new();
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            if let Some(delta) = worker.drain_merged() {
+                all.push_str(&format!("{delta:?}"));
+            }
+        }
+        all
+    }
+
+    /// An agent writes `b.go` while the IDE saves `a.go` (#25): the save must not hide the
+    /// agent's change, and must not be reported as an external change itself. Saving an
+    /// ignored file must not make the next scan report it deleted.
+    #[test]
+    fn a_save_does_not_hide_an_external_change_made_meanwhile() {
+        let (dir, worker) = watched_workspace("save");
+        std::fs::write(dir.join("b.go"), "package main\n\n// TODO: check\n").unwrap();
+        std::fs::write(dir.join("a.go"), "package main\n\nfunc main() {}\n").unwrap();
+        std::fs::write(dir.join("debug.log"), "saved from a tab\n").unwrap();
+        worker.saved(vec!["a.go".into(), "debug.log".into()]);
+
+        let seen = reported(&worker, Duration::from_secs(2));
+        assert!(
+            seen.contains("b.go"),
+            "the external change is reported: {seen}"
+        );
+        assert!(!seen.contains("a.go"), "the IDE's own save is not: {seen}");
+        assert!(!seen.contains("debug.log"), "nor the ignored file: {seen}");
+        worker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resync (after a Project view file operation) takes a new baseline of the tree. A change
+    /// seen just before it, still waiting for its scan, is reported instead of becoming part of
+    /// that baseline.
+    #[test]
+    fn a_resync_reports_a_change_that_is_waiting_for_its_scan() {
+        let (dir, worker) = watched_workspace("resync");
+        std::fs::write(dir.join("b.go"), "package main\n\n// TODO: check\n").unwrap();
+        // The native event, queued ahead of the resync (as when it arrives within the
+        // debounce), without depending on how fast inotify delivers it.
+        worker.cmd_tx.send(super::WatchCmd::FsEvent).unwrap();
+        worker.resync(ScanConfig::default());
+
+        let seen = reported(&worker, Duration::from_secs(1));
+        assert!(seen.contains("b.go"), "the change is reported: {seen}");
         worker.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
