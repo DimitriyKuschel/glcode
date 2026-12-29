@@ -320,6 +320,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `editor.languages`: a language's own indentation applies to its files, others keep the
+    /// editor's.
+    #[test]
+    fn indentation_follows_the_language_of_the_file() {
+        use glcode_core::settings::IndentSettings;
+        let dir = std::env::temp_dir().join(format!("glcode-lang-indent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.py"), "x\n").unwrap();
+        std::fs::write(dir.join("lib.rs"), "x\n").unwrap();
+        let mut wb = WorkbenchState::open_workspace(&dir).unwrap();
+        // Go indents with tabs, as gofmt does, unless the settings say otherwise.
+        assert_eq!(wb.settings.editor.indent_for("go"), (4, false));
+        wb.settings.editor.languages.insert(
+            "python".into(),
+            IndentSettings {
+                tab_size: Some(2),
+                insert_spaces: None,
+            },
+        );
+        for (file, indented) in [("app.py", "  x\n"), ("lib.rs", "    x\n")] {
+            wb.open_file(file, Some(1)).unwrap();
+            wb.indent_lines(false).unwrap();
+            assert_eq!(
+                wb.active_tab().unwrap().doc.buffer.to_string(),
+                indented,
+                "{file}"
+            );
+        }
+        assert_eq!(wb.indent_of(wb.active_tab), (4, true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `editor.trim_trailing_whitespace` and `editor.insert_final_newline`: off by default;
     /// Save and Save All apply them, auto-save does not.
     #[test]

@@ -2931,10 +2931,9 @@ impl App {
                 c.status_pos_btn.show();
                 c.status_lang.set_text(wb.active_language_label());
                 c.status_lang.show();
-                let indent = if wb.settings.editor.insert_spaces {
-                    format!("{} spaces", wb.settings.editor.tab_size)
-                } else {
-                    "Tab".to_string()
+                let indent = match wb.indent_of(wb.active_tab) {
+                    (tab_size, true) => format!("{tab_size} spaces"),
+                    (_, false) => "Tab".to_string(),
                 };
                 c.status_indent.set_text(&indent);
                 c.status_indent.show();

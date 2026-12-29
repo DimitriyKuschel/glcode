@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use glcode_core::settings::{EditorSettings, Settings, TerminalSettings};
+use glcode_core::settings::{EditorSettings, IndentSettings, Settings, TerminalSettings};
+use glcode_editor::EditorLanguage;
 use gtk::prelude::*;
 
 use super::editor::{
@@ -35,6 +36,9 @@ const SCROLLBACK_LINES_MAX: usize = 100_000;
 
 /// The widest right margin the dialog offers, in columns.
 const RIGHT_MARGIN_MAX: usize = 400;
+
+/// The id of "All languages" in the Indentation list; no language has it.
+const ALL_LANGUAGES: &str = "*";
 
 const PREVIEW_TEXT: &str = "func greet(name string) string {
 \tif name == \"\" {
@@ -188,13 +192,36 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         &scrollback,
     );
 
-    // Indentation
+    // Indentation: for all languages, or for one with its own.
     form.section(&app.t("settings-indentation"));
+    let language_options: Vec<(&str, String)> =
+        std::iter::once((ALL_LANGUAGES, app.t("settings-all-languages")))
+            .chain(
+                EditorLanguage::ALL
+                    .iter()
+                    .map(|l| (l.id(), l.name().to_string())),
+            )
+            .collect();
+    let indent_language = choice(&language_options, ALL_LANGUAGES);
+    form.row("", &app.t("settings-indent-language"), &indent_language);
+    let own_indent = gtk::CheckButton::with_label(&app.t("settings-own-indent"));
+    own_indent.set_tooltip_text(Some(&app.t("settings-own-indent-hint")));
+    form.row("", "", &own_indent);
+    // The rows take no key: which options the project sets depends on the language, and
+    // `sync_indent` shows the note for them.
     let tab_size = spin(1.0, 16.0, 1.0, 0, s.editor.tab_size as f32);
-    form.row("editor.tab_size", &app.t("settings-tab-size"), &tab_size);
+    form.row("", &app.t("settings-tab-size"), &tab_size);
     let insert_spaces = gtk::CheckButton::with_label(&app.t("settings-insert-spaces"));
     insert_spaces.set_active(s.editor.insert_spaces);
-    form.row("editor.insert_spaces", "", &insert_spaces);
+    form.row("", "", &insert_spaces);
+    let indent_note = gtk::Label::new(Some(&form.note));
+    add_class(&indent_note, "glc-muted");
+    indent_note.set_tooltip_text(Some(&form.note_hint));
+    indent_note.set_halign(gtk::Align::Start);
+    indent_note.set_no_show_all(true);
+    // Without a caption, so that the row takes no room while the note is hidden.
+    form.grid.attach(&indent_note, 1, form.rows, 2, 1);
+    form.rows += 1;
 
     // Display
     form.section(&app.t("settings-display"));
@@ -307,6 +334,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         &ui_family,
         &editor_family,
         &terminal_family,
+        &indent_language,
         &show_whitespace,
         &caret_shape,
     ] {
@@ -410,10 +438,102 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             ed.change(|s| &mut s.terminal.scrollback_lines, sb.value() as usize)
         });
     }
+    // Shows the selected language's indentation; its controls are greyed out while it has none
+    // of its own, and options set by the project stay read-only.
+    let indent_syncing = Rc::new(Cell::new(false));
+    let sync_indent = {
+        let (app, syncing) = (Rc::clone(app), Rc::clone(&indent_syncing));
+        let project_keys = form.project_keys.clone();
+        let (language, own, size, spaces, note) = (
+            indent_language.clone(),
+            own_indent.clone(),
+            tab_size.clone(),
+            insert_spaces.clone(),
+            indent_note.clone(),
+        );
+        Rc::new(move || {
+            let id = language.active_id().unwrap_or_else(|| ALL_LANGUAGES.into());
+            let ((size_now, spaces_now), has_own) = {
+                let wb = app.state.borrow();
+                let es = &wb.settings.editor;
+                (es.indent_for(&id), es.languages.contains_key(id.as_str()))
+            };
+            let all = id == ALL_LANGUAGES;
+            let key = |option: &str| {
+                if all {
+                    format!("editor.{option}")
+                } else {
+                    format!("editor.languages.{id}.{option}")
+                }
+            };
+            let locked = |option: &str| project_keys.contains(&key(option));
+            let editable = all || has_own;
+            syncing.set(true);
+            size.set_value(size_now as f64);
+            spaces.set_active(spaces_now);
+            own.set_active(!all && has_own);
+            own.set_sensitive(!all && !locked("tab_size") && !locked("insert_spaces"));
+            size.set_sensitive(editable && !locked("tab_size"));
+            spaces.set_sensitive(editable && !locked("insert_spaces"));
+            note.set_visible(locked("tab_size") || locked("insert_spaces"));
+            syncing.set(false);
+        })
+    };
     {
-        let ed = writer.clone();
+        let sync = Rc::clone(&sync_indent);
+        indent_language.connect_changed(move |_| sync());
+    }
+    {
+        let (ed, syncing, sync) = (
+            writer.clone(),
+            Rc::clone(&indent_syncing),
+            Rc::clone(&sync_indent),
+        );
+        let (app, language) = (Rc::clone(app), indent_language.clone());
+        own_indent.connect_toggled(move |chk| {
+            let Some(id) = language.active_id().filter(|id| id != ALL_LANGUAGES) else {
+                return;
+            };
+            if syncing.get() {
+                return;
+            }
+            let id = id.to_string();
+            if chk.is_active() {
+                // It starts from the indentation the language has now, as the dialog shows it.
+                let (tab_size, insert_spaces) = app.state.borrow().settings.editor.indent_for(&id);
+                let own = IndentSettings {
+                    tab_size: Some(tab_size),
+                    insert_spaces: Some(insert_spaces),
+                };
+                ed.edit(|s| {
+                    s.editor.languages.insert(id.clone(), own.clone());
+                });
+            } else {
+                ed.edit(|s| {
+                    s.editor.languages.remove(&id);
+                });
+            }
+            sync();
+        });
+    }
+    {
+        let (ed, syncing) = (writer.clone(), Rc::clone(&indent_syncing));
+        let language = indent_language.clone();
         tab_size.connect_value_changed(move |sb| {
-            ed.change(|s| &mut s.editor.tab_size, sb.value() as usize)
+            if syncing.get() {
+                return;
+            }
+            let size = sb.value() as usize;
+            match language.active_id().filter(|id| id != ALL_LANGUAGES) {
+                None => ed.change(|s| &mut s.editor.tab_size, size),
+                Some(id) => ed.edit(|s| {
+                    s.editor
+                        .languages
+                        .entry(id.to_string())
+                        .or_default()
+                        .tab_size = Some(size)
+                }),
+            }
         });
     }
     {
@@ -423,11 +543,26 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         });
     }
     {
-        let ed = writer.clone();
+        let (ed, syncing) = (writer.clone(), Rc::clone(&indent_syncing));
+        let language = indent_language.clone();
         insert_spaces.connect_toggled(move |chk| {
-            ed.change(|s| &mut s.editor.insert_spaces, chk.is_active())
+            if syncing.get() {
+                return;
+            }
+            let spaces = chk.is_active();
+            match language.active_id().filter(|id| id != ALL_LANGUAGES) {
+                None => ed.change(|s| &mut s.editor.insert_spaces, spaces),
+                Some(id) => ed.edit(|s| {
+                    s.editor
+                        .languages
+                        .entry(id.to_string())
+                        .or_default()
+                        .insert_spaces = Some(spaces)
+                }),
+            }
         });
     }
+    sync_indent();
     {
         let ed = writer.clone();
         show_whitespace.connect_changed(move |combo| {
@@ -500,6 +635,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             }
         });
     }
+    let (reset_project_keys, reset_sync_indent) = (form.project_keys.clone(), sync_indent);
     reset.connect_clicked(move |_| {
         writer.end_zoom();
         // Each control saves its own default; options set by the project stay read-only.
@@ -508,10 +644,12 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             EditorSettings::default(),
             TerminalSettings::default(),
         );
-        // First, so that the terminal's font and size below are editable again.
+        // First, so that the terminal's font and size below are editable again, and the tab
+        // size and spaces are the ones for all languages.
         if editor_font_check.is_sensitive() {
             editor_font_check.set_active(t.use_editor_font);
         }
+        indent_language.set_active_id(Some(ALL_LANGUAGES));
         let set_family = |combo: &gtk::ComboBoxText, family: &str| {
             if let Some(entry) = combo_entry(combo).filter(|_| combo.is_sensitive()) {
                 entry.set_text(family);
@@ -560,6 +698,22 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             caret_shape.set_active_id(Some(&e.caret_shape));
             writer.change(|s| &mut s.editor.caret_shape, e.caret_shape.clone());
         }
+        // Languages lose their own indentation, except the options the project sets.
+        writer.edit(|s| {
+            s.editor.languages.retain(|id, own| {
+                let user = |option: &str| {
+                    !reset_project_keys.contains(&format!("editor.languages.{id}.{option}"))
+                };
+                if user("tab_size") {
+                    own.tab_size = None;
+                }
+                if user("insert_spaces") {
+                    own.insert_spaces = None;
+                }
+                own.tab_size.is_some() || own.insert_spaces.is_some()
+            })
+        });
+        reset_sync_indent();
     });
 
     dialog.show_all();
@@ -611,13 +765,15 @@ impl Writer {
 
     /// Sets the option that `field` points to, unless it already has `value`.
     fn change<T: Clone + PartialEq>(&self, field: fn(&mut Settings) -> &mut T, value: T) {
-        let result = {
-            let mut wb = self.app.state.borrow_mut();
-            if *field(&mut wb.settings) == value {
-                return;
-            }
-            wb.edit_user_settings(|s| *field(s) = value.clone())
-        };
+        if *field(&mut self.app.state.borrow_mut().settings) == value {
+            return;
+        }
+        self.edit(|s| *field(s) = value.clone());
+    }
+
+    /// Applies `edit` to the settings and saves it, for a change no single field names.
+    fn edit(&self, edit: impl Fn(&mut Settings)) {
+        let result = self.app.state.borrow_mut().edit_user_settings(edit);
         if let Err(err) = result {
             let mut wb = self.app.state.borrow_mut();
             wb.status_message = wb

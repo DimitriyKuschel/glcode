@@ -1195,7 +1195,7 @@ pub fn format_code_builtin(
     {
         return None;
     }
-    let unit = if lang == Language::Go || !insert_spaces {
+    let unit = if !insert_spaces {
         "\t".to_string()
     } else {
         " ".repeat(tab_size.max(1))
@@ -1726,7 +1726,7 @@ mod builtin_formatter_safety_tests {
                 ""
             };
             let src = format!("{open_tag}f({{\ns: {literal},\n}})\n");
-            let out = format_code_builtin(&src, path, 2, true).unwrap();
+            let out = format_code_builtin(&src, path, 2, !path.ends_with(".go")).unwrap();
             assert!(
                 out.contains(&format!("s: {literal},\n}})")),
                 "{path}: {out}"
@@ -1794,7 +1794,9 @@ mod builtin_formatter_safety_tests {
                 "impl<T> Foo for Bar<T>\nwhere\n    T: Clone,\n    T: Copy,\n{\n    fn f() {}\n}\n",
             ),
         ] {
-            assert_eq!(format_code_builtin(src, path, tab, true), None, "{path}");
+            // Go indents with tabs, as the settings give it.
+            let spaces = !path.ends_with(".go");
+            assert_eq!(format_code_builtin(src, path, tab, spaces), None, "{path}");
         }
 
         // The statement is re-indented and its continuation keeps its extra indentation.
@@ -1842,8 +1844,9 @@ mod builtin_formatter_safety_tests {
                 "a {\n  color: red;\n}\n.b {\n  color: blue;\n}\n",
             ),
         ] {
+            let spaces = !path.ends_with(".go");
             assert_eq!(
-                format_code_builtin(src, path, tab, true).as_deref(),
+                format_code_builtin(src, path, tab, spaces).as_deref(),
                 Some(formatted),
                 "{path}"
             );
@@ -1858,7 +1861,7 @@ mod builtin_formatter_safety_tests {
             ("a.ts", "const ok = a ===\n    b;\n"),
             ("a.TSX", "const a = (\n    <ul>\n        <li>x</li>\n    </ul>\n);\n"),
         ] {
-            assert_eq!(format_code_builtin(src, path, 2, true), None, "{path}");
+            assert_eq!(format_code_builtin(src, path, 2, !path.ends_with(".go")), None, "{path}");
         }
         let bom = "\u{feff}<?php\nfunction f() {\nreturn 1;\n}\n";
         assert_eq!(
@@ -1891,7 +1894,7 @@ mod builtin_formatter_safety_tests {
             ("a.js", 4, "function f() {\n    const s = foo(`\n        hello\n    `)\n        .trim();\n}\n"),
             ("a.js", 4, "function f() {\n    const s = `\n        hello\n    ` +\n        \"world\";\n}\n"),
         ] {
-            assert_eq!(format_code_builtin(src, path, tab, true), None, "{path}: {src}");
+            assert_eq!(format_code_builtin(src, path, tab, !path.ends_with(".go")), None, "{path}: {src}");
         }
         for (path, src, formatted) in [
             (
@@ -1918,7 +1921,7 @@ mod builtin_formatter_safety_tests {
             ),
         ] {
             assert_eq!(
-                format_code_builtin(src, path, 4, true).as_deref(),
+                format_code_builtin(src, path, 4, !path.ends_with(".go")).as_deref(),
                 Some(formatted),
                 "{path}"
             );
@@ -1939,7 +1942,11 @@ mod builtin_formatter_safety_tests {
             ("a.md", "one  \ntwo\n"),
             ("a.py", "def f():\n    pass\n\n\ndef g():\n    pass\n"),
         ] {
-            assert_eq!(format_code_builtin(src, path, 4, true), None, "{path}");
+            assert_eq!(
+                format_code_builtin(src, path, 4, !path.ends_with(".go")),
+                None,
+                "{path}"
+            );
         }
     }
 
