@@ -1,5 +1,5 @@
 //! Settings dialog for text in the interface, the editor and the terminal: font, size, line
-//! height, indentation and the terminal's scrollback. A change applies to the window, the open editors and terminals at
+//! height, indentation, the editor's right margin and the terminal's scrollback. A change applies to the window, the open editors and terminals at
 //! once and is saved to the user's `settings.toml`. An option that the project's
 //! `.glcode/settings.toml` sets is shown read-only, with a note: the project's value wins over
 //! the user's.
@@ -22,6 +22,9 @@ const RESTYLE_DELAY: Duration = Duration::from_millis(400);
 
 /// The most scrollback lines the dialog offers per terminal: a 200-column line takes a few KB.
 const SCROLLBACK_LINES_MAX: usize = 100_000;
+
+/// The widest right margin the dialog offers, in columns.
+const RIGHT_MARGIN_MAX: usize = 400;
 
 const PREVIEW_TEXT: &str = "func greet(name string) string {
 \tif name == \"\" {
@@ -148,6 +151,22 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     insert_spaces.set_active(s.editor.insert_spaces);
     form.row("editor.insert_spaces", "", &insert_spaces);
 
+    // Display
+    form.section(&app.t("settings-display"));
+    let right_margin = spin(
+        0.0,
+        RIGHT_MARGIN_MAX as f32,
+        1.0,
+        0,
+        s.editor.right_margin.min(RIGHT_MARGIN_MAX) as f32,
+    );
+    right_margin.set_tooltip_text(Some(&app.t("settings-right-margin-hint")));
+    form.row(
+        "editor.right_margin",
+        &app.t("settings-right-margin"),
+        &right_margin,
+    );
+
     content.pack_start(&form.grid, false, false, 0);
     let reset = gtk::Button::with_label(&app.t("settings-reset"));
     add_class(&reset, "glc-outline");
@@ -229,6 +248,12 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     }
     {
         let ed = writer.clone();
+        right_margin.connect_value_changed(move |sb| {
+            ed.change(|s| &mut s.editor.right_margin, sb.value() as usize)
+        });
+    }
+    {
+        let ed = writer.clone();
         insert_spaces.connect_toggled(move |chk| {
             ed.change(|s| &mut s.editor.insert_spaces, chk.is_active())
         });
@@ -273,6 +298,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             (&terminal_size, t.font_size),
             (&scrollback, t.scrollback_lines as f32),
             (&tab_size, e.tab_size as f32),
+            (&right_margin, e.right_margin as f32),
         ] {
             if spin.is_sensitive() {
                 spin.set_value(decimal(value));

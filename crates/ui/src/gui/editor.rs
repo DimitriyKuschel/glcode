@@ -738,6 +738,18 @@ impl EditorView {
             }
         });
 
+        // The right margin: under the text, over the line backgrounds, down to the bottom.
+        let right_margin = wb.settings.editor.right_margin;
+        let margin_x = Some((base_x + right_margin as f64 * m.char_w).floor())
+            .filter(|x| right_margin > 0 && *x > g.gutter_w && *x < g.text_right);
+        let draw_margin = |y: f64, h: f64| {
+            if let Some(x) = margin_x {
+                border.set(cr);
+                cr.rectangle(x, y, 1.0, h);
+                let _ = cr.fill();
+            }
+        };
+
         let mut prev_indent_cols = 0usize;
         for (row, &line0) in visible_slice.iter().enumerate() {
             let y = row as f64 * m.line_h;
@@ -892,6 +904,7 @@ impl EditorView {
                 let _ = cr.fill();
             }
 
+            draw_margin(y, m.line_h);
             gtk::render_layout(&sc, cr, base_x, y + m.text_dy, &layout);
 
             // Ctrl+Hover link underline
@@ -1017,6 +1030,10 @@ impl EditorView {
                     let _ = cr.fill();
                 }
             }
+        }
+        let rows_end = visible_slice.len() as f64 * m.line_h;
+        if rows_end < height {
+            draw_margin(rows_end, height - rows_end);
         }
         let _ = cr.restore();
 
