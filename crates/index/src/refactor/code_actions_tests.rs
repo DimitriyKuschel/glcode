@@ -741,6 +741,79 @@ fn words_reserved_elsewhere_are_names_in_rust_and_python() {
     assert!(out["lib.rs"].contains("S::create()"), "{}", out["lib.rs"]);
 }
 
+/// A PHP property is declared as `$count` and used as `$this->count` or `self::$n` (#55).
+/// Renaming it from any of these renames the others, and leaves `$count` variables alone.
+#[test]
+fn php_property_is_renamed_with_its_uses_not_variables() {
+    let src = "<?php\nclass A {\n    private ?int $count = 0;\n    public static $n = 1;\n    function f() { $this->count++; self::$n++; $count = $this->count; return $count; }\n}\nfunction g(A $a) { $count = 1; $n = 2; return $a->count + $count + $n; }\n";
+    let files = map_of(&[("a.php", src)]);
+    let rename = |at: &str, skip: usize, new_name: &str| {
+        let off = src.find(at).unwrap() + skip;
+        let plan =
+            with_snapshot(&files, |s| plan_rename_symbol(s, "a.php", off, new_name)).unwrap();
+        let optional: Vec<usize> = plan.optional_edits.iter().map(|e| e.start).collect();
+        (apply(&files, &plan).remove("a.php").unwrap(), optional)
+    };
+    let count_renamed = src
+        .replace("?int $count", "?int $total")
+        .replace("$this->count", "$this->total");
+    // `$a->count` may be another class's property: offered, not renamed.
+    let a_count = vec![src.find("$a->count").unwrap() + 4];
+    assert_eq!(
+        rename("$count = 0", 1, "$total"),
+        (count_renamed.clone(), a_count.clone())
+    );
+    assert_eq!(rename("->count++", 3, "total"), (count_renamed, a_count));
+
+    let n_renamed = src
+        .replace("static $n", "static $m")
+        .replace("self::$n", "self::$m");
+    assert_eq!(rename("$n = 1", 1, "$m"), (n_renamed.clone(), vec![]));
+    assert_eq!(rename("self::$n", 7, "m"), (n_renamed, vec![]));
+
+    // A variable is still renamed in its function only.
+    let (out, _) = rename("$count = 1", 1, "$c");
+    assert_eq!(
+        out,
+        src.replace("$count = 1", "$c = 1")
+            .replace("+ $count +", "+ $c +")
+    );
+
+    // `$` typed after the prefilled `$` is not doubled.
+    let off = src.find("$count = 0").unwrap() + 1;
+    assert!(with_snapshot(&files, |s| plan_rename_symbol(s, "a.php", off, "$$total")).is_err());
+}
+
+/// A declaration after an attribute, in a one-line class, and a parameter named like a static
+/// property: `self::$n` is the property, not the parameter.
+#[test]
+fn php_property_declarations_and_static_uses_are_told_from_variables() {
+    let src = "<?php\nclass A { #[Inject] private int $count = 0; public static $n = 1;\n    function f($n) { self::$n = $n; return $this->count + $n; }\n}\n";
+    let files = map_of(&[("a.php", src)]);
+    let rename = |at: &str, skip: usize, new_name: &str| {
+        let off = src.find(at).unwrap() + skip;
+        let plan =
+            with_snapshot(&files, |s| plan_rename_symbol(s, "a.php", off, new_name)).unwrap();
+        apply(&files, &plan).remove("a.php").unwrap()
+    };
+    assert_eq!(
+        rename("$count = 0", 1, "total"),
+        src.replace("int $count", "int $total")
+            .replace("->count", "->total")
+    );
+    assert_eq!(
+        rename("f($n)", 3, "$x"),
+        src.replace("f($n)", "f($x)")
+            .replace("= $n;", "= $x;")
+            .replace("+ $n;", "+ $x;")
+    );
+    assert_eq!(
+        rename("self::$n", 7, "m"),
+        src.replace("static $n", "static $m")
+            .replace("self::$n", "self::$m")
+    );
+}
+
 #[test]
 fn non_ascii_identifiers_are_renamed_whole() {
     let files = map_of(&[("a.py", "def naïve(x):\n    return x\n\nprint(naïve(1))\n")]);

@@ -1302,6 +1302,7 @@ pub fn plan_rename_symbol(
     let content = (snapshot.read)(rel_path).ok_or_else(|| format!("cannot read {rel_path}"))?;
     let (old_name, sym_start, _sym_end) =
         identifier_at(&content, offset, lang).ok_or("place caret on an identifier to rename")?;
+    let (old_name, sym_start) = php_property_name(&content, old_name, sym_start, lang);
 
     let new_name = normalize_ident_for_lang(new_name.trim(), &old_name, lang)?;
     if new_name == old_name {
@@ -1462,6 +1463,21 @@ pub fn plan_rename_symbol(
     Ok(plan)
 }
 
+/// A PHP property is declared as `$count` but used as `$this->count`: with the caret on its
+/// declaration or on `self::$count`, it is renamed by its bare name, which finds all uses.
+fn php_property_name(content: &str, name: String, at: usize, lang: Language) -> (String, usize) {
+    let Some(bare) = name.strip_prefix('$').filter(|_| lang == Language::Php) else {
+        return (name, at);
+    };
+    let declaration = member_declaration(bare, lang);
+    let members = TypeMembers::scan(content, bare, lang, declaration.as_ref());
+    if members.occurrences.iter().any(|&(s, _)| s == at + 1) {
+        (bare.to_string(), at + 1)
+    } else {
+        (name, at)
+    }
+}
+
 /// Sorts the edits and warns about the optional ones.
 fn finish_rename_plan(
     plan: &mut RefactorPlan,
@@ -1522,6 +1538,18 @@ impl<'a> TypeMembers<'a> {
             mask,
             declared_in: HashSet::new(),
         };
+        if lang == Language::Php && !ident.starts_with('$') {
+            // A property is declared as `$count` and used statically as `self::$count`; the name
+            // after the `$` is the member. A `$count` anywhere else is a variable.
+            let properties: Vec<_> =
+                find_code_ident_occurrences(src, &format!("${ident}"), lang, 0, src.len())
+                    .into_iter()
+                    .map(|(s, e)| (s + 1, e))
+                    .filter(|&(at, _)| is_member_access(src, at, lang) || members.declares(at))
+                    .collect();
+            members.occurrences.extend(properties);
+            members.occurrences.sort_unstable();
+        }
         members.declared_in = members
             .occurrences
             .iter()
@@ -1638,7 +1666,14 @@ fn member_declaration(ident: &str, lang: Language) -> Option<regex::Regex> {
         }
         Language::Java => format!(r"^[^=(]*[\w>\]]\s+({id})\s*[=;,(]"),
         Language::Python => format!(r"^\s*({id})\s*(?::|=[^=])"),
-        Language::Php => format!(r"\bfunction\s+&?({id})\s*\("),
+        // A method, or a property declared as `private ?int $count = 0;`. `declares` checks that
+        // it is in a class body and not in a function (a `static $n` variable, a parameter).
+        Language::Php => {
+            let dollar = if ident.starts_with('$') { "" } else { r"\$" };
+            format!(
+                r"(?:\bfunction\s+&?|\b(?:(?:public|protected|private|var|static|readonly|final|abstract)\s+)+(?:[?\w\\|&()]+\s+)?{dollar})({id})\s*(?:[(=;,{{]|$)"
+            )
+        }
         _ => return None,
     };
     regex::Regex::new(&pattern).ok()
@@ -1704,10 +1739,7 @@ fn is_import_line(src: &str, at: usize, lang: Language) -> bool {
 
 /// Identifier before `.` / `->` / `::` that qualifies the identifier starting at `ident_start`.
 fn member_qualifier(src: &str, ident_start: usize, lang: Language) -> Option<&str> {
-    if lang == Language::Php && src.as_bytes().get(ident_start) == Some(&b'$') {
-        return None;
-    }
-    let before = src[..ident_start].trim_end();
+    let before = code_before_member(src, ident_start, lang)?;
     let before = before
         .strip_suffix('.')
         .or_else(|| before.strip_suffix("->"))
@@ -1804,13 +1836,16 @@ fn normalize_ident_for_lang(
     if new_name.is_empty() {
         return Err("identifier name cannot be empty".into());
     }
-    let normalized =
-        if lang == Language::Php && old_name.starts_with('$') && !new_name.starts_with('$') {
-            format!("${new_name}")
-        } else {
-            new_name.to_string()
-        };
-    let check = normalized.strip_prefix('$').unwrap_or(&normalized);
+    // In PHP the `$` follows the old name: `$total` would name a variable, not a property.
+    let normalized = match (lang, old_name.starts_with('$')) {
+        (Language::Php, true) if !new_name.starts_with('$') => format!("${new_name}"),
+        (Language::Php, false) => new_name.strip_prefix('$').unwrap_or(new_name).to_string(),
+        _ => new_name.to_string(),
+    };
+    let check = match (lang, old_name.starts_with('$')) {
+        (Language::Php, false) => &normalized,
+        _ => normalized.strip_prefix('$').unwrap_or(&normalized),
+    };
     if check.is_empty()
         || !check
             .chars()
@@ -1836,11 +1871,30 @@ fn languages_compatible(a: Language, b: Language) -> bool {
     )
 }
 
-fn is_member_access(src: &str, ident_start: usize, lang: Language) -> bool {
-    if lang == Language::Php && src.as_bytes().get(ident_start) == Some(&b'$') {
-        return false;
-    }
+/// The code before the identifier at `ident_start`, which ends with `.`, `->` or `::` if it is a
+/// member. A PHP static property is `self::$count`: the code before `$count`, or before `count`
+/// as its bare name, is `self::`. `None` for a PHP variable.
+fn code_before_member(src: &str, ident_start: usize, lang: Language) -> Option<&str> {
     let before = src[..ident_start].trim_end();
+    if lang != Language::Php {
+        return Some(before);
+    }
+    if src.as_bytes().get(ident_start) == Some(&b'$') {
+        return before.ends_with("::").then_some(before);
+    }
+    Some(
+        before
+            .strip_suffix('$')
+            .map(str::trim_end)
+            .filter(|b| b.ends_with("::"))
+            .unwrap_or(before),
+    )
+}
+
+fn is_member_access(src: &str, ident_start: usize, lang: Language) -> bool {
+    let Some(before) = code_before_member(src, ident_start, lang) else {
+        return false;
+    };
     // `..` and `...` are a range and a spread: `0..len`, `f(...args)`.
     before.ends_with('.') && !before.ends_with("..")
         || before.ends_with("->")
