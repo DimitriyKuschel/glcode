@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::boolean_operand::{
-    boolean_operand_span, existing_negation, is_code_at, python_not_fits,
+    boolean_operand_span, existing_negation, is_code_at, python_not_fits, stands_alone,
 };
 use super::imports::{
     build_code_mask, format_code_edit, go_default_pkg_names, optimize_imports_edit,
@@ -260,6 +260,13 @@ fn is_ident_start(b: u8, lang: Language) -> bool {
 
 /// Extracts the identifier (and byte range) at `offset` in `src`.
 pub fn identifier_at(src: &str, offset: usize, lang: Language) -> Option<(String, usize, usize)> {
+    let (s, e) = word_at(src, offset, lang)?;
+    let word = &src[s..e];
+    (!is_keyword(word, lang)).then(|| (word.to_string(), s, e))
+}
+
+/// Byte range of the identifier or keyword at `offset` in `src`.
+fn word_at(src: &str, offset: usize, lang: Language) -> Option<(usize, usize)> {
     let bytes = src.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -287,14 +294,7 @@ pub fn identifier_at(src: &str, offset: usize, lang: Language) -> Option<(String
         e += 1;
     }
     let word = &src[s..e];
-    if word.is_empty()
-        || word == "$"
-        || !is_ident_start(word.as_bytes()[0], lang)
-        || is_keyword(word, lang)
-    {
-        return None;
-    }
-    Some((word.to_string(), s, e))
+    (word != "$" && is_ident_start(word.as_bytes()[0], lang)).then_some((s, e))
 }
 
 /// Whether `word` cannot be a symbol's name in `lang`: a reserved word of that language, or
@@ -4333,6 +4333,37 @@ pub fn plan_copy_file_or_class(
 // 16. Pull Up / Push Down, 17. Unwrap Statement, 18. Quick Intentions
 // ========================================================================================
 
+/// The other boolean literal, if `word` is one in `lang`. PHP literals are case-insensitive and
+/// keep their spelling: `TRUE` becomes `FALSE`.
+fn inverted_bool_literal(word: &str, lang: Language) -> Option<String> {
+    let other = match lang {
+        Language::Python => match word {
+            "True" => "False",
+            "False" => "True",
+            _ => return None,
+        },
+        Language::Php if word.eq_ignore_ascii_case("true") => "false",
+        Language::Php if word.eq_ignore_ascii_case("false") => "true",
+        Language::Go
+        | Language::Rust
+        | Language::TypeScript
+        | Language::JavaScript
+        | Language::Java => match word {
+            "true" => "false",
+            "false" => "true",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(if word.bytes().all(|b| b.is_ascii_uppercase()) {
+        other.to_ascii_uppercase()
+    } else if word.starts_with(|c: char| c.is_ascii_uppercase()) {
+        other[..1].to_ascii_uppercase() + &other[1..]
+    } else {
+        other.to_string()
+    })
+}
+
 /// Inverts the boolean construct *at the caret*: a `true`/`false` literal, a comparison
 /// operator (`==` ↔ `!=`, `<` ↔ `>=`, ...), or the operand the identifier at the caret belongs
 /// to (`cfg.enabled` ↔ `!cfg.enabled`).
@@ -4355,17 +4386,14 @@ pub fn plan_invert_boolean(content: &str, rel_path: &str, offset: usize) -> Opti
     // Words in strings and comments are not code to negate.
     let code_ident = identifier_at(content, pos, lang).filter(|&(_, s, _)| is_code_at(&mask, s));
 
-    // Boolean literal: the whole identifier at the caret must be the literal (`isTrueValue`
-    // contains "True" but is not a literal).
-    if let Some((word, s, e)) = code_ident.clone() {
-        let swapped = match word.as_str() {
-            "true" if lang != Language::Python => Some("false"),
-            "false" if lang != Language::Python => Some("true"),
-            "True" if lang == Language::Python => Some("False"),
-            "False" if lang == Language::Python => Some("True"),
-            _ => None,
-        };
-        if let Some(b) = swapped {
+    // Boolean literal: the whole word at the caret must be the literal (`isTrueValue` contains
+    // "True" but is not a literal). Literals are keywords, which `identifier_at` skips.
+    let literal = word_at(content, pos, lang).filter(|&(s, e)| {
+        is_code_at(&mask, s) && stands_alone(content.as_bytes(), &mask, s, e, lang)
+    });
+    if let Some((s, e)) = literal {
+        let word = &content[s..e];
+        if let Some(b) = inverted_bool_literal(word, lang) {
             return Some(RefactorPlan {
                 title: format!("Invert Boolean '{word}' → '{b}'"),
                 edits: vec![make_edit(
