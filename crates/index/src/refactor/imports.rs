@@ -1203,11 +1203,28 @@ pub fn format_code_builtin(
     let crlf = content.matches("\r\n").count() * 2 > content.matches('\n').count();
     let newline = if crlf { "\r\n" } else { "\n" };
     let mask = build_code_mask(content, lang);
+    if has_markup(content, &mask, rel_path, lang) {
+        return None;
+    }
+    let indent_of = |width: usize| match unit.as_str() {
+        "\t" => "\t".repeat(width / tab_size.max(1)) + &" ".repeat(width % tab_size.max(1)),
+        _ => " ".repeat(width),
+    };
 
+    // A line that opens brackets opens a block: the lines in it are indented one unit more than
+    // that line, and the line that closes it as much as that line. A continuation line (a
+    // method chain, an operator, Rust `where` bounds) keeps its extra indentation over the line
+    // that starts its statement in the block.
+    let mut blocks = vec![Block::root()];
     let mut out_lines: Vec<String> = Vec::new();
-    let mut depth = 0usize;
     let mut blank_run = 0usize;
     let mut offset = 0usize;
+    // Comment lines take the indentation of the code line after them.
+    let mut pending_comments: Vec<usize> = Vec::new();
+    let chains = !matches!(lang, Language::Css | Language::Json);
+    let mut asks_continuation = false;
+    let mut can_continue = false;
+    let mut in_where = false;
 
     for raw_with_end in content.split_inclusive('\n') {
         let line_start = offset;
@@ -1221,7 +1238,28 @@ pub fn format_code_builtin(
         if starts_in_literal {
             out_lines.push(raw.to_string());
             blank_run = 0;
-            depth = adjust_depth(depth, content, &mask, line_start, line_start + raw.len());
+            let inner = blocks.last().map_or(String::new(), |b| b.inner.clone());
+            let tail = code_tail(raw, line_start, &mask, lang);
+            // Code after the end of a literal or comment (`*/ if (a) {`, `` `) ``).
+            if tail.is_some() {
+                for i in pending_comments.drain(..) {
+                    out_lines[i] = format!("{inner}{}", out_lines[i]);
+                }
+            }
+            let opened = apply_brackets(
+                &mut blocks,
+                content,
+                &mask,
+                line_start,
+                line_start + raw.len(),
+                &inner,
+                &unit,
+            );
+            if let Some(tail) = tail {
+                asks_continuation = ends_continuation(tail, lang);
+                can_continue = !opened && !tail.ends_with([';', ',', '{', '(', '[']);
+                in_where &= !tail.ends_with([';', '{', '}']);
+            }
             continue;
         }
 
@@ -1239,7 +1277,18 @@ pub fn format_code_builtin(
 
         let trimmed = line.trim_start();
         let trimmed_start = line_start + (raw.len() - raw.trim_start().len());
-        // Leading closing delimiters (in code) dedent this line.
+        // A comment line has no code (`/* a */ if (b) {` has).
+        let is_comment = (trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || lang == Language::Php && trimmed.starts_with('#') && !trimmed.starts_with("#["))
+            && !(trimmed_start..line_start + raw.len())
+                .any(|i| mask[i] && !content.as_bytes()[i].is_ascii_whitespace());
+        if is_comment {
+            pending_comments.push(out_lines.len());
+            out_lines.push(trimmed.to_string());
+            continue;
+        }
+        // Leading closing delimiters (in code) close blocks.
         let leading_closes = trimmed
             .bytes()
             .enumerate()
@@ -1250,15 +1299,72 @@ pub fn format_code_builtin(
                 out_lines.pop();
             }
         }
-        let line_depth = depth.saturating_sub(leading_closes);
+        let inner_before = blocks.last().map_or(String::new(), |b| b.inner.clone());
+        // Closing blocks of several lines (`)) {`), the line takes the outermost one's indentation.
+        let mut closed_indent = None;
+        for _ in 0..leading_closes {
+            closed_indent = close_block(&mut blocks).or(closed_indent);
+        }
+        let block = blocks.last_mut().expect("the root block is never closed");
         let is_case = trimmed.starts_with("case ") || trimmed.starts_with("default:");
-        let effective_depth = if is_case {
-            line_depth.saturating_sub(1)
-        } else {
-            line_depth
+        let original_width = indent_width(raw, tab_size);
+        // Rust `where` bounds go on after a `,`.
+        let continues = chains
+            && leading_closes == 0
+            && !is_case
+            && !trimmed.starts_with('{')
+            && (in_where
+                || can_continue && (asks_continuation || starts_continuation(trimmed, lang)));
+        let indent = match (&closed_indent, &block.statement) {
+            (Some(opener), _) => opener.clone(),
+            (None, _) if is_case => block.indent.clone(),
+            (None, Some((width, start))) if continues => {
+                format!(
+                    "{start}{}",
+                    indent_of(original_width.saturating_sub(*width))
+                )
+            }
+            _ => block.inner.clone(),
         };
-        out_lines.push(format!("{}{}", unit.repeat(effective_depth), trimmed));
-        depth = adjust_depth(depth, content, &mask, line_start, line_start + raw.len());
+        if !continues && leading_closes == 0 && !is_case {
+            block.statement = Some((original_width, indent.clone()));
+        }
+        // A comment before a closing line stays in the block.
+        let comment_indent = if leading_closes > 0 {
+            &inner_before
+        } else {
+            &indent
+        };
+        for i in pending_comments.drain(..) {
+            out_lines[i] = format!("{comment_indent}{}", out_lines[i]);
+        }
+        out_lines.push(format!("{indent}{trimmed}"));
+
+        let line_end = line_start + raw.len();
+        let opened = apply_brackets(
+            &mut blocks,
+            content,
+            &mask,
+            trimmed_start + leading_closes,
+            line_end,
+            &indent,
+            &unit,
+        );
+        let tail = code_tail(raw, line_start, &mask, lang);
+        asks_continuation = tail.is_some_and(|t| ends_continuation(t, lang));
+        can_continue = !opened && !tail.is_some_and(|t| t.ends_with([';', ',', '{', '(', '[']));
+        let word = |s: Option<&str>| is_rust_where(s);
+        // A `where` clause goes on, over the brackets of its bounds, to its `{` or `;`.
+        in_where = lang == Language::Rust
+            && !tail.is_some_and(|t| t.ends_with([';', '{', '}']))
+            && !trimmed.starts_with('{')
+            && (in_where
+                || leading_closes == 0 && word(trimmed.split(|c: char| !is_word_char(c)).next())
+                || word(tail.and_then(|t| t.rsplit(|c: char| !is_word_char(c)).next())));
+    }
+    let inner = blocks.last().map_or(String::new(), |b| b.inner.clone());
+    for i in pending_comments {
+        out_lines[i] = format!("{inner}{}", out_lines[i]);
     }
 
     while out_lines.last().is_some_and(|l| l.is_empty()) {
@@ -1271,20 +1377,195 @@ pub fn format_code_builtin(
     (formatted != content).then_some(formatted)
 }
 
-/// Applies the brace/bracket/paren balance of `content[start..end]` (code bytes only).
-fn adjust_depth(depth: usize, content: &str, mask: &[bool], start: usize, end: usize) -> usize {
-    let mut depth = depth;
+/// A block of lines opened by a line with brackets in [`format_code_builtin`].
+struct Block {
+    /// Indentation of the line that opened the block, which its closing line takes.
+    indent: String,
+    /// Indentation of the lines in the block.
+    inner: String,
+    /// Brackets of the opening line that are still open.
+    open: usize,
+    /// The line that starts the current statement in the block: its original indentation width
+    /// and its new indentation.
+    statement: Option<(usize, String)>,
+}
+
+impl Block {
+    fn root() -> Self {
+        Self {
+            indent: String::new(),
+            inner: String::new(),
+            open: usize::MAX,
+            statement: None,
+        }
+    }
+}
+
+/// Closes one bracket of the innermost block, and the block with its last one. Returns the
+/// indentation of that block's opening line; `None` at the top level.
+fn close_block(blocks: &mut Vec<Block>) -> Option<String> {
+    let block = blocks.last_mut()?;
+    if block.open == usize::MAX {
+        return None;
+    }
+    let indent = block.indent.clone();
+    block.open -= 1;
+    if block.open == 0 {
+        blocks.pop();
+    }
+    Some(indent)
+}
+
+/// Opens and closes the blocks of the brackets in `content[start..end]` (code bytes only), for a
+/// line indented by `indent`. Returns whether the line leaves a block of its own open.
+fn apply_brackets(
+    blocks: &mut Vec<Block>,
+    content: &str,
+    mask: &[bool],
+    start: usize,
+    end: usize,
+    indent: &str,
+    unit: &str,
+) -> bool {
+    let mut own: Option<usize> = None;
+    // After closing a block of an earlier line, a bracket opens from that block's opening line
+    // (`if (a &&\n    b) {`).
+    let mut open_indent = indent.to_string();
     for (k, b) in content.as_bytes()[start..end].iter().enumerate() {
         if !mask[start + k] {
             continue;
         }
         match b {
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+            b'{' | b'[' | b'(' => match own {
+                Some(i) if i + 1 == blocks.len() => blocks[i].open += 1,
+                _ => {
+                    blocks.push(Block {
+                        indent: open_indent.clone(),
+                        inner: format!("{open_indent}{unit}"),
+                        open: 1,
+                        statement: None,
+                    });
+                    own = Some(blocks.len() - 1);
+                }
+            },
+            b'}' | b']' | b')' => {
+                let closed = close_block(blocks);
+                match own {
+                    None => open_indent = closed.unwrap_or(open_indent),
+                    Some(i) if i >= blocks.len() => own = None,
+                    Some(_) => {}
+                }
+            }
             _ => {}
         }
     }
-    depth
+    own.is_some()
+}
+
+/// The code at the end of `raw`, a line starting at `line_start`, before a trailing comment;
+/// `None` if the line ends in a literal.
+fn code_tail<'a>(
+    raw: &'a str,
+    line_start: usize,
+    mask: &[bool],
+    lang: Language,
+) -> Option<&'a str> {
+    let mut end = raw.trim_end().len();
+    while end > 0 {
+        if mask[line_start + end - 1] {
+            return Some(&raw[..end]);
+        }
+        let mut start = end;
+        while start > 0 && !mask[line_start + start - 1] {
+            start -= 1;
+        }
+        let run = &raw[start..end];
+        let comment = run.starts_with("//")
+            || run.starts_with("/*")
+            || lang == Language::Php && run.starts_with('#');
+        if !comment {
+            return None;
+        }
+        end = raw[..start].trim_end().len();
+    }
+    None
+}
+
+/// Whether the brackets cannot tell the indentation of `content`: JSX, or HTML around PHP code.
+fn has_markup(content: &str, mask: &[bool], rel_path: &str, lang: Language) -> bool {
+    let in_code = |at: usize| mask.get(at).copied().unwrap_or(false);
+    match lang {
+        Language::TypeScript | Language::JavaScript => {
+            rel_path.rsplit('.').next().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx")
+            }) || ["</", "/>"].iter().any(|tag| {
+                content
+                    .match_indices(tag)
+                    .any(|(i, _)| in_code(i) && in_code(i + 1))
+            })
+        }
+        Language::Php => {
+            let before_php = &content[..content.find("<?").unwrap_or(content.len())];
+            let before_php = before_php.strip_prefix('\u{feff}').unwrap_or(before_php);
+            before_php
+                .lines()
+                .any(|line| !line.trim().is_empty() && !line.starts_with("#!"))
+                || content.match_indices("?>").any(|(i, _)| {
+                    let html = &content[i + 2..];
+                    in_code(i)
+                        && !html[..html.find("<?").unwrap_or(html.len())]
+                            .trim()
+                            .is_empty()
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Width of the indentation of `line`, with tabs `tab_size` wide.
+fn indent_width(line: &str, tab_size: usize) -> usize {
+    line.chars()
+        .take_while(|c| c.is_whitespace())
+        .map(|c| if c == '\t' { tab_size.max(1) } else { 1 })
+        .sum()
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_rust_where(word: Option<&str>) -> bool {
+    word == Some("where")
+}
+
+/// Whether a line starting with `trimmed` continues the expression of the line before: a
+/// method chain (`.b()`, `->b()`), a binary or ternary operator, or Rust `where`.
+fn starts_continuation(trimmed: &str, lang: Language) -> bool {
+    let chained = trimmed.strip_prefix('.').is_some_and(|rest| {
+        !rest.starts_with('.')
+            && (lang == Language::Rust || !rest.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    chained
+        || lang == Language::Rust && is_rust_where(trimmed.split(|c: char| !is_word_char(c)).next())
+        || [
+            "?.", "->", "&&", "||", "??", "|>", "? ", ": ", "+ ", "- ", "* ", "/ ", "% ", "= ",
+            "== ", "!= ", "=== ", "!== ", "<= ", ">= ",
+        ]
+        .iter()
+        .any(|op| trimmed.starts_with(op))
+}
+
+/// Whether a line ending with `tail` (in code) asks for a continuation on the next one: it
+/// ends with an operator (`=`, `==`, `+`, `&&`, `?`, `=>`, `.`) or with Rust `where`.
+fn ends_continuation(tail: &str, lang: Language) -> bool {
+    lang == Language::Rust && is_rust_where(tail.rsplit(|c: char| !is_word_char(c)).next())
+        || ["=>", "&&", "||", "??", "->"]
+            .iter()
+            .any(|op| tail.ends_with(op))
+        || tail.ends_with(['=', '+', '-', '*', '/', '%', '?', '.', '|', '&'])
+            && !["++", "--", "*/", "//", "..."]
+                .iter()
+                .any(|op| tail.ends_with(op))
 }
 
 pub fn format_code_edit(
@@ -1439,7 +1720,12 @@ mod builtin_formatter_safety_tests {
             ("a.rs", "r#\"abc  \n  x\"#"),
             ("a.php", "'abc  \n  x'"),
         ] {
-            let src = format!("f({{\ns: {literal},\n}})\n");
+            let open_tag = if path.ends_with(".php") {
+                "<?php\n"
+            } else {
+                ""
+            };
+            let src = format!("{open_tag}f({{\ns: {literal},\n}})\n");
             let out = format_code_builtin(&src, path, 2, true).unwrap();
             assert!(
                 out.contains(&format!("s: {literal},\n}})")),
@@ -1457,12 +1743,12 @@ mod builtin_formatter_safety_tests {
             "function f(s) {\n  if (/[\"'({]/.test(s)) {\n    g(a / b, '/');\n  }\n}\n"
         );
 
-        // After a comment, inside `${...}`, and JSX text that is not a regex.
-        let ts = "function f(s) {\nconst a = // quotes:\n/[\"'({]/;\nconst b = `${s.replace(/[\"'`{]/g, '')}`;\nreturn <h1>(/s) {a}</h1>;\n}\n";
-        let out = format_code_builtin(ts, "a.tsx", 2, true).unwrap();
+        // After a comment and inside `${...}`.
+        let ts = "function f(s) {\nconst a = // quotes:\n/[\"'({]/;\nconst b = `${s.replace(/[\"'`{]/g, '')}`;\n}\n";
+        let out = format_code_builtin(ts, "a.ts", 2, true).unwrap();
         assert_eq!(
             out,
-            "function f(s) {\n  const a = // quotes:\n  /[\"'({]/;\n  const b = `${s.replace(/[\"'`{]/g, '')}`;\n  return <h1>(/s) {a}</h1>;\n}\n"
+            "function f(s) {\n  const a = // quotes:\n  /[\"'({]/;\n  const b = `${s.replace(/[\"'`{]/g, '')}`;\n}\n"
         );
 
         let css = "a {\nbackground: url(https://x.y/z.png);\n}\nb {\ncolor: red;\n}\n";
@@ -1470,6 +1756,178 @@ mod builtin_formatter_safety_tests {
         assert_eq!(
             out,
             "a {\n  background: url(https://x.y/z.png);\n}\nb {\n  color: red;\n}\n"
+        );
+    }
+
+    /// JSX and HTML around PHP code are indented by their own structure, and a continuation
+    /// line by its expression: the brackets alone do not tell (#52).
+    #[test]
+    fn markup_and_continuation_lines_keep_their_indentation() {
+        let jsx = "const a = (\n    <ul>\n        <li>x</li>\n    </ul>\n);\n";
+        assert_eq!(format_code_builtin(jsx, "a.tsx", 4, true), None);
+        assert_eq!(format_code_builtin(jsx, "a.js", 4, true), None);
+        let template = "<ul>\n<?php foreach ($xs as $x): ?>\n    <li><?= $x ?></li>\n<?php endforeach; ?>\n</ul>\n";
+        assert_eq!(format_code_builtin(template, "a.php", 4, true), None);
+        // PHP code that only ends with `?>` is still formatted.
+        let php = "<?php\nfunction f() {\nreturn 1;\n}\n?>\n";
+        assert_eq!(
+            format_code_builtin(php, "a.php", 4, true).as_deref(),
+            Some("<?php\nfunction f() {\n    return 1;\n}\n?>\n")
+        );
+
+        for (path, tab, src) in [
+            (
+                "a.js",
+                2,
+                "function f() {\n  return a\n    .b()\n    .c();\n}\n",
+            ),
+            ("a.ts", 4, "const total = a\n    + b\n    - c;\n"),
+            (
+                "a.php",
+                4,
+                "<?php\n$q = DB::table('t')\n    ->where('a', 1)\n    ->get();\n",
+            ),
+            ("a.go", 4, "func f() {\n\tx := a.\n\t\tB()\n}\n"),
+            (
+                "lib.rs",
+                4,
+                "impl<T> Foo for Bar<T>\nwhere\n    T: Clone,\n    T: Copy,\n{\n    fn f() {}\n}\n",
+            ),
+        ] {
+            assert_eq!(format_code_builtin(src, path, tab, true), None, "{path}");
+        }
+
+        // The statement is re-indented and its continuation keeps its extra indentation.
+        let js = "function f() {\nreturn a\n  .b();\n}\n";
+        assert_eq!(
+            format_code_builtin(js, "a.js", 2, true).as_deref(),
+            Some("function f() {\n  return a\n    .b();\n}\n")
+        );
+        // Without `;`, after a `,`, a `case`, in CSS: no continuation goes on.
+        for (path, tab, src, formatted) in [
+            (
+                "a.go",
+                4,
+                "func f() {\nx := a.\n\tB()\n\ty := 1\n}\n",
+                "func f() {\n\tx := a.\n\t\tB()\n\ty := 1\n}\n",
+            ),
+            (
+                "a.js",
+                2,
+                "function f() {\nreturn a\n  .b()\n  const c = 1\n}\n",
+                "function f() {\n  return a\n    .b()\n  const c = 1\n}\n",
+            ),
+            (
+                "lib.rs",
+                4,
+                "fn f(x: i32) -> i32 {\n    match x {\n    1 =>\n        foo(),\n        2 => bar(),\n    }\n}\n",
+                "fn f(x: i32) -> i32 {\n    match x {\n        1 =>\n            foo(),\n        2 => bar(),\n    }\n}\n",
+            ),
+            (
+                "lib.rs",
+                4,
+                "fn f() {\nspawn(\n\"job\",\n    || {\n        work();\n    },\n);\n}\n",
+                "fn f() {\n    spawn(\n        \"job\",\n        || {\n            work();\n        },\n    );\n}\n",
+            ),
+            (
+                "a.css",
+                2,
+                ".parent {\ncolor: red;\n  .child {\n    color: blue;\n  }\n}\n",
+                ".parent {\n  color: red;\n  .child {\n    color: blue;\n  }\n}\n",
+            ),
+            (
+                "a.css",
+                2,
+                "a {\n  color: red;\n}\n    .b {\n  color: blue;\n}\n",
+                "a {\n  color: red;\n}\n.b {\n  color: blue;\n}\n",
+            ),
+        ] {
+            assert_eq!(
+                format_code_builtin(src, path, tab, true).as_deref(),
+                Some(formatted),
+                "{path}"
+            );
+        }
+        // A chain around a multi-line callback, with a comment, a comparison at the end of a
+        // line, a BOM before `<?php`, an upper-case `.TSX`.
+        for (path, src) in [
+            (
+                "a.js",
+                "function f() {\n  return a\n    // only active\n    .map((x) => {\n      return x + 1;\n    })\n    .filter((x) => x > 0);\n}\n",
+            ),
+            ("a.ts", "const ok = a ===\n    b;\n"),
+            ("a.TSX", "const a = (\n    <ul>\n        <li>x</li>\n    </ul>\n);\n"),
+        ] {
+            assert_eq!(format_code_builtin(src, path, 2, true), None, "{path}");
+        }
+        let bom = "\u{feff}<?php\nfunction f() {\nreturn 1;\n}\n";
+        assert_eq!(
+            format_code_builtin(bom, "a.php", 4, true).as_deref(),
+            Some("\u{feff}<?php\nfunction f() {\n    return 1;\n}\n")
+        );
+        // Blocks opened by a continuation line, comments, trailing comments, nested
+        // continuations, `) where`, `where ... {}`.
+        for (path, tab, src) in [
+            ("lib.rs", 4, "fn f() {\n    xs.into_iter()\n        .foo(\n            a,\n            b,\n        )\n        .bar();\n}\n"),
+            ("a.php", 4, "<?php\n$q = DB::table('t')\n    ->where(\n        'a',\n        1,\n    )\n    ->get();\n"),
+            ("a.js", 2, "function f() {\n  return a\n    .map((x) => {\n      return x + 1;\n    }).filter((x) => {\n      return x > 0;\n    });\n}\n"),
+            ("a.js", 2, "function f() {\n  return a\n    .filter((x) => x > 0)\n    // double each item\n    .map((x) => x * 2);\n}\n"),
+            ("lib.rs", 4, "impl<T> Foo for Bar<T>\nwhere\n    T: Clone,\n    // also copyable\n    T: Copy,\n{\n    fn f() {}\n}\n"),
+            ("a.php", 4, "<?php\n$q = DB::table('t')\n    # active\n    ->where('a', 1);\n"),
+            ("lib.rs", 4, "trait Foo {\n    fn f<T>()\n    where\n        T: Clone; // trait item\n    fn g();\n    fn h();\n}\n"),
+            ("lib.rs", 4, "impl<T, U> Foo for Bar<T, U>\nwhere\n    T: Clone\n        + Send,\n    U: Copy,\n{\n    fn f() {}\n}\n"),
+            ("a.ts", 4, "const ok = a\n    && b\n        .trim()\n        .length > 0\n    || c;\n"),
+            ("lib.rs", 4, "fn foo<T>(\n    x: T,\n) where\n    T: Clone,\n    T: Copy,\n{\n    x\n}\n"),
+            ("lib.rs", 4, "trait Foo {\n    fn f<T>()\n    where T: Clone {}\n    fn g() {}\n}\n"),
+            ("lib.rs", 4, "fn f<T>()\nwhere\n    T: Fn(\n        u8,\n    ) -> u8,\n    T: Copy,\n{\n}\n"),
+            // A block opened after closing one of an earlier line, code after `/* */`, code after
+            // a multi-line literal.
+            ("a.js", 4, "function f() {\n    if (a &&\n        b) {\n        x();\n    } else {\n        y();\n    }\n}\n"),
+            ("a.js", 4, "function foo(\n    a,\n    b) {\n    return a + b;\n}\n"),
+            ("a.js", 4, "function f() {\n    if (\n        foo(\n            a\n    )) {\n        x();\n    }\n}\n"),
+            ("a.json", 4, "{\n    \"a\": [\n        {\n            \"b\": 1\n    }]\n}\n"),
+            ("a.js", 4, "function f() {\n    /* note */ if (a) {\n        x();\n    }\n    y();\n}\n"),
+            ("a.js", 4, "function f() {\n    /*\n     * note\n     */ if (a) {\n        x();\n    }\n}\n"),
+            ("a.js", 4, "function f() {\n    const s = foo(`\n        hello\n    `)\n        .trim();\n}\n"),
+            ("a.js", 4, "function f() {\n    const s = `\n        hello\n    ` +\n        \"world\";\n}\n"),
+        ] {
+            assert_eq!(format_code_builtin(src, path, tab, true), None, "{path}: {src}");
+        }
+        for (path, src, formatted) in [
+            (
+                "a.go",
+                "func f() {\nx := 1\n\t// next step\n\ty := 2\n}\n",
+                "func f() {\n\tx := 1\n\t// next step\n\ty := 2\n}\n",
+            ),
+            (
+                "lib.rs",
+                "fn f() {\nif true {\n    a();\n}\n    // next step\n    b();\n}\n",
+                "fn f() {\n    if true {\n        a();\n    }\n    // next step\n    b();\n}\n",
+            ),
+            (
+                "lib.rs",
+                "fn f() {\nspawn(\n\"job\", // name\n    || {\n        work();\n    },\n);\n}\n",
+                "fn f() {\n    spawn(\n        \"job\", // name\n        || {\n            work();\n        },\n    );\n}\n",
+            ),
+            // A line opening several brackets indents its block once.
+            ("a.js", "foo(function() {\nbar();\n});\n", "foo(function() {\n    bar();\n});\n"),
+            (
+                "a.php",
+                "<?php\n$a = array_map(function ($x) {\nreturn $x;\n}, $xs);\n",
+                "<?php\n$a = array_map(function ($x) {\n    return $x;\n}, $xs);\n",
+            ),
+        ] {
+            assert_eq!(
+                format_code_builtin(src, path, 4, true).as_deref(),
+                Some(formatted),
+                "{path}"
+            );
+        }
+        // A statement that is no continuation is still fixed.
+        let rs = "fn f() {\nlet a = 1;\n        let b = 2;\n}\n";
+        assert_eq!(
+            format_code_builtin(rs, "lib.rs", 4, true).as_deref(),
+            Some("fn f() {\n    let a = 1;\n    let b = 2;\n}\n")
         );
     }
 
