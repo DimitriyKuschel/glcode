@@ -124,6 +124,34 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Bytes of an even-length string of hex digits, `None` for anything else.
+pub(crate) fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Whether a column of `data_type` holds bytes (`BINARY`, `VARBINARY`, `BLOB` in any size).
+/// The table editor shows such values as `0x…` hex and takes them back in the same form.
+pub fn is_binary_type(data_type: &str) -> bool {
+    let ty = data_type.trim().to_ascii_lowercase();
+    let base = ty.split(['(', ' ']).next().unwrap_or_default();
+    matches!(
+        base,
+        "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob"
+    )
+}
+
+/// Whether a column of `data_type` is a MySQL/MariaDB `BIT(N)`. PostgreSQL reports its `bit`
+/// types without a length, and takes bit strings, not numbers.
+pub(crate) fn is_mysql_bit_type(data_type: &str) -> bool {
+    data_type.trim().to_ascii_lowercase().starts_with("bit(")
+}
+
 /// Tabular output of an executed SQL statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueryResult {
@@ -786,7 +814,20 @@ pub fn export_sql_inserts_for(
 pub fn parse_cell_input(raw: &str, column_type: Option<&str>) -> CellValue {
     let ty = column_type.unwrap_or("").to_ascii_lowercase();
     let trimmed = raw.trim();
-    let is_int_type = ["int", "serial"].iter().any(|k| ty.contains(k)) && !ty.contains("interval");
+    let is_bit_type = is_mysql_bit_type(&ty);
+    if is_binary_type(&ty) || is_bit_type {
+        // The form binary values are shown in; anything else is stored as the text's bytes.
+        let hex = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"));
+        if let Some(bytes) = hex.and_then(decode_hex) {
+            return CellValue::Blob(bytes);
+        }
+    }
+    // `BIT(N)` is shown as a number; a quoted '1' would be stored as the byte 0x31.
+    let is_int_type = (["int", "serial"].iter().any(|k| ty.contains(k))
+        && !ty.contains("interval"))
+        || is_bit_type;
     let is_float_type = ["float", "real", "double"].iter().any(|k| ty.contains(k));
     let is_numeric_type =
         is_int_type || is_float_type || ty.contains("numeric") || ty.contains("decimal");
@@ -796,6 +837,10 @@ pub fn parse_cell_input(raw: &str, column_type: Option<&str>) -> CellValue {
     if is_int_type {
         if let Ok(i) = trimmed.parse::<i64>() {
             return CellValue::Int(i);
+        }
+        // A `BIT(64)` value above `i64::MAX`, kept as its bytes like the ones that are read.
+        if let Some(v) = trimmed.parse::<u64>().ok().filter(|_| is_bit_type) {
+            return CellValue::Blob(v.to_be_bytes().to_vec());
         }
     } else if is_float_type {
         if let Ok(f) = trimmed.parse::<f64>() {
@@ -816,6 +861,67 @@ pub fn parse_cell_input(raw: &str, column_type: Option<&str>) -> CellValue {
 #[cfg(test)]
 mod cell_input_tests {
     use super::*;
+
+    #[test]
+    fn binary_columns_take_hex_as_bytes() {
+        assert_eq!(
+            parse_cell_input("0x6162630000", Some("binary(5)")),
+            CellValue::Blob(b"abc\0\0".to_vec())
+        );
+        assert_eq!(
+            parse_cell_input(" 0XfF00 ", Some("VARBINARY(10)")),
+            CellValue::Blob(vec![0xFF, 0])
+        );
+        assert_eq!(
+            parse_cell_input("0x", Some("longblob")),
+            CellValue::Blob(Vec::new())
+        );
+        // Not hex: the text's bytes, as before.
+        assert_eq!(
+            parse_cell_input("0x123", Some("blob")),
+            CellValue::Text("0x123".into())
+        );
+        assert_eq!(
+            parse_cell_input("abc", Some("binary(5)")),
+            CellValue::Text("abc".into())
+        );
+        // Hex in a text column stays text.
+        assert_eq!(
+            parse_cell_input("0x41", Some("varchar(10)")),
+            CellValue::Text("0x41".into())
+        );
+        assert_eq!(
+            parse_cell_input("0x41", Some("BLOB(16)")),
+            CellValue::Blob(vec![0x41])
+        );
+        assert_eq!(
+            parse_cell_input("0x41", Some("binary_float")),
+            CellValue::Text("0x41".into())
+        );
+    }
+
+    #[test]
+    fn mysql_bit_columns_take_numbers() {
+        assert_eq!(parse_cell_input("1", Some("bit(1)")), CellValue::Int(1));
+        assert_eq!(
+            parse_cell_input(" 165 ", Some("bit(8)")),
+            CellValue::Int(165)
+        );
+        assert_eq!(parse_cell_input("", Some("bit(1)")), CellValue::Null);
+        assert_eq!(
+            parse_cell_input("0xFFFFFFFFFFFFFFFF", Some("bit(64)")),
+            CellValue::Blob(vec![0xFF; 8])
+        );
+        assert_eq!(
+            parse_cell_input("18446744073709551615", Some("bit(64)")),
+            CellValue::Blob(vec![0xFF; 8])
+        );
+        // PostgreSQL bit strings are text.
+        assert_eq!(
+            parse_cell_input("101", Some("bit varying")),
+            CellValue::Text("101".into())
+        );
+    }
 
     #[test]
     fn respects_column_types() {

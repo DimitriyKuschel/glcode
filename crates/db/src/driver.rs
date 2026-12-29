@@ -6,9 +6,14 @@ use crate::connection::{
     discover_datasources_from_workspace, load_db_password, load_db_password_at, parse_dotenv,
     ConnectionConfig, DbEngineKind, SslMode,
 };
-use crate::editor::{CellValue, QueryResult, SingleRow, TableEditSession, MYSQL_ROW_CHECK_ERROR};
+use crate::editor::{
+    decode_hex, is_binary_type, is_mysql_bit_type, CellValue, QueryResult, SingleRow,
+    TableEditSession, MYSQL_ROW_CHECK_ERROR,
+};
 use crate::error::{DbError, DbResult};
-use crate::schema::{ColumnSchema, ForeignKey, IndexSchema, SchemaTree, TableSchema, ViewSchema};
+use crate::schema::{
+    quote_ident_for, ColumnSchema, ForeignKey, IndexSchema, SchemaTree, TableSchema, ViewSchema,
+};
 use crate::sql::{
     complete_sql, parse_explain_rows, split_sql_statements, split_sql_statements_for, ExplainNode,
     QueryHistory, SqlCompletionItem,
@@ -985,6 +990,61 @@ impl MySqlCliAdapter {
         })
     }
 
+    /// The `SELECT` list that reads a table with `columns` without loss through `mysql --xml`,
+    /// which prints a NUL byte in a value as a space and other bytes as they are: binary
+    /// columns as hex (`HEX(c)`) and `BIT` columns as numbers (`c + 0`), both turned into
+    /// their values by [`Self::decode_table_result`]. `None` when `*` reads every column as it
+    /// is.
+    pub fn table_select_list(columns: &[ColumnSchema]) -> Option<String> {
+        let mut special = false;
+        let list: Vec<String> = columns
+            .iter()
+            .map(|c| {
+                let name = quote_ident_for(DbEngineKind::MySql, &c.name);
+                if is_binary_type(&c.data_type) {
+                    special = true;
+                    format!("HEX({name}) AS {name}")
+                } else if is_mysql_bit_type(&c.data_type) {
+                    special = true;
+                    format!("{name} + 0 AS {name}")
+                } else {
+                    name
+                }
+            })
+            .collect();
+        special.then(|| list.join(", "))
+    }
+
+    /// Turns values read with [`Self::table_select_list`] into what they stand for: the hex of
+    /// binary columns into bytes, and a `BIT(64)` number above `i64::MAX`, which `infer_cell`
+    /// leaves as text, into its eight bytes. Written back as `X'…'`, such a value is exact in an
+    /// `INSERT` or `UPDATE` (a quoted number would be taken as its characters' bytes); in a
+    /// `WHERE`, MariaDB does not match it, so without a primary key the row check refuses to
+    /// change that row rather than changing another.
+    pub fn decode_table_result(result: &mut QueryResult, columns: &[ColumnSchema]) {
+        for column in columns {
+            let binary = is_binary_type(&column.data_type);
+            if !binary && !is_mysql_bit_type(&column.data_type) {
+                continue;
+            }
+            let Some(i) = result.column_index(&column.name) else {
+                continue;
+            };
+            for cell in result.rows.iter_mut().filter_map(|row| row.get_mut(i)) {
+                let bytes = match &*cell {
+                    // `infer_cell` reads hex made only of digits, such as `1234`, as a number.
+                    CellValue::Text(s) if binary => decode_hex(s),
+                    CellValue::Int(v) if binary => decode_hex(&v.to_string()),
+                    CellValue::Text(s) => s.parse::<u64>().ok().map(|v| v.to_be_bytes().to_vec()),
+                    _ => None,
+                };
+                if let Some(bytes) = bytes {
+                    *cell = CellValue::Blob(bytes);
+                }
+            }
+        }
+    }
+
     /// Parses XML output emitted by `mysql --xml` into a [`QueryResult`].
     ///
     /// SQL NULL is `<field name="c" xsi:nil="true" />`, so it stays distinct
@@ -993,9 +1053,10 @@ impl MySqlCliAdapter {
     /// tell apart. Field text is taken verbatim apart from XML entity decoding,
     /// so values containing tabs or line breaks (including a raw carriage
     /// return, which the client emits as a raw byte, never as `&#13;`)
-    /// survive. Known limitation: the client prints a NUL byte in a value as a plain space in XML output
-    /// (unlike `--batch`, which escapes it as `\0`), so NUL bytes in text or
-    /// binary values are read back as spaces.
+    /// survive. The client prints a NUL byte in a value as a plain space in XML output (unlike
+    /// `--batch`, which escapes it as `\0`) and other bytes as they are: the table editor
+    /// reads binary and `BIT` columns through [`Self::table_select_list`] for that, while NUL
+    /// bytes in text values are read back as spaces.
     ///
     /// Column names come from the first row's fields: an empty result set
     /// carries no field names in this format, so it yields no columns.
@@ -2794,6 +2855,81 @@ mod cli_output_tests {
         let r = MySqlCliAdapter::parse_xml_output("UPDATE t SET a = 1", "", 0);
         assert!(r.columns.is_empty());
         assert!(r.rows.is_empty());
+    }
+
+    #[test]
+    fn mysql_table_reads_binary_and_bit_columns_without_loss() {
+        let col = |name: &str, data_type: &str| ColumnSchema {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: true,
+            default_value: None,
+            is_primary_key: name == "k",
+            is_auto_increment: false,
+            comment: None,
+        };
+        let columns = vec![
+            col("k", "binary(5)"),
+            col("v", "varbinary(10)"),
+            col("bl", "blob"),
+            col("flag", "bit(1)"),
+            col("t", "varchar(10)"),
+            col("wide", "bit(64)"),
+        ];
+        assert_eq!(
+            MySqlCliAdapter::table_select_list(&columns).as_deref(),
+            Some(
+                "HEX(`k`) AS `k`, HEX(`v`) AS `v`, HEX(`bl`) AS `bl`, `flag` + 0 AS `flag`, `t`, \
+                 `wide` + 0 AS `wide`"
+            )
+        );
+        assert_eq!(
+            MySqlCliAdapter::table_select_list(&[col("id", "int"), col("t", "text")]),
+            None
+        );
+
+        // MySQL 8.4 output for that list over ('abc', X'00FF01', X'1234', b'0', 'z', ~0),
+        // (X'0102030405', NULL, '', b'1', 'NULL', 5). Without HEX the key read `abc  `.
+        let xml = "<?xml version=\"1.0\"?>\n<resultset statement=\"SELECT ...\" \
+            xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\
+            \t<field name=\"k\">6162630000</field>\n\t<field name=\"v\">00FF01</field>\n\
+            \t<field name=\"bl\">1234</field>\n\t<field name=\"flag\">0</field>\n\
+            \t<field name=\"t\">z</field>\n\t<field name=\"wide\">18446744073709551615</field>\n\
+            </row>\n  <row>\n\
+            \t<field name=\"k\">0102030405</field>\n\t<field name=\"v\" xsi:nil=\"true\" />\n\
+            \t<field name=\"bl\"></field>\n\t<field name=\"flag\">1</field>\n\
+            \t<field name=\"t\">NULL</field>\n\t<field name=\"wide\">5</field>\n  </row>\n\
+            </resultset>\n";
+        let mut r = MySqlCliAdapter::parse_xml_output("SELECT ...", xml, 0);
+        MySqlCliAdapter::decode_table_result(&mut r, &columns);
+        assert_eq!(
+            r.rows[0],
+            vec![
+                CellValue::Blob(b"abc\0\0".to_vec()),
+                CellValue::Blob(vec![0, 0xFF, 1]),
+                CellValue::Blob(vec![0x12, 0x34]),
+                CellValue::Int(0),
+                CellValue::Text("z".into()),
+                // Above i64::MAX: written back as X'FFFFFFFFFFFFFFFF', not as a quoted number.
+                CellValue::Blob(vec![0xFF; 8]),
+            ]
+        );
+        assert_eq!(
+            r.rows[1],
+            vec![
+                CellValue::Blob(vec![1, 2, 3, 4, 5]),
+                CellValue::Null,
+                CellValue::Blob(Vec::new()),
+                CellValue::Int(1),
+                CellValue::Text("NULL".into()),
+                CellValue::Int(5),
+            ]
+        );
+        // The key goes back as the same bytes.
+        assert_eq!(
+            r.rows[0][0].to_sql_literal_for(DbEngineKind::MySql),
+            "X'6162630000'"
+        );
     }
 
     #[test]

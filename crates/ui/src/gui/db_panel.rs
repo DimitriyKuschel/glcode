@@ -142,10 +142,11 @@ struct TableTarget {
     schema_name: String,
     engine: DbEngineKind,
     pk_cols: Vec<String>,
-    /// Column names from the cached schema, for a load that returns no rows:
-    /// `mysql --xml` names fields only on rows, so an empty MySQL/MariaDB
-    /// table would otherwise open with no columns to add a row into.
-    columns: Vec<String>,
+    /// Columns from the cached schema. Their names are used for a load that returns no rows:
+    /// `mysql --xml` names fields only on rows, so an empty MySQL/MariaDB table would otherwise
+    /// open with no columns to add a row into. Their types tell how binary and `BIT` columns were
+    /// read (`MySqlCliAdapter::table_select_list`).
+    columns: Vec<glcode_db::ColumnSchema>,
 }
 
 #[derive(Clone)]
@@ -1376,7 +1377,24 @@ impl DbPanel {
 
         let engine = datasource_engine(app, &ds_id);
         let qualified = qualified_table_ident(engine, &schema_name, &table_name);
-        let mut sql = format!("SELECT * FROM {qualified}");
+        let (pk_cols, columns) = app
+            .state
+            .borrow()
+            .db_manager
+            .cached_schema(&ds_id)
+            .and_then(|s| s.find_table_in(&schema_name, &table_name))
+            .map(|t| (t.primary_key_columns(), t.columns.clone()))
+            .unwrap_or_default();
+        let select_list = match engine {
+            DbEngineKind::MySql | DbEngineKind::MariaDb => {
+                glcode_db::MySqlCliAdapter::table_select_list(&columns)
+            }
+            _ => None,
+        };
+        let mut sql = format!(
+            "SELECT {} FROM {qualified}",
+            select_list.as_deref().unwrap_or("*")
+        );
         if !where_clause.trim().is_empty() {
             // The filter is a raw SQL expression typed by the user, but it must stay a single
             // expression: `;` would run a second statement (bypassing read-only mode) and a
@@ -1400,19 +1418,6 @@ impl DbPanel {
         }
         sql.push(';');
 
-        let (pk_cols, columns) = app
-            .state
-            .borrow()
-            .db_manager
-            .cached_schema(&ds_id)
-            .and_then(|s| s.find_table_in(&schema_name, &table_name))
-            .map(|t| {
-                (
-                    t.primary_key_columns(),
-                    t.columns.iter().map(|c| c.name.clone()).collect(),
-                )
-            })
-            .unwrap_or_default();
         // The result belongs to this tab even if the user switches tabs while it loads.
         let tab_id = self.active_tab_id.get();
         let target = TableTarget {
@@ -1481,7 +1486,13 @@ impl DbPanel {
                 match res {
                     Ok(mut qr) => {
                         if qr.columns.is_empty() {
-                            qr.columns = target.columns.clone();
+                            qr.columns = target.columns.iter().map(|c| c.name.clone()).collect();
+                        }
+                        if matches!(target.engine, DbEngineKind::MySql | DbEngineKind::MariaDb) {
+                            glcode_db::MySqlCliAdapter::decode_table_result(
+                                &mut qr,
+                                &target.columns,
+                            );
                         }
                         let mut sess =
                             TableEditSession::new(&target.table_name, target.pk_cols, qr)
