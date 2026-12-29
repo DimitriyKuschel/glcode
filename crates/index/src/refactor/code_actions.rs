@@ -297,223 +297,84 @@ pub fn identifier_at(src: &str, offset: usize, lang: Language) -> Option<(String
     Some((word.to_string(), s, e))
 }
 
+/// Whether `word` cannot be a symbol's name in `lang`: a reserved word of that language, or
+/// one of its built-in types and functions. Each language has its own list: `new` and
+/// `default` are keywords in some languages and ordinary names (`fn new`, `def default`) in
+/// others.
+#[rustfmt::skip]
 fn is_keyword(word: &str, lang: Language) -> bool {
-    let common = matches!(
-        word,
-        "if" | "else"
-            | "for"
-            | "while"
-            | "return"
-            | "break"
-            | "continue"
-            | "true"
-            | "false"
-            | "null"
-            | "nil"
-            | "None"
-            | "True"
-            | "False"
-            | "switch"
-            | "case"
-            | "default"
-            | "try"
-            | "catch"
-            | "finally"
-            | "throw"
-            | "new"
-            | "class"
-            | "interface"
-            | "enum"
-            | "struct"
-            | "import"
-            | "export"
-            | "from"
-            | "as"
-            | "in"
-            | "of"
-            | "const"
-            | "let"
-            | "var"
-            | "func"
-            | "fn"
-            | "function"
-            | "def"
-            | "pub"
-            | "public"
-            | "private"
-            | "protected"
-            | "static"
-            | "async"
-            | "await"
-            | "package"
-            | "type"
-            | "use"
-            | "mod"
-            | "impl"
-            | "trait"
-            | "match"
-            | "mut"
-            | "ref"
-            | "where"
-            | "defer"
-            | "go"
-            | "select"
-            | "range"
-            | "chan"
-            | "map"
-            | "namespace"
-            | "extends"
-            | "implements"
-            | "void"
-            | "yield"
-            | "pass"
-            | "raise"
-            | "except"
-            | "with"
-            | "lambda"
-            | "and"
-            | "or"
-            | "not"
-            | "is"
-            | "elif"
-            | "foreach"
-            | "echo"
-            | "final"
-            | "abstract"
-            | "readonly"
-            | "this"
-            | "self"
-            | "Self"
-            | "super"
-            | "crate"
-    );
-    if common {
-        return true;
-    }
-    match lang {
-        Language::Go => matches!(
-            word,
-            "string"
-                | "int"
-                | "int64"
-                | "int32"
-                | "uint"
-                | "uint64"
-                | "float64"
-                | "bool"
-                | "byte"
-                | "rune"
-                | "error"
-                | "any"
-                | "make"
-                | "len"
-                | "cap"
-                | "append"
-                | "delete"
-                | "copy"
-                | "close"
-                | "panic"
-                | "recover"
-        ),
-        Language::Rust => matches!(
-            word,
-            "i8" | "i16"
-                | "i32"
-                | "i64"
-                | "i128"
-                | "isize"
-                | "u8"
-                | "u16"
-                | "u32"
-                | "u64"
-                | "u128"
-                | "usize"
-                | "f32"
-                | "f64"
-                | "bool"
-                | "char"
-                | "str"
-                | "String"
-                | "Vec"
-                | "Option"
-                | "Result"
-                | "Some"
-                | "Ok"
-                | "Err"
-                | "Box"
-                | "Rc"
-                | "Arc"
-        ),
-        Language::TypeScript | Language::JavaScript => matches!(
-            word,
-            "number"
-                | "string"
-                | "boolean"
-                | "unknown"
-                | "any"
-                | "never"
-                | "undefined"
-                | "typeof"
-                | "instanceof"
-                | "Promise"
-                | "Array"
-                | "Record"
-                | "console"
-        ),
-        Language::Python => matches!(
-            word,
-            "int"
-                | "str"
-                | "float"
-                | "bool"
-                | "list"
-                | "dict"
-                | "set"
-                | "tuple"
-                | "bytes"
-                | "print"
-                | "len"
-                | "range"
-                | "enumerate"
-                | "Exception"
-                | "cls"
-        ),
-        Language::Php => matches!(
-            word,
-            "$this"
-                | "int"
-                | "string"
-                | "float"
-                | "bool"
-                | "array"
-                | "mixed"
-                | "callable"
-                | "iterable"
-                | "object"
-                | "never"
-        ),
-        Language::Java => matches!(
-            word,
-            "int"
-                | "long"
-                | "short"
-                | "byte"
-                | "double"
-                | "float"
-                | "boolean"
-                | "char"
-                | "String"
-                | "Object"
-                | "List"
-                | "Map"
-                | "Set"
-                | "Optional"
-                | "System"
-                | "throws"
-                | "record"
-        ),
-        _ => false,
-    }
+    let words: &[&str] = match lang {
+        Language::Go => &[
+            "break", "case", "chan", "const", "continue", "default", "defer", "else",
+            "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map",
+            "package", "range", "return", "select", "struct", "switch", "type", "var",
+            // Predeclared identifiers.
+            "true", "false", "nil", "iota", "string", "int", "int64", "int32", "uint", "uint64",
+            "float64", "bool", "byte", "rune", "error", "any", "new", "make", "len", "cap",
+            "append", "delete", "copy", "close", "panic", "recover",
+        ],
+        Language::Rust => &[
+            "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+            "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+            "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+            "trait", "true", "type", "unsafe", "use", "where", "while",
+            "abstract", "final", "try", "yield",
+            // Primitive types and the prelude.
+            "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128",
+            "usize", "f32", "f64", "bool", "char", "str", "String", "Vec", "Option", "Result",
+            "Some", "None", "Ok", "Err", "Box", "Rc", "Arc",
+        ],
+        Language::TypeScript | Language::JavaScript => &[
+            "break", "case", "catch", "class", "const", "continue", "default", "else", "enum",
+            "export", "extends", "false", "finally", "for",
+            "function", "if", "import", "in", "instanceof", "new", "null", "return", "super",
+            "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
+            "yield", "let", "static", "implements", "interface", "package", "private",
+            "protected", "public", "await", "async", "of", "from", "as", "type", "namespace",
+            "readonly", "abstract",
+            // Built-in types and globals.
+            "number", "string", "boolean", "unknown", "any", "never", "undefined", "Promise",
+            "Array", "Record", "console",
+        ],
+        Language::Python => &[
+            "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+            "continue", "def", "del", "elif", "else", "except", "finally", "for", "from",
+            "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass",
+            "raise", "return", "try", "while", "with", "yield", "self", "cls",
+            // Built-in types and functions.
+            "int", "str", "float", "bool", "list", "dict", "set", "tuple", "bytes", "print",
+            "len", "range", "enumerate", "Exception",
+        ],
+        Language::Php => &[
+            "abstract", "and", "array", "as", "break", "callable", "case", "catch", "class",
+            "const", "continue", "default", "echo", "else", "enum", "extends", "final",
+            "finally", "fn", "for", "foreach", "function", "if", "implements", "interface",
+            "match", "namespace", "new", "or", "private", "protected", "public", "readonly",
+            "return", "static", "switch", "throw", "trait", "try", "use", "var", "while",
+            "yield", "true", "false", "null", "self", "this", "$this",
+            // Built-in types.
+            "int", "string", "float", "bool", "void", "mixed", "iterable", "object", "never",
+        ],
+        Language::Java => &[
+            "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+            "const", "continue", "default", "do", "double", "else", "enum", "extends", "final",
+            "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int",
+            "interface", "long", "native", "new", "package", "private", "protected", "public",
+            "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this",
+            "throw", "throws", "transient", "try", "void", "volatile", "while", "true", "false",
+            "null", "var", "record", "yield",
+            // Common library types.
+            "String", "Object", "List", "Map", "Set", "Optional", "System",
+        ],
+        _ => &["if", "else", "for", "while", "return", "true", "false", "null"],
+    };
+    // PHP keywords are case-insensitive, but only literals and word operators are matched in
+    // any case: `NEW` or `DEFAULT` can still be a class constant or an enum case.
+    words.contains(&word)
+        || lang == Language::Php
+            && ["true", "false", "null", "and", "or"]
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(word))
 }
 
 fn line_info_at(src: &str, offset: usize) -> (u32, usize, String) {
@@ -4444,8 +4305,8 @@ pub fn plan_invert_boolean(content: &str, rel_path: &str, offset: usize) -> Opti
     // contains "True" but is not a literal).
     if let Some((word, s, e)) = code_ident.clone() {
         let swapped = match word.as_str() {
-            "true" => Some("false"),
-            "false" => Some("true"),
+            "true" if lang != Language::Python => Some("false"),
+            "false" if lang != Language::Python => Some("true"),
             "True" if lang == Language::Python => Some("False"),
             "False" if lang == Language::Python => Some("True"),
             _ => None,

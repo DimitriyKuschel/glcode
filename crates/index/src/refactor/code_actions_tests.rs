@@ -678,6 +678,69 @@ fn local_scope_detection_uses_whole_identifiers() {
     assert!(text.contains("fn b() -> usize {\n    LIMIT\n}"), "{text}");
 }
 
+/// A word reserved in one language is an ordinary name in another (#56): `fn new` in Rust and
+/// `def default` in Python are renamed, while `new` stays a keyword in TypeScript and `default`
+/// in Go. Words that only some uses reserve are left to methods and constants.
+#[test]
+fn words_reserved_elsewhere_are_names_in_rust_and_python() {
+    use crate::symbols::Language;
+    let at = |src: &str, word: &str, lang: Language| {
+        identifier_at(src, src.find(word).unwrap() + 1, lang).map(|(name, _, _)| name)
+    };
+    assert_eq!(
+        at("fn new() -> Self {}", "new", Language::Rust).as_deref(),
+        Some("new")
+    );
+    assert_eq!(
+        at("fn default() {}", "default", Language::Rust).as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        at("def default(x):", "default", Language::Python).as_deref(),
+        Some("default")
+    );
+    assert_eq!(at("class_ = new Foo()", "new", Language::TypeScript), None);
+    assert_eq!(at("\tdefault:\n", "default", Language::Go), None);
+    assert_eq!(at("fn f() { match x {} }", "match", Language::Rust), None);
+    assert_eq!(at("return None;", "None", Language::Rust), None);
+    // Methods may be named after words reserved for other uses.
+    assert_eq!(
+        at("async delete(id) {}", "delete", Language::TypeScript).as_deref(),
+        Some("delete")
+    );
+    assert_eq!(
+        at("function parent() {}", "parent", Language::Php).as_deref(),
+        Some("parent")
+    );
+    // PHP literals and word operators in any case; constants named like keywords stay names.
+    assert_eq!(at("return TRUE;", "TRUE", Language::Php), None);
+    assert_eq!(at("if ($a OR $b)", "OR", Language::Php), None);
+    assert_eq!(at("function f(): void {}", "void", Language::Php), None);
+    assert_eq!(
+        at("Status::NEW", "NEW", Language::Php).as_deref(),
+        Some("NEW")
+    );
+    // `true` is an ordinary name in Python: negated, not swapped for `false`.
+    assert_eq!(
+        invert_at("a.py", "if tr‸ue:").as_deref(),
+        Some("if not true:")
+    );
+
+    let files = map_of(&[(
+        "lib.rs",
+        "struct S;\nimpl S {\n    fn new() -> S {\n        S\n    }\n}\nfn f() -> S {\n    S::new()\n}\n",
+    )]);
+    let off = files["lib.rs"].find("new()").unwrap() + 1;
+    let plan = with_snapshot(&files, |s| plan_rename_symbol(s, "lib.rs", off, "create")).unwrap();
+    let out = apply(&files, &plan);
+    assert!(
+        out["lib.rs"].contains("fn create() -> S"),
+        "{}",
+        out["lib.rs"]
+    );
+    assert!(out["lib.rs"].contains("S::create()"), "{}", out["lib.rs"]);
+}
+
 #[test]
 fn non_ascii_identifiers_are_renamed_whole() {
     let files = map_of(&[("a.py", "def naïve(x):\n    return x\n\nprint(naïve(1))\n")]);
