@@ -15,8 +15,8 @@ use glcode_editor::EditorLanguage;
 use gtk::prelude::*;
 
 use super::editor::{
-    editor_font, font_attrs, letter_spacing as letter_spacing_px, measure_font, set_tab_stops,
-    LETTER_SPACING_MAX, LETTER_SPACING_MIN,
+    editor_families, editor_font, font_attrs, letter_spacing as letter_spacing_px, measure_font,
+    set_tab_stops, LETTER_SPACING_MAX, LETTER_SPACING_MIN,
 };
 use super::style::{
     add_class, ui_font_size, ui_scale, Rgb, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UI_SCALE_MAX,
@@ -45,7 +45,7 @@ const ALL_LANGUAGES: &str = "*";
 
 const PREVIEW_TEXT: &str = "func greet(name string) string {
 \tif name == \"\" {
-\t\treturn \"Hello, world\" // 0O lI1 => != <= {}
+\t\treturn \"Hello, world\" // 0O lI1 => != <= {} 漢字
 \t}
 \treturn \"Hello, \" + name
 }";
@@ -112,6 +112,14 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     );
     let all_fonts_check = gtk::CheckButton::with_label(&app.t("settings-all-fonts"));
     form.row("", "", &all_fonts_check);
+    // Any installed font: those with CJK or symbols are rarely monospace.
+    let fallback_family = font_combo(&all_fonts, &s.editor.fallback_font);
+    fallback_family.set_tooltip_text(Some(&app.t("settings-fallback-font-hint")));
+    form.row(
+        "editor.fallback_font",
+        &app.t("settings-fallback-font"),
+        &fallback_family,
+    );
     let editor_size = spin(
         FONT_SIZE_MIN,
         FONT_SIZE_MAX,
@@ -353,6 +361,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     for combo in [
         &ui_family,
         &editor_family,
+        &fallback_family,
         &terminal_family,
         &indent_language,
         &show_whitespace,
@@ -419,6 +428,16 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         let ed = writer.clone();
         on_font_change(&editor_family, move |family| {
             ed.change(|s| &mut s.editor.font_family, family)
+        });
+    }
+    {
+        // Unlike the other font lists, an empty entry is a value here: no fallback font.
+        let ed = writer.clone();
+        fallback_family.connect_changed(move |combo| {
+            let family = combo_entry(combo)
+                .map(|e| e.text().trim().to_string())
+                .unwrap_or_default();
+            ed.change(|s| &mut s.editor.fallback_font, family);
         });
     }
     {
@@ -687,6 +706,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         };
         set_family(&ui_family, &d.ui_font);
         set_family(&editor_family, &e.font_family);
+        set_family(&fallback_family, &e.fallback_font);
         set_family(&terminal_family, &t.font_family);
         for (spin, value) in [
             (&ui_size, d.ui_font_size),
@@ -990,7 +1010,7 @@ fn draw_preview(app: &App, area: &gtk::DrawingArea, cr: &cairo::Context, size_px
     Rgb::hex(&wb.theme.ui.editor_bg).set(cr);
     let _ = cr.paint();
     let ctx = area.pango_context();
-    let desc = editor_font(&es.font_family, size_px);
+    let desc = editor_font(&editor_families(&ctx, es), size_px);
     let m = measure_font(&ctx, &desc, es);
     let sc = area.style_context();
     let (r, g, b) = Rgb::hex(&wb.theme.ui.text_primary).to_pango();

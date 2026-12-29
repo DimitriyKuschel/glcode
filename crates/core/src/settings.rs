@@ -49,6 +49,9 @@ pub struct Settings {
 #[serde(default)]
 pub struct EditorSettings {
     pub font_family: String,
+    /// Font for the characters that `font_family` lacks (CJK, symbols); empty leaves the choice
+    /// to the system.
+    pub fallback_font: String,
     #[serde(serialize_with = "shortest_f32")]
     pub font_size: f32,
     #[serde(serialize_with = "shortest_f32")]
@@ -194,6 +197,7 @@ impl Default for EditorSettings {
     fn default() -> Self {
         Self {
             font_family: "JetBrains Mono, Fira Code, Ubuntu Mono, monospace".into(),
+            fallback_font: String::new(),
             font_size: 13.0,
             line_height: 1.45,
             letter_spacing: 0.0,
@@ -470,6 +474,15 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             description: "Monospace editor font size in points".into(),
             value_type: "number".into(),
             default_value: "13.0".into(),
+        },
+        SettingDescriptor {
+            key: "editor.fallback_font".into(),
+            category: "Editor".into(),
+            title: "Fallback Font".into(),
+            description:
+                "Font for the characters the editor font lacks; empty lets the system pick".into(),
+            value_type: "string".into(),
+            default_value: "".into(),
         },
         SettingDescriptor {
             key: "editor.font_ligatures".into(),
