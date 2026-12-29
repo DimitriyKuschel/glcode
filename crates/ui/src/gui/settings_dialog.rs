@@ -20,6 +20,12 @@ use crate::workbench::{zoomed_font_size, FONT_SIZE_MAX, FONT_SIZE_MIN};
 /// How long the interface font must stay unchanged before the window is restyled with it.
 const RESTYLE_DELAY: Duration = Duration::from_millis(400);
 
+/// Room the dialog needs beside its rows: title bar, margins, Reset to Defaults and Close.
+const DIALOG_CHROME_HEIGHT: i32 = 200;
+
+/// The least height the rows get, however small the screen.
+const ROWS_MIN_HEIGHT: i32 = 240;
+
 /// The most scrollback lines the dialog offers per terminal: a 200-column line takes a few KB.
 const SCROLLBACK_LINES_MAX: usize = 100_000;
 
@@ -167,7 +173,30 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         &right_margin,
     );
 
-    content.pack_start(&form.grid, false, false, 0);
+    // The rows scroll when they would make the dialog taller than the screen; Reset to
+    // Defaults and Close stay below them.
+    let rows = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    rows.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    rows.set_propagate_natural_height(true);
+    rows.set_max_content_height(max_rows_height(app));
+    rows.add(&form.grid);
+    // Tab into a row out of view scrolls it in.
+    form.grid.set_focus_vadjustment(&rows.vadjustment());
+    content.pack_start(&rows, true, true, 0);
+    for combo in [&ui_family, &editor_family, &terminal_family] {
+        wheel_scrolls_rows(combo);
+    }
+    for spin in [
+        &ui_size,
+        &editor_size,
+        &line_height,
+        &terminal_size,
+        &scrollback,
+        &tab_size,
+        &right_margin,
+    ] {
+        wheel_scrolls_rows(spin);
+    }
     let reset = gtk::Button::with_label(&app.t("settings-reset"));
     add_class(&reset, "glc-outline");
     reset.set_halign(gtk::Align::Start);
@@ -441,6 +470,34 @@ fn font_combo(families: &[String], current: &str) -> gtk::ComboBoxText {
         entry.set_text(current);
     }
     combo
+}
+
+/// The most height the rows may take: the work area of the main window's monitor less
+/// [`DIALOG_CHROME_HEIGHT`]; -1 (no limit) when there is no monitor.
+fn max_rows_height(app: &App) -> i32 {
+    let display = app.window.display();
+    let monitor = app
+        .window
+        .window()
+        .and_then(|w| display.monitor_at_window(&w))
+        .or_else(|| display.monitor(0));
+    monitor.map_or(-1, |m| {
+        (m.workarea().height() - DIALOG_CHROME_HEIGHT).max(ROWS_MIN_HEIGHT)
+    })
+}
+
+/// The mouse wheel over a size field or a font list scrolls the rows: GTK would change the
+/// value under the pointer, and the dialog saves every change at once. A size field being
+/// edited (with the keyboard focus) keeps the wheel; a font list never has the focus itself,
+/// its entry has.
+fn wheel_scrolls_rows(control: &impl IsA<gtk::Widget>) {
+    control.connect_scroll_event(|w, _| {
+        if !w.has_focus() {
+            // Skip the control's own handler; the event goes on to the scrolled window.
+            w.stop_signal_emission_by_name("scroll-event");
+        }
+        glib::Propagation::Proceed
+    });
 }
 
 fn combo_entry(combo: &gtk::ComboBoxText) -> Option<gtk::Entry> {
