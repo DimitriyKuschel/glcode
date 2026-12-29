@@ -60,6 +60,9 @@ pub struct EditorSettings {
     pub font_ligatures: bool,
     pub tab_size: usize,
     pub insert_spaces: bool,
+    /// Indentation for the files of one language, keyed by its id (`go`, `typescript`), over
+    /// `tab_size` and `insert_spaces`: see [`EditorSettings::indent_for`].
+    pub languages: BTreeMap<String, IndentSettings>,
     pub minimap: bool,
     pub sticky_scroll: bool,
     pub indent_guides: bool,
@@ -84,6 +87,27 @@ pub struct EditorSettings {
     pub insert_final_newline: bool,
     pub auto_save_ms: u64,
     pub word_wrap: bool,
+}
+
+/// Indentation of one language; an option it leaves out comes from the editor's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndentSettings {
+    pub tab_size: Option<usize>,
+    pub insert_spaces: Option<bool>,
+}
+
+impl EditorSettings {
+    /// Tab size and whether to indent with spaces in files of the language `id`. Go indents
+    /// with tabs, as gofmt does, unless its own settings say otherwise.
+    pub fn indent_for(&self, id: &str) -> (usize, bool) {
+        let own = self.languages.get(id);
+        (
+            own.and_then(|o| o.tab_size).unwrap_or(self.tab_size),
+            own.and_then(|o| o.insert_spaces)
+                .unwrap_or(self.insert_spaces && id != "go"),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +199,7 @@ impl Default for EditorSettings {
             font_ligatures: true,
             tab_size: 4,
             insert_spaces: true,
+            languages: BTreeMap::new(),
             minimap: true,
             sticky_scroll: true,
             indent_guides: true,
@@ -697,12 +722,12 @@ mod tests {
         let user_cfg = tmp.join("user_settings.toml");
         fs::write(
             &user_cfg,
-            "theme = \"nordic-dusk\"\n[editor]\nfont_size = 15.0\n",
+            "theme = \"nordic-dusk\"\n[editor]\nfont_size = 15.0\n[editor.languages.python]\ntab_size = 8\n",
         )
         .unwrap();
         fs::write(
             tmp.join(".glcode/settings.toml"),
-            "[editor]\ntab_size = 2\n[lsp]\nphp_server = \"intelephense\"\n",
+            "[editor]\ntab_size = 2\n[editor.languages.python]\ninsert_spaces = false\n[lsp]\nphp_server = \"intelephense\"\n",
         )
         .unwrap();
 
@@ -711,6 +736,12 @@ mod tests {
         assert_eq!(merged.editor.font_size, 15.0);
         assert_eq!(merged.editor.tab_size, 2);
         assert_eq!(merged.lsp.php_server, "intelephense");
+        // A language's indentation merges per option and falls back to the editor's.
+        assert_eq!(merged.editor.indent_for("python"), (8, false));
+        assert_eq!(merged.editor.indent_for("rust"), (2, true));
+        assert_eq!(merged.editor.indent_for("go"), (2, false));
+        let saved: Settings = toml::from_str(&merged.to_toml_string().unwrap()).unwrap();
+        assert_eq!(saved.editor.languages, merged.editor.languages);
 
         let bundle = SettingsSyncBundle {
             version: 1,

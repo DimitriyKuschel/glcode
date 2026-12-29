@@ -383,8 +383,8 @@ fn leading_ws(s: &str) -> String {
     s.chars().take_while(|c| *c == ' ' || *c == '\t').collect()
 }
 
-fn indent_step(lang: EditorLanguage, tab_size: usize, insert_spaces: bool) -> String {
-    if lang == EditorLanguage::Go || !insert_spaces {
+fn indent_step(tab_size: usize, insert_spaces: bool) -> String {
+    if !insert_spaces {
         "\t".to_string()
     } else {
         " ".repeat(tab_size.max(1))
@@ -673,7 +673,7 @@ impl EditorDocument {
         let primary = self.cursors.primary();
         let start_line = self.buffer.byte_to_line(primary.start());
         let end_line = self.buffer.byte_to_line(primary.end());
-        let step = indent_step(self.language, tab_size, insert_spaces);
+        let step = indent_step(tab_size, insert_spaces);
         let mut edits = Vec::new();
         for ln in start_line..=end_line {
             let ls = self.buffer.line_to_byte(ln);
@@ -750,7 +750,7 @@ impl EditorDocument {
         let clean = raw.trim_end_matches(['\r', '\n']);
         let trimmed = clean.trim();
         let indent = leading_ws(clean);
-        let step = indent_step(self.language, tab_size, insert_spaces);
+        let step = indent_step(tab_size, insert_spaces);
 
         // Count unclosed `(` on the line.
         let open_parens = trimmed.bytes().filter(|&b| b == b'(').count();
@@ -991,7 +991,7 @@ impl EditorDocument {
         let ls = self.buffer.line_to_byte(line);
         let before = self.buffer.slice(ls..primary.head);
         let indent = leading_ws(&before);
-        let step = indent_step(self.language, tab_size, insert_spaces);
+        let step = indent_step(tab_size, insert_spaces);
 
         let total = self.buffer.len_bytes();
         let prev_ch = before.trim_end().chars().last();
@@ -1037,7 +1037,7 @@ impl EditorDocument {
         let line = self.buffer.byte_to_line(head);
         let ls = self.buffer.line_to_byte(line);
         let indent = leading_ws(&self.buffer.line(line));
-        let unit = indent_step(self.language, 4, self.language != EditorLanguage::Go);
+        let unit = indent_step(4, self.language != EditorLanguage::Go);
 
         // Try to infer enclosing type name from outline.
         let type_name = self

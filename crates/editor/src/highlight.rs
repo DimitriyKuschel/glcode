@@ -33,6 +33,79 @@ pub enum EditorLanguage {
 }
 
 impl EditorLanguage {
+    /// Every language, in the order of the enum.
+    pub const ALL: [Self; 19] = [
+        Self::Go,
+        Self::Rust,
+        Self::TypeScript,
+        Self::JavaScript,
+        Self::Python,
+        Self::Php,
+        Self::Html,
+        Self::Css,
+        Self::Java,
+        Self::Json,
+        Self::Yaml,
+        Self::Toml,
+        Self::Sql,
+        Self::Markdown,
+        Self::Dockerfile,
+        Self::Shell,
+        Self::Http,
+        Self::Regex,
+        Self::PlainText,
+    ];
+
+    /// Stable lowercase id, as settings name the language: `go`, `typescript`, `plaintext`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Go => "go",
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+            Self::JavaScript => "javascript",
+            Self::Python => "python",
+            Self::Php => "php",
+            Self::Html => "html",
+            Self::Css => "css",
+            Self::Java => "java",
+            Self::Json => "json",
+            Self::Yaml => "yaml",
+            Self::Toml => "toml",
+            Self::Sql => "sql",
+            Self::Markdown => "markdown",
+            Self::Dockerfile => "dockerfile",
+            Self::Shell => "shell",
+            Self::Http => "http",
+            Self::Regex => "regex",
+            Self::PlainText => "plaintext",
+        }
+    }
+
+    /// Name shown to the user: `Go`, `TypeScript`, `Plain Text`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Go => "Go",
+            Self::Rust => "Rust",
+            Self::TypeScript => "TypeScript",
+            Self::JavaScript => "JavaScript",
+            Self::Python => "Python",
+            Self::Php => "PHP",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::Java => "Java",
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Sql => "SQL",
+            Self::Markdown => "Markdown",
+            Self::Dockerfile => "Dockerfile",
+            Self::Shell => "Shell",
+            Self::Http => "HTTP",
+            Self::Regex => "Regex",
+            Self::PlainText => "Plain Text",
+        }
+    }
+
     /// Detects the language from a file path's filename or extension.
     pub fn from_path(path: &Path) -> Self {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {

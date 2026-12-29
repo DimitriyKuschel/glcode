@@ -2047,8 +2047,7 @@ impl WorkbenchState {
     /// indents multi-line selections; otherwise inserts indentation.
     pub fn handle_tab_or_postfix(&mut self) -> Result<bool, String> {
         let ts = now_ms();
-        let tab_size = self.settings.editor.tab_size;
-        let insert_spaces = self.settings.editor.insert_spaces;
+        let (tab_size, insert_spaces) = self.indent_of(self.active_tab);
         if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
             if let Ok(Some(edit)) = tab.doc.expand_postfix_at_primary(ts) {
                 self.status_message = format!(
@@ -3932,23 +3931,19 @@ impl WorkbenchState {
     }
 
     pub fn active_language_label(&self) -> &'static str {
-        match self.active_tab().map(|t| t.doc.language) {
-            Some(EditorLanguage::Go) => "Go",
-            Some(EditorLanguage::Rust) => "Rust",
-            Some(EditorLanguage::TypeScript) => "TypeScript",
-            Some(EditorLanguage::JavaScript) => "JavaScript",
-            Some(EditorLanguage::Python) => "Python",
-            Some(EditorLanguage::Php) => "PHP",
-            Some(EditorLanguage::Java) => "Java",
-            Some(EditorLanguage::Html) => "HTML",
-            Some(EditorLanguage::Css) => "CSS",
-            Some(EditorLanguage::Json) => "JSON",
-            Some(EditorLanguage::Yaml) => "YAML",
-            Some(EditorLanguage::Toml) => "TOML",
-            Some(EditorLanguage::Sql) => "SQL",
-            Some(EditorLanguage::Markdown) => "Markdown",
-            _ => "Plain Text",
-        }
+        self.active_tab()
+            .map_or(EditorLanguage::PlainText, |t| t.doc.language)
+            .name()
+    }
+
+    /// Tab size and whether to indent with spaces in the tab at `idx`: its language's
+    /// indentation from `editor.languages`, or the editor's.
+    pub fn indent_of(&self, idx: usize) -> (usize, bool) {
+        let language = self
+            .open_tabs
+            .get(idx)
+            .map_or(EditorLanguage::PlainText, |t| t.doc.language);
+        self.settings.editor.indent_for(language.id())
     }
 }
 
@@ -4804,8 +4799,7 @@ impl WorkbenchState {
         let rel = tab.rel_path.clone();
         let lang = tab.doc.language;
         let content = tab.doc.buffer.to_string();
-        let tab_size = self.settings.editor.tab_size;
-        let insert_spaces = self.settings.editor.insert_spaces;
+        let (tab_size, insert_spaces) = self.indent_of(idx);
         if stale {
             self.sync_tab_to_lsp(idx);
         }
@@ -5429,8 +5423,7 @@ impl WorkbenchState {
 
     pub fn indent_lines(&mut self, unindent: bool) -> Result<(), String> {
         let ts = now_ms();
-        let tab_size = self.settings.editor.tab_size;
-        let insert_spaces = self.settings.editor.insert_spaces;
+        let (tab_size, insert_spaces) = self.indent_of(self.active_tab);
         if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
             tab.doc
                 .indent_lines(unindent, tab_size, insert_spaces, ts)
@@ -5455,8 +5448,7 @@ impl WorkbenchState {
 
     pub fn complete_statement(&mut self) -> Result<(), String> {
         let ts = now_ms();
-        let tab_size = self.settings.editor.tab_size;
-        let insert_spaces = self.settings.editor.insert_spaces;
+        let (tab_size, insert_spaces) = self.indent_of(self.active_tab);
         if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
             tab.doc
                 .complete_current_statement(tab_size, insert_spaces, ts)
@@ -5511,8 +5503,7 @@ impl WorkbenchState {
 
     pub fn smart_enter(&mut self) -> Result<(), String> {
         let ts = now_ms();
-        let tab_size = self.settings.editor.tab_size;
-        let insert_spaces = self.settings.editor.insert_spaces;
+        let (tab_size, insert_spaces) = self.indent_of(self.active_tab);
         if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
             tab.doc
                 .smart_enter(tab_size, insert_spaces, ts)

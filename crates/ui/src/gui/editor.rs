@@ -567,7 +567,8 @@ impl EditorView {
         let layout = self.canvas.create_pango_layout(Some(&text));
         layout.set_font_description(Some(&self.font.borrow()));
         let m = self.metrics.get();
-        set_tab_stops(&layout, m.char_w, wb.settings.editor.tab_size);
+        let (tab_size, _) = wb.settings.editor.indent_for(tab.doc.language.id());
+        set_tab_stops(&layout, m.char_w, tab_size);
 
         let attrs = font_attrs(&wb.settings.editor);
         let (r, g, b) = Rgb::hex(&wb.theme.ui.text_primary).to_pango();
@@ -752,7 +753,12 @@ impl EditorView {
         let cur_line = tab.doc.buffer.byte_to_line(primary.head);
         let selections: Vec<Selection> = tab.doc.cursors.selections().to_vec();
         let base_x = g.text_x - scroll_x;
-        let tab_size = wb.settings.editor.tab_size.max(1);
+        let tab_size = wb
+            .settings
+            .editor
+            .indent_for(tab.doc.language.id())
+            .0
+            .max(1);
         let same_as_active = wb
             .active_tab()
             .is_some_and(|active| active.rel_path == tab.rel_path);

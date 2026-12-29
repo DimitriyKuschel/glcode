@@ -5756,7 +5756,9 @@ pub fn plan_quick_refactor(
             })
         }
         RefactorActionId::ReformatCode => {
-            format_code_edit(content, rel_path, 4, true).map(|e| RefactorPlan {
+            // gofmt indents with tabs.
+            let spaces = Language::from_path(rel_path) != Language::Go;
+            format_code_edit(content, rel_path, 4, spaces).map(|e| RefactorPlan {
                 title: "Reformat Code".into(),
                 edits: vec![e],
                 ..Default::default()
