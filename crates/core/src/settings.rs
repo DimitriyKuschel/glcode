@@ -59,6 +59,8 @@ pub struct EditorSettings {
     pub minimap: bool,
     pub sticky_scroll: bool,
     pub indent_guides: bool,
+    /// Column after which the editor draws a vertical line; 0 draws none.
+    pub right_margin: usize,
     pub inlay_hints: bool,
     pub inline_blame: bool,
     pub format_on_save: bool,
@@ -154,6 +156,7 @@ impl Default for EditorSettings {
             minimap: true,
             sticky_scroll: true,
             indent_guides: true,
+            right_margin: 0,
             inlay_hints: true,
             inline_blame: true,
             format_on_save: true,
@@ -429,6 +432,14 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             description: "Toggle right-hand code minimap".into(),
             value_type: "boolean".into(),
             default_value: "true".into(),
+        },
+        SettingDescriptor {
+            key: "editor.right_margin".into(),
+            category: "Editor".into(),
+            title: "Right Margin".into(),
+            description: "Column after which a vertical line is drawn; 0 draws none".into(),
+            value_type: "integer".into(),
+            default_value: "0".into(),
         },
         SettingDescriptor {
             key: "editor.sticky_scroll".into(),
