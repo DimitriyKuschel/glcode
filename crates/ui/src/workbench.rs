@@ -2551,6 +2551,7 @@ impl WorkbenchState {
     /// `terminal.use_editor_font`.
     pub fn terminal_font(&self) -> (&str, f32) {
         if self.settings.terminal.use_editor_font {
+            // Without the fallback font: the terminal draws a monospace cell grid.
             (&self.settings.editor.font_family, self.editor_font_size())
         } else {
             (

@@ -73,6 +73,25 @@ pub(crate) fn letter_spacing(es: &EditorSettings) -> f32 {
     }
 }
 
+/// The family list the editor draws with: `editor.font_family`, and `editor.fallback_font` for
+/// the characters those fonts lack. The fallback goes right after the font that the list
+/// resolves to, ahead of generic families such as `monospace`: Fontconfig expands those first
+/// (CJK locales put their own fonts there), and a fallback behind them would never be used.
+pub(crate) fn editor_families(ctx: &pango::Context, es: &EditorSettings) -> String {
+    let fallback = es.fallback_font.trim();
+    if fallback.is_empty() {
+        return es.font_family.clone();
+    }
+    let resolved = ctx
+        .load_font(&editor_font(&es.font_family, 13.0))
+        .and_then(|font| font.describe().family())
+        .filter(|family| !family.is_empty());
+    match resolved {
+        Some(primary) => format!("{primary}, {fallback}, {}", es.font_family),
+        None => format!("{}, {fallback}", es.font_family),
+    }
+}
+
 /// The editor font: `family` at `size_px` pixels.
 pub(crate) fn editor_font(family: &str, size_px: f64) -> pango::FontDescription {
     let mut desc = pango::FontDescription::new();
@@ -565,9 +584,9 @@ impl EditorView {
     /// Recomputes font description and cell metrics from editor settings and the font zoom.
     pub fn update_font(&self, wb: &WorkbenchState) {
         let es = &wb.settings.editor;
-        let desc = editor_font(&es.font_family, wb.editor_font_size() as f64);
-        self.metrics
-            .set(measure_font(&self.canvas.pango_context(), &desc, es));
+        let ctx = self.canvas.pango_context();
+        let desc = editor_font(&editor_families(&ctx, es), wb.editor_font_size() as f64);
+        self.metrics.set(measure_font(&ctx, &desc, es));
         // Rows laid out with the old font are stale.
         self.painted_rows.replace(None);
         self.split_painted_rows.replace(None);
