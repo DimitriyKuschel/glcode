@@ -801,13 +801,28 @@ fn try_parse_function_at_line(
 
     // Find body start & end.
     let (return_start, return_end, body_start, body_end) = if lang == Language::Python {
-        let colon = find_code_byte(src, mask, close_paren + 1, b':')?;
+        // The `:` that ends the signature, not one in the return annotation's brackets
+        // (`-> Annotated[int, {"min": 0}]:`).
+        let mut depth = 0usize;
+        let colon = (close_paren + 1..src.len()).find(|&i| {
+            match src.as_bytes()[i] {
+                _ if !is_code_at(mask, i) => {}
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b':' => return depth == 0,
+                _ => {}
+            }
+            false
+        })?;
         let ret_s = close_paren + 1;
         let ret_e = colon;
         let base_indent = visual_indent_width(raw_line);
-        let mut b_end = colon + 1;
-        let mut scan_pos = line_end;
-        for next_line in src[line_end..].split_inclusive('\n') {
+        // The body is indented below the line that ends the signature, which may span lines.
+        // A body on the `:` line (`): return x`) belongs to it too.
+        let header_end = src[colon..].find('\n').map_or(src.len(), |i| colon + i + 1);
+        let mut b_end = header_end;
+        let mut scan_pos = header_end;
+        for next_line in src[header_end..].split_inclusive('\n') {
             let nl_end = scan_pos + next_line.len();
             if next_line.trim().is_empty() {
                 scan_pos = nl_end;
@@ -2726,7 +2741,9 @@ pub fn plan_extract_method(
     let is_expr_only =
         !trimmed_sel.contains('\n') && !trimmed_sel.ends_with(';') && !trimmed_sel.contains(" := ");
 
-    let enclosing = find_enclosing_function(content, sel_start, lang);
+    // A selection in a signature (a default value, a return type) is not in the function.
+    let enclosing =
+        find_enclosing_function(content, sel_start, lang).filter(|f| sel_start >= f.body_start);
     let mask = build_code_mask(content, lang);
 
     // Collect identifiers used inside selection, declared before selection, and used after selection.
