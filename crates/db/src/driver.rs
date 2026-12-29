@@ -864,7 +864,12 @@ impl PostgresCliAdapter {
     ) -> DbResult<CliCommandSpec> {
         self.query_command(
             config,
-            "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default \
+            // The last two columns follow MySQL's COLUMN_KEY and EXTRA, which the schema
+            // builder reads: an identity column has no `column_default`, but its value comes
+            // from the database like an AUTO_INCREMENT one.
+            "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default, \
+             NULL AS column_key, \
+             CASE WHEN is_identity = 'YES' THEN 'auto_increment' END AS extra \
              FROM information_schema.columns \
              WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
              ORDER BY table_schema, table_name, ordinal_position",
@@ -2835,6 +2840,61 @@ mod cli_output_tests {
             mysql.tables[0].columns[0].default_value.as_deref(),
             Some("NULL")
         );
+    }
+
+    /// PostgreSQL's introspection query marks identity columns like MySQL's EXTRA does, so
+    /// Add Row leaves them to the database (#36).
+    #[test]
+    fn postgres_identity_columns_count_as_auto_increment() {
+        let row = |col: &str, default: CellValue, extra: CellValue| {
+            vec![
+                CellValue::Text("public".into()),
+                CellValue::Text("things".into()),
+                CellValue::Text(col.into()),
+                CellValue::Text("integer".into()),
+                CellValue::Text("NO".into()),
+                default,
+                CellValue::Null,
+                extra,
+            ]
+        };
+        let res = QueryResult {
+            columns: Vec::new(),
+            rows: vec![
+                row(
+                    "id",
+                    CellValue::Null,
+                    CellValue::Text("auto_increment".into()),
+                ),
+                row(
+                    "n",
+                    CellValue::Text("nextval('n_seq'::regclass)".into()),
+                    CellValue::Null,
+                ),
+            ],
+            affected_rows: 0,
+            elapsed_ms: 0,
+            sql: String::new(),
+        };
+        let tree = build_schema_tree_from_info_schema("postgres", &res, false);
+        let cols = &tree.tables[0].columns;
+        assert!(cols[0].is_auto_increment && cols[0].default_value.is_none());
+        assert!(!cols[1].is_auto_increment && cols[1].default_value.is_some());
+        let sql = PostgresCliAdapter::default()
+            .schema_introspection_command(&ConnectionConfig::network(
+                "pg",
+                "pg",
+                DbEngineKind::Postgres,
+                "localhost",
+                None,
+                Some("app".into()),
+                None,
+                None,
+            ))
+            .unwrap()
+            .args
+            .join(" ");
+        assert!(sql.contains("is_identity = 'YES'"), "{sql}");
     }
 
     #[test]

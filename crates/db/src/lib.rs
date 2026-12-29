@@ -255,10 +255,10 @@ mod tests {
             .unwrap();
         session
             .stage_insert(vec![
-                CellValue::Int(4),
-                CellValue::Text("D-400".to_string()),
-                CellValue::Int(2400),
-                CellValue::Null,
+                Some(CellValue::Int(4)),
+                Some(CellValue::Text("D-400".to_string())),
+                Some(CellValue::Int(2400)),
+                Some(CellValue::Null),
             ])
             .unwrap();
         session.stage_delete(2).unwrap();

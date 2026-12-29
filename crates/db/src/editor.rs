@@ -202,7 +202,10 @@ pub struct TableEditSession {
     pub sort: Option<SortSpec>,
     pub filters: Vec<RowFilter>,
     pub pending_edits: Vec<PendingCellEdit>,
-    pub pending_inserts: Vec<Vec<CellValue>>,
+    /// New rows, a value per column. `None` leaves the column to its default: it is left out
+    /// of the `INSERT`, so a `serial`/identity or `AUTO_INCREMENT` key, `DEFAULT now()` and the
+    /// like apply, which an explicit NULL would override.
+    pub pending_inserts: Vec<Vec<Option<CellValue>>>,
     pub pending_deletes: Vec<usize>,
 }
 
@@ -294,7 +297,7 @@ impl TableEditSession {
     }
 
     /// Stages a new row insertion.
-    pub fn stage_insert(&mut self, values: Vec<CellValue>) -> DbResult<()> {
+    pub fn stage_insert(&mut self, values: Vec<Option<CellValue>>) -> DbResult<()> {
         if values.len() != self.result.columns.len() {
             return Err(DbError::EditError(format!(
                 "insert row has {} values but table has {} columns",
@@ -480,20 +483,30 @@ impl TableEditSession {
             });
         }
 
-        let col_list: Vec<String> = self
-            .result
-            .columns
-            .iter()
-            .map(|c| quote_ident_for(engine, c))
-            .collect();
         for row in &self.pending_inserts {
-            let vals: Vec<String> = row.iter().map(|v| v.to_sql_literal_for(engine)).collect();
-            stmts.push(DmlStatement {
-                sql: format!(
+            let (cols, vals): (Vec<String>, Vec<String>) = self
+                .result
+                .columns
+                .iter()
+                .zip(row)
+                .filter_map(|(c, v)| {
+                    let v = v.as_ref()?;
+                    Some((quote_ident_for(engine, c), v.to_sql_literal_for(engine)))
+                })
+                .unzip();
+            let sql = if !cols.is_empty() {
+                format!(
                     "INSERT INTO {table} ({}) VALUES ({});",
-                    col_list.join(", "),
+                    cols.join(", "),
                     vals.join(", ")
-                ),
+                )
+            } else if matches!(engine, DbEngineKind::MySql | DbEngineKind::MariaDb) {
+                format!("INSERT INTO {table} () VALUES ();")
+            } else {
+                format!("INSERT INTO {table} DEFAULT VALUES;")
+            };
+            stmts.push(DmlStatement {
+                sql,
                 single_row: SingleRow::No,
                 where_clause: None,
             });
@@ -619,8 +632,10 @@ impl TableEditSession {
             }
         }
 
+        // The database chose the defaulted values; the table is reloaded after a commit.
         for row in self.pending_inserts.drain(..) {
-            self.result.rows.push(row);
+            let row = row.into_iter().map(|v| v.unwrap_or(CellValue::Null));
+            self.result.rows.push(row.collect());
         }
 
         self.pending_edits.clear();
@@ -848,6 +863,65 @@ mod cell_input_tests {
         );
         assert_eq!(parse_cell_input("1e3", None), CellValue::Text("1e3".into()));
         assert_eq!(parse_cell_input("42", None), CellValue::Int(42));
+    }
+}
+
+#[cfg(test)]
+mod insert_default_tests {
+    use super::*;
+
+    fn session(engine: DbEngineKind) -> TableEditSession {
+        let result = QueryResult {
+            columns: vec!["id".into(), "name".into(), "status".into()],
+            rows: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms: 0,
+            sql: String::new(),
+        };
+        TableEditSession::new("users", vec!["id".into()], result).with_engine(engine)
+    }
+
+    /// A column left to its default is left out of the INSERT (#36): an explicit NULL would
+    /// override `serial`/identity keys and `DEFAULT` values. SQLite does not accept `DEFAULT`
+    /// in `VALUES`, and MySQL has no `DEFAULT VALUES`.
+    #[test]
+    fn defaulted_columns_are_left_out_of_the_insert() {
+        for (engine, some, none) in [
+            (
+                DbEngineKind::Postgres,
+                r#"INSERT INTO "users" ("name", "status") VALUES ('x', NULL);"#,
+                r#"INSERT INTO "users" DEFAULT VALUES;"#,
+            ),
+            (
+                DbEngineKind::Sqlite,
+                r#"INSERT INTO "users" ("name", "status") VALUES ('x', NULL);"#,
+                r#"INSERT INTO "users" DEFAULT VALUES;"#,
+            ),
+            (
+                DbEngineKind::MySql,
+                "INSERT INTO `users` (`name`, `status`) VALUES ('x', NULL);",
+                "INSERT INTO `users` () VALUES ();",
+            ),
+        ] {
+            let mut s = session(engine);
+            s.stage_insert(vec![
+                None,
+                Some(CellValue::Text("x".into())),
+                Some(CellValue::Null),
+            ])
+            .unwrap();
+            s.stage_insert(vec![None, None, None]).unwrap();
+            assert_eq!(
+                s.build_dml_statements().unwrap(),
+                [some, none],
+                "{engine:?}"
+            );
+
+            // Until the table is reloaded, a defaulted cell shows as NULL.
+            s.commit_local();
+            assert_eq!(s.result.rows[0][0], CellValue::Null);
+            assert_eq!(s.result.rows[0][1], CellValue::Text("x".into()));
+        }
     }
 }
 

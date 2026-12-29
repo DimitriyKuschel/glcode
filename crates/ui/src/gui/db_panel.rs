@@ -1779,19 +1779,24 @@ impl DbPanel {
         types.extend(vec![bool::static_type(); ncols]);
         let store = gtk::ListStore::new(&types);
 
-        let append_row = |row: &[CellValue], orig_idx: i32| {
+        // `None`: a new row's cell left to the column default, drawn like NULL as `DEFAULT`.
+        let append_row = |row: &mut dyn Iterator<Item = Option<&CellValue>>, orig_idx: i32| {
             let iter = store.append();
-            for (ci, cell) in row.iter().take(ncols).enumerate() {
-                store.set_value(&iter, ci as u32, &cell.to_display_string().to_value());
-                store.set_value(&iter, null_col(ci), &cell.is_null().to_value());
+            for (ci, cell) in row.take(ncols).enumerate() {
+                let (text, dim) = match cell {
+                    Some(cell) => (cell.to_display_string(), cell.is_null()),
+                    None => ("DEFAULT".to_string(), true),
+                };
+                store.set_value(&iter, ci as u32, &text.to_value());
+                store.set_value(&iter, null_col(ci), &dim.to_value());
             }
             store.set_value(&iter, ncols as u32, &orig_idx.to_value());
         };
         for (orig_idx, row) in &vis {
-            append_row(row, *orig_idx as i32);
+            append_row(&mut row.iter().map(Some), *orig_idx as i32);
         }
         for ins_row in &sess.pending_inserts {
-            append_row(ins_row, -1);
+            append_row(&mut ins_row.iter().map(Option::as_ref), -1);
         }
 
         let grid = gtk::TreeView::with_model(&store);
@@ -3535,15 +3540,30 @@ impl DbPanel {
                                 .iter()
                                 .map(|c| types.iter().find(|(n, _)| n == c).map(|(_, t)| t.clone()))
                                 .collect();
-                            (td.table_name.clone(), s.result.columns.clone(), col_types)
+                            let defaulted = columns_with_default(
+                                &app,
+                                &td.ds_id,
+                                &td.schema_name,
+                                &td.table_name,
+                            );
+                            let has_default: Vec<bool> = s
+                                .result
+                                .columns
+                                .iter()
+                                .map(|c| defaulted.contains(c))
+                                .collect();
+                            let cols = s.result.columns.clone();
+                            (td.table_name.clone(), cols, col_types, has_default)
                         }),
                         _ => None,
                     })
                     .flatten();
-                let Some((tname, cols, col_types)) = info else {
+                let Some((tname, cols, col_types, has_default)) = info else {
                     return;
                 };
-                if let Some(vals) = show_insert_row_dialog(&app, &tname, &cols, &col_types) {
+                if let Some(vals) =
+                    show_insert_row_dialog(&app, &tname, &cols, &col_types, &has_default)
+                {
                     app.panels.db_panel.with_active_tab_mut(|tab| {
                         if let DbTabKind::Table(ref mut td) = tab.kind {
                             if let Some(ref mut s) = td.session {
@@ -3790,6 +3810,24 @@ fn format_explain_tree(nodes: &[ExplainNode], depth: usize) -> String {
         }
     }
     out
+}
+
+/// Columns whose value the database supplies when a new row leaves them out: a default,
+/// `serial`, identity or `AUTO_INCREMENT`.
+fn columns_with_default(app: &App, ds_id: &str, schema: &str, table: &str) -> Vec<String> {
+    app.state
+        .borrow()
+        .db_manager
+        .cached_schema(ds_id)
+        .and_then(|s| s.find_table_in(schema, table))
+        .map(|t| {
+            t.columns
+                .iter()
+                .filter(|c| c.default_value.is_some() || c.is_auto_increment)
+                .map(|c| c.name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `(column name, SQL type)` of `schema.table` from the cached schema of `ds_id`.

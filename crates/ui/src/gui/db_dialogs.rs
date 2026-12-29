@@ -1508,12 +1508,16 @@ pub(crate) fn show_sql_preview_dialog(app: &App, title: &str, sql: &str) {
 // Insert New Row Dialog
 // ----------------------------------------------------------------------------------------
 
+/// Asks for the values of a new row: per column a typed value, NULL, or the column's DEFAULT
+/// (`None`, left out of the INSERT). `has_default` preselects DEFAULT for columns whose value
+/// the database supplies (a default, `serial`, identity, `AUTO_INCREMENT`).
 pub(crate) fn show_insert_row_dialog(
     app: &App,
     table: &str,
     columns: &[String],
     column_types: &[Option<String>],
-) -> Option<Vec<CellValue>> {
+    has_default: &[bool],
+) -> Option<Vec<Option<CellValue>>> {
     let l10n = app.state.borrow().l10n.clone();
     let title = l10n.t_args("db-new-row-title", &[("table", table)]);
     let dlg = gtk::Dialog::with_buttons(
@@ -1535,33 +1539,52 @@ pub(crate) fn show_insert_row_dialog(
     grid.set_margin_top(12);
     grid.set_margin_bottom(12);
 
-    // Every field has its own NULL switch, on until something is typed, so typed text
-    // (including the word `NULL` and, with the switch off, the empty string) is stored as it is.
+    // Every field has its own NULL and DEFAULT switches; one of them is on until something is
+    // typed, so typed text (including the word `NULL` and, with both off, the empty string) is
+    // stored as it is.
     let mut fields = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
         let lbl = form_label(col);
         let ent = gtk::Entry::new();
         ent.set_hexpand(true);
         let null = gtk::CheckButton::with_label("NULL");
-        null.set_active(true);
-        {
-            let null = null.downgrade();
-            ent.connect_changed(move |e| match null.upgrade() {
-                Some(null) if !e.text().is_empty() => null.set_active(false),
-                _ => {}
-            });
+        let default = gtk::CheckButton::with_label("DEFAULT");
+        if has_default.get(i).copied().unwrap_or(false) {
+            default.set_active(true);
+        } else {
+            null.set_active(true);
         }
         {
-            let ent = ent.downgrade();
-            null.connect_toggled(move |b| match ent.upgrade() {
-                Some(ent) if b.is_active() => ent.set_text(""),
-                _ => {}
+            let (null, default) = (null.downgrade(), default.downgrade());
+            ent.connect_changed(move |e| {
+                if e.text().is_empty() {
+                    return;
+                }
+                for b in [&null, &default].into_iter().filter_map(|b| b.upgrade()) {
+                    b.set_active(false);
+                }
+            });
+        }
+        // Switching one on switches the other off and clears the typed value.
+        for (this, other) in [(&null, &default), (&default, &null)] {
+            let (ent, other) = (ent.downgrade(), other.downgrade());
+            this.connect_toggled(move |b| {
+                if !b.is_active() {
+                    return;
+                }
+                if let Some(other) = other.upgrade() {
+                    other.set_active(false);
+                }
+                if let Some(ent) = ent.upgrade() {
+                    ent.set_text("");
+                }
             });
         }
         grid.attach(&lbl, 0, i as i32, 1, 1);
         grid.attach(&ent, 1, i as i32, 1, 1);
         grid.attach(&null, 2, i as i32, 1, 1);
-        fields.push((ent, null));
+        grid.attach(&default, 3, i as i32, 1, 1);
+        fields.push((ent, null, default));
     }
 
     let sw = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -1575,14 +1598,16 @@ pub(crate) fn show_insert_row_dialog(
             fields
                 .iter()
                 .enumerate()
-                .map(|(i, (e, null))| {
-                    if null.is_active() {
-                        CellValue::Null
+                .map(|(i, (e, null, default))| {
+                    if default.is_active() {
+                        None
+                    } else if null.is_active() {
+                        Some(CellValue::Null)
                     } else {
-                        glcode_db::editor::parse_cell_input(
+                        Some(glcode_db::editor::parse_cell_input(
                             e.text().as_str(),
                             column_types.get(i).and_then(|t| t.as_deref()),
-                        )
+                        ))
                     }
                 })
                 .collect(),
