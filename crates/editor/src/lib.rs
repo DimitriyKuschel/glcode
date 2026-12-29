@@ -618,6 +618,18 @@ impl EditorDocument {
         edits: Vec<TextEdit>,
         timestamp_ms: u64,
     ) -> Result<Transaction, EditError> {
+        self.apply_edits_placing_cursors(label, edits, timestamp_ms, |cursors| cursors)
+    }
+
+    /// [`Self::apply_edits`] with the carets that the edits move passed through `place`, which
+    /// sets where they end up, also after a redo.
+    fn apply_edits_placing_cursors(
+        &mut self,
+        label: impl Into<String>,
+        edits: Vec<TextEdit>,
+        timestamp_ms: u64,
+        place: impl FnOnce(CursorSet) -> CursorSet,
+    ) -> Result<Transaction, EditError> {
         if self.read_only {
             return Err(EditError::ReadOnly);
         }
@@ -649,7 +661,10 @@ impl EditorDocument {
             max_new_end = max_new_end.max(new_end);
             delta += edit.new_text.len() as isize - (edit.end - edit.start) as isize;
         }
-        let after_cursors = map_cursors_through_edits(&before_cursors, &sorted_for_cursor);
+        let after_cursors = place(map_cursors_through_edits(
+            &before_cursors,
+            &sorted_for_cursor,
+        ));
 
         self.undo_tree.break_coalescing();
         let tx = self.undo_tree.apply(
@@ -746,6 +761,70 @@ impl EditorDocument {
             .filter(|(i, b)| **b == b'\n' && (*i == 0 || head[i - 1] != b'\r'))
             .count();
         offset + lone_lf
+    }
+
+    /// Strips spaces and tabs from the ends of lines (`trim_trailing`) and ends a non-empty text
+    /// with a line break (`final_newline`), as one undo step. Lines with a caret keep their
+    /// trailing whitespace, since you may be typing there, and so does Markdown, where two
+    /// trailing spaces break a line. A caret at the end of the text stays on its line. Returns
+    /// whether the text changed.
+    pub fn clean_up_whitespace(
+        &mut self,
+        trim_trailing: bool,
+        final_newline: bool,
+        timestamp_ms: u64,
+    ) -> Result<bool, EditError> {
+        if self.read_only {
+            return Err(EditError::ReadOnly);
+        }
+        let trim_trailing = trim_trailing && self.language != EditorLanguage::Markdown;
+        if !trim_trailing && !final_newline {
+            return Ok(false);
+        }
+        let text = self.buffer.to_string();
+        let mut edits = Vec::new();
+        if trim_trailing {
+            let caret_lines: Vec<usize> = self
+                .cursors
+                .selections()
+                .iter()
+                .map(|s| self.buffer.byte_to_line(s.head))
+                .collect();
+            let mut start = 0;
+            for (line, raw) in text.split_inclusive('\n').enumerate() {
+                let content = raw
+                    .strip_suffix('\n')
+                    .map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
+                let kept = content.trim_end_matches([' ', '\t']).len();
+                if kept < content.len() && !caret_lines.contains(&line) {
+                    edits.push(TextEdit::new(start + kept, start + content.len(), ""));
+                }
+                start += raw.len();
+            }
+        }
+        // The end of the text before the line break that may be added.
+        let end = text.len() - edits.iter().map(|e| e.end - e.start).sum::<usize>();
+        if final_newline && !text.is_empty() && !text.ends_with('\n') {
+            edits.push(TextEdit::new(
+                text.len(),
+                text.len(),
+                self.line_ending.as_str(),
+            ));
+        }
+        if edits.is_empty() {
+            return Ok(false);
+        }
+        // An insertion at a caret moves the caret past it, onto the new last line: keep it
+        // before the line break.
+        self.apply_edits_placing_cursors("Clean Up Whitespace", edits, timestamp_ms, |cursors| {
+            let kept = cursors
+                .selections()
+                .iter()
+                .map(|s| Selection::new(s.anchor.min(end), s.head.min(end)))
+                .collect();
+            CursorSet::from_selections(kept)
+        })?;
+        Ok(true)
     }
 
     /// Records the current undo node as the saved state.
@@ -1373,6 +1452,45 @@ mod crlf_editing_tests {
         assert!(!looks_like_emmet("div", false));
         assert!(looks_like_emmet(".card", true));
         assert!(!looks_like_emmet("foo.bar", true));
+    }
+}
+
+#[cfg(test)]
+mod whitespace_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_trims_line_ends_and_adds_a_final_line_break() {
+        let mut doc = EditorDocument::from_text("a  \r\n\t\r\nb \t\r\nc  ", EditorLanguage::Go);
+        doc.cursors = CursorSet::new(doc.buffer.line_byte_range(2).end);
+        assert!(doc.clean_up_whitespace(true, true, 1).unwrap());
+        // The caret line keeps its whitespace; the last line also gets the document's break.
+        assert_eq!(doc.buffer.to_string(), "a\r\n\r\nb \t\r\nc\r\n");
+        assert_eq!(
+            doc.buffer.byte_to_line_col(doc.cursors.primary().head),
+            (2, 3)
+        );
+        assert!(!doc.clean_up_whitespace(true, true, 2).unwrap());
+        doc.undo().unwrap();
+        assert_eq!(doc.buffer.to_string(), "a  \r\n\t\r\nb \t\r\nc  ");
+
+        // A caret at the end of the text stays on its line.
+        let mut doc = EditorDocument::from_text("x", EditorLanguage::Go);
+        doc.cursors = CursorSet::new(1);
+        assert!(doc.clean_up_whitespace(false, true, 1).unwrap());
+        assert_eq!(doc.buffer.to_string(), "x\n");
+        assert_eq!(doc.cursors.primary().head, 1);
+        doc.undo().unwrap();
+        doc.redo().unwrap();
+        assert_eq!(doc.cursors.primary().head, 1);
+
+        // Markdown keeps trailing spaces (a line break) and an empty file stays empty.
+        let mut doc = EditorDocument::from_text("a  \nb", EditorLanguage::Markdown);
+        doc.cursors = CursorSet::new(0);
+        assert!(doc.clean_up_whitespace(true, true, 1).unwrap());
+        assert_eq!(doc.buffer.to_string(), "a  \nb\n");
+        let mut doc = EditorDocument::from_text("", EditorLanguage::Go);
+        assert!(!doc.clean_up_whitespace(true, true, 1).unwrap());
     }
 }
 
