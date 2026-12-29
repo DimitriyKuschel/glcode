@@ -179,6 +179,9 @@ pub(crate) struct EditorView {
     split_traffic_rect: Cell<(f64, f64, f64, f64)>,
     split_tabs_sig: RefCell<String>,
     pub editing_split: Cell<bool>,
+    /// While [`run_in_split`] lends the active tab to the split pane: the path of the primary
+    /// pane's own tab, which the primary pane and its tab strip and breadcrumbs keep showing.
+    pub primary_tab: RefCell<Option<String>>,
 }
 
 /// Returns ordered list of 0-based buffer lines visible after applying code folds.
@@ -343,6 +346,7 @@ impl EditorView {
             split_traffic_rect: Cell::new((0.0, 0.0, 0.0, 0.0)),
             split_tabs_sig: RefCell::new(String::new()),
             editing_split: Cell::new(false),
+            primary_tab: RefCell::new(None),
         };
         view.update_font(wb);
         view
@@ -491,6 +495,24 @@ impl EditorView {
 
     /// Canvas of the pane being edited: the split pane's inside [`run_in_split`], otherwise
     /// the primary one.
+    /// Index of the primary pane's tab, also while [`run_in_split`] lends the active one.
+    pub fn primary_tab_index(&self, wb: &WorkbenchState) -> usize {
+        self.primary_tab
+            .borrow()
+            .as_ref()
+            .and_then(|path| wb.open_tabs.iter().position(|t| &t.rel_path == path))
+            .unwrap_or(wb.active_tab)
+    }
+
+    /// The tabs the panes show: the primary pane's and, when split, the split pane's.
+    pub fn shown_tabs(&self, wb: &WorkbenchState) -> Vec<usize> {
+        let mut shown = vec![self.primary_tab_index(wb)];
+        if self.split_box.is_visible() {
+            shown.extend(wb.secondary_tab);
+        }
+        shown
+    }
+
     pub fn pane_canvas(&self) -> &gtk::DrawingArea {
         if self.editing_split.get() {
             &self.split_canvas
@@ -558,7 +580,7 @@ impl EditorView {
         Rgb::hex(&ui.editor_bg).set(cr);
         let _ = cr.paint();
 
-        let Some(tab) = wb.active_tab() else {
+        let Some(tab) = wb.open_tabs.get(self.primary_tab_index(&wb)) else {
             self.traffic_rect.set((0.0, 0.0, 0.0, 0.0));
             self.sticky_lines.borrow_mut().clear();
             self.draw_empty_state(&wb, cr, width, height);
@@ -626,10 +648,9 @@ impl EditorView {
         let selections: Vec<Selection> = tab.doc.cursors.selections().to_vec();
         let base_x = g.text_x - scroll_x;
         let tab_size = wb.settings.editor.tab_size.max(1);
-        let same_as_active = is_primary
-            || wb
-                .active_tab()
-                .is_some_and(|active| active.rel_path == tab.rel_path);
+        let same_as_active = wb
+            .active_tab()
+            .is_some_and(|active| active.rel_path == tab.rel_path);
 
         // Collect all diagnostics for this file (both workspace diagnostics and live LSP diagnostics).
         let mut file_diags: Vec<(usize, usize, usize, DiagnosticSeverity)> = Vec::new();
@@ -774,9 +795,10 @@ impl EditorView {
                 let _ = cr.fill();
             }
 
-            // In-File Find matches (amber boxes; active selection gets crisp border)
-            if same_as_active {
-                for fm in wb.current_in_file_matches() {
+            // In-File Find matches (amber boxes; active selection gets crisp border), in the
+            // pane whose file was searched.
+            {
+                for fm in wb.in_file_matches_for(tab) {
                     if fm.end <= line_start || fm.start >= line_end {
                         continue;
                     }
@@ -1374,8 +1396,8 @@ impl EditorView {
             let _ = cr.fill();
         }
         // In-file find match ticks
-        if same_as_active {
-            for fm in wb.current_in_file_matches().iter().take(200) {
+        {
+            for fm in wb.in_file_matches_for(tab).iter().take(200) {
                 let l0 = tab.doc.buffer.byte_to_line(fm.start);
                 let ty = ((l0 as f64 / denom) * (height - 8.0)) + 4.0;
                 warning.set_alpha(cr, 0.75);
@@ -3298,23 +3320,45 @@ fn handle_split_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
 /// target `active_tab`), then hands the primary pane its tab back unless `f` switched tabs
 /// itself. Used for keys typed in the split pane and for its context menu.
 pub(crate) fn run_in_split<R>(app: &Rc<App>, f: impl FnOnce() -> R) -> R {
-    let (orig_active, sec, orig_len) = {
+    if app.editor.editing_split.get() {
+        return f();
+    }
+    let (orig_path, sec_path) = {
         let mut wb = app.state.borrow_mut();
-        let orig_active = wb.active_tab;
-        let orig_len = wb.open_tabs.len();
+        let orig = wb.active_tab;
         let sec = wb
             .secondary_tab
-            .filter(|&i| i < orig_len)
-            .unwrap_or(orig_active);
+            .filter(|&i| i < wb.open_tabs.len())
+            .unwrap_or(orig);
+        let path = |i: usize| wb.open_tabs.get(i).map(|t| t.rel_path.clone());
+        let paths = (path(orig), path(sec));
         wb.active_tab = sec;
-        (orig_active, sec, orig_len)
+        paths
     };
     app.editor.editing_split.set(true);
+    app.editor.primary_tab.replace(orig_path.clone());
     let out = f();
+    app.editor.primary_tab.replace(None);
     app.editor.editing_split.set(false);
-    let mut wb = app.state.borrow_mut();
-    if wb.open_tabs.len() == orig_len && wb.active_tab == sec && orig_active < wb.open_tabs.len() {
-        wb.active_tab = orig_active;
+    // Hand the primary pane its tab back, found by path (tabs may have moved), unless `f` went
+    // to another tab or closed this one: then the tab strip and breadcrumbs show the new one.
+    let moved_on = {
+        let mut wb = app.state.borrow_mut();
+        let active = wb.active_tab().map(|t| t.rel_path.clone());
+        let orig = orig_path
+            .as_ref()
+            .and_then(|p| wb.open_tabs.iter().position(|t| &t.rel_path == p));
+        match orig {
+            Some(i) if active.is_some() && active == sec_path => {
+                wb.active_tab = i;
+                false
+            }
+            _ => true,
+        }
+    };
+    if moved_on {
+        app.refresh_tabs();
+        app.refresh_breadcrumbs();
     }
     out
 }
@@ -3324,10 +3368,28 @@ pub(crate) fn run_in_split<R>(app: &Rc<App>, f: impl FnOnce() -> R) -> R {
 /// `editing_split` while it opens and passes it here as `in_split`.
 pub(crate) fn run_in_pane<R>(app: &Rc<App>, in_split: bool, f: impl FnOnce() -> R) -> R {
     if in_split {
-        run_in_split(app, f)
-    } else {
-        f()
+        return run_in_split(app, f);
     }
+    if !app.editor.editing_split.get() {
+        return f();
+    }
+    // A primary-pane action while the split pane has the active tab (`F3` typed in the split
+    // pane for a search in the primary pane): give the primary pane its tab back for `f`.
+    let (split_tab, primary) = {
+        let mut wb = app.state.borrow_mut();
+        let split_tab = wb.active_tab;
+        let primary = app.editor.primary_tab_index(&wb);
+        wb.active_tab = primary;
+        (split_tab, primary)
+    };
+    app.editor.editing_split.set(false);
+    let out = f();
+    app.editor.editing_split.set(true);
+    let mut wb = app.state.borrow_mut();
+    if wb.active_tab == primary && split_tab < wb.open_tabs.len() {
+        wb.active_tab = split_tab;
+    }
+    out
 }
 
 fn handle_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {

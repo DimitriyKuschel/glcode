@@ -3250,9 +3250,8 @@ impl WorkbenchState {
             || !report.closed_tabs.is_empty())
             && !self.in_file_find_query.is_empty()
         {
-            let q = self.in_file_find_query.clone();
-            let opts = self.in_file_find_opts.clone();
-            self.update_in_file_find(&q, opts);
+            // Search the searched tab again, also when it is the other pane's.
+            self.find_in_tab(self.searched_tab().unwrap_or(self.active_tab));
         }
 
         if let Some(first) = report.reloaded_tabs.first() {
@@ -4994,14 +4993,27 @@ impl WorkbenchState {
 
     pub fn update_in_file_find(&mut self, query: &str, opts: DocumentFindOptions) {
         self.in_file_find_query = query.to_string();
-        self.in_file_find_opts = opts.clone();
-        if let Some(tab) = self.active_tab() {
-            self.in_file_matches =
-                find_all_in_buffer(&tab.doc.buffer, query, &opts).unwrap_or_default();
-        } else {
-            self.in_file_matches.clear();
+        self.in_file_find_opts = opts;
+        self.find_in_tab(self.active_tab);
+    }
+
+    /// Computes the in-file matches of the current query in the tab at `idx`.
+    fn find_in_tab(&mut self, idx: usize) {
+        match self.open_tabs.get(idx) {
+            Some(tab) => {
+                self.in_file_matches = find_all_in_buffer(
+                    &tab.doc.buffer,
+                    &self.in_file_find_query,
+                    &self.in_file_find_opts,
+                )
+                .unwrap_or_default();
+                self.in_file_matches_key = Some((tab.rel_path.clone(), tab.doc.content_version()));
+            }
+            None => {
+                self.in_file_matches.clear();
+                self.in_file_matches_key = None;
+            }
         }
-        self.in_file_matches_key = self.active_find_key();
     }
 
     pub fn clear_in_file_find(&mut self) {
@@ -5015,32 +5027,67 @@ impl WorkbenchState {
             .map(|t| (t.rel_path.clone(), t.doc.content_version()))
     }
 
-    /// In-file find matches, or an empty slice when they were computed for another tab or an
-    /// older revision of the buffer (call [`Self::refresh_in_file_matches_if_stale`] first).
+    /// In-file find matches of the active tab, or an empty slice when they were computed for
+    /// another tab or an older revision of the buffer.
     pub fn current_in_file_matches(&self) -> &[DocumentMatch] {
-        if self.in_file_matches_key.is_some() && self.in_file_matches_key == self.active_find_key()
-        {
-            &self.in_file_matches
-        } else {
-            &[]
+        match self.active_tab() {
+            Some(tab) => self.in_file_matches_for(tab),
+            None => &[],
+        }
+    }
+
+    /// In-file find matches if they were computed for this revision of `tab`.
+    pub fn in_file_matches_for(&self, tab: &OpenTab) -> &[DocumentMatch] {
+        match &self.in_file_matches_key {
+            Some((path, version))
+                if *path == tab.rel_path && *version == tab.doc.content_version() =>
+            {
+                &self.in_file_matches
+            }
+            _ => &[],
         }
     }
 
     /// Recomputes in-file matches after an edit or a tab switch. Returns `true` if it did.
-    pub fn refresh_in_file_matches_if_stale(&mut self) -> bool {
-        if self.in_file_find_query.is_empty() || self.in_file_matches_key == self.active_find_key()
-        {
+    pub fn refresh_in_file_matches_if_stale(&mut self, shown: &[usize]) -> bool {
+        if self.in_file_find_query.is_empty() {
             return false;
         }
-        let q = self.in_file_find_query.clone();
-        let opts = self.in_file_find_opts.clone();
-        self.update_in_file_find(&q, opts);
+        // The searched tab keeps the search while a pane still shows it (the other pane of a
+        // split); otherwise the search follows the active tab.
+        let idx = match self.searched_tab() {
+            Some(i) if i == self.active_tab || shown.contains(&i) => i,
+            _ => self.active_tab,
+        };
+        let key = self
+            .open_tabs
+            .get(idx)
+            .map(|t| (t.rel_path.clone(), t.doc.content_version()));
+        if key.is_some() && key == self.in_file_matches_key {
+            return false;
+        }
+        self.find_in_tab(idx);
         true
+    }
+
+    /// The open tab that the in-file matches were computed for.
+    fn searched_tab(&self) -> Option<usize> {
+        let (path, _) = self.in_file_matches_key.as_ref()?;
+        self.open_tabs.iter().position(|t| &t.rel_path == path)
+    }
+
+    /// Computes the matches for the active tab unless they are its current ones: jumping and
+    /// replacing act on the active tab and must never use another tab's offsets.
+    fn ensure_active_in_file_matches(&mut self) {
+        if !self.in_file_find_query.is_empty() && self.in_file_matches_key != self.active_find_key()
+        {
+            self.find_in_tab(self.active_tab);
+        }
     }
 
     /// Jumps to the next (`forward == true`) or previous in-file match and returns `(1-based idx, total)`.
     pub fn jump_in_file_match(&mut self, forward: bool) -> Option<(usize, usize)> {
-        self.refresh_in_file_matches_if_stale();
+        self.ensure_active_in_file_matches();
         if self.in_file_matches.is_empty() {
             return None;
         }
@@ -5066,7 +5113,7 @@ impl WorkbenchState {
     }
 
     pub fn in_file_replace_current(&mut self, replacement: &str) -> bool {
-        self.refresh_in_file_matches_if_stale();
+        self.ensure_active_in_file_matches();
         if self.in_file_matches.is_empty() {
             return false;
         }
@@ -5114,7 +5161,7 @@ impl WorkbenchState {
     }
 
     pub fn in_file_replace_all(&mut self, replacement: &str) -> usize {
-        self.refresh_in_file_matches_if_stale();
+        self.ensure_active_in_file_matches();
         if self.in_file_matches.is_empty() {
             return 0;
         }

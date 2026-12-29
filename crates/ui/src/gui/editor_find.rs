@@ -4,6 +4,7 @@
 //! displays `N/M` match counter, supports Match Case (`Aa`), Whole Word (`W`), Regex (`.*`),
 //! Next (`Enter` / `F3`), Previous (`Shift+Enter` / `Shift+F3`), Replace, Replace All, and `Esc`.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use glcode_editor::DocumentFindOptions;
@@ -11,7 +12,7 @@ use gtk::prelude::*;
 
 use super::assets::icon_image;
 use super::style::{add_class, set_class};
-use super::App;
+use super::{editor, App};
 use crate::icons::IconId;
 
 pub(crate) struct EditorFindBar {
@@ -29,6 +30,8 @@ pub(crate) struct EditorFindBar {
     replace_btn: gtk::Button,
     replace_all_btn: gtk::Button,
     close_btn: gtk::Button,
+    /// Opened from the split pane: it searches that pane's file.
+    in_split: Cell<bool>,
 }
 
 fn mini_toggle(label: &str) -> gtk::ToggleButton {
@@ -131,6 +134,7 @@ impl EditorFindBar {
             replace_btn,
             replace_all_btn,
             close_btn,
+            in_split: Cell::new(false),
         }
     }
 
@@ -163,6 +167,7 @@ impl EditorFindBar {
 
 pub(crate) fn open(app: &Rc<App>, with_replace: bool, prefill: Option<&str>) {
     let bar = &app.editor_find;
+    bar.in_split.set(app.editor.editing_split.get());
     bar.revealer.set_reveal_child(true);
     bar.toggle_replace_btn.set_active(with_replace);
     bar.replace_row.set_visible(with_replace);
@@ -184,11 +189,32 @@ pub(crate) fn open(app: &Rc<App>, with_replace: bool, prefill: Option<&str>) {
 pub(crate) fn close(app: &Rc<App>) {
     app.editor_find.revealer.set_reveal_child(false);
     app.state.borrow_mut().clear_in_file_find();
-    app.editor.canvas.queue_draw();
-    app.editor.canvas.grab_focus();
+    let editor = &app.editor;
+    editor.canvas.queue_draw();
+    editor.split_canvas.queue_draw();
+    // The focus stays in the pane that has it, else goes back to the searched one.
+    let split_shown = editor.split_box.is_visible();
+    let to_split = !editor.canvas.has_focus()
+        && split_shown
+        && (editor.split_canvas.has_focus() || app.editor_find.in_split.get());
+    if to_split {
+        editor.split_canvas.grab_focus();
+    } else {
+        editor.canvas.grab_focus();
+    }
+}
+
+/// Runs `f` in the pane the bar searches.
+fn in_pane<R>(app: &Rc<App>, f: impl FnOnce() -> R) -> R {
+    let in_split = app.editor_find.in_split.get() && app.editor.split_box.is_visible();
+    editor::run_in_pane(app, in_split, f)
 }
 
 pub(crate) fn refresh_matches(app: &Rc<App>, jump: bool) {
+    in_pane(app, || refresh_matches_here(app, jump));
+}
+
+fn refresh_matches_here(app: &Rc<App>, jump: bool) {
     let bar = &app.editor_find;
     let query = bar.find_entry.text().to_string();
     let opts = bar.current_opts();
@@ -229,10 +255,15 @@ pub(crate) fn refresh_matches(app: &Rc<App>, jump: bool) {
         app.after_cursor_move(true);
     } else {
         app.editor.canvas.queue_draw();
+        app.editor.split_canvas.queue_draw();
     }
 }
 
 pub(crate) fn jump_match(app: &Rc<App>, forward: bool) {
+    in_pane(app, || jump_match_here(app, forward));
+}
+
+fn jump_match_here(app: &Rc<App>, forward: bool) {
     let res = app.state.borrow_mut().jump_in_file_match(forward);
     if let Some((idx, total)) = res {
         app.editor_find
@@ -292,10 +323,12 @@ pub(crate) fn connect(app: &Rc<App>) {
         let app = Rc::clone(app);
         bar.replace_entry.connect_activate(move |_| {
             let rep = app.editor_find.replace_entry.text().to_string();
-            if app.state.borrow_mut().in_file_replace_current(&rep) {
-                refresh_matches(&app, false);
-                app.after_edit();
-            }
+            in_pane(&app, || {
+                if app.state.borrow_mut().in_file_replace_current(&rep) {
+                    refresh_matches(&app, false);
+                    app.after_edit();
+                }
+            });
         });
     }
     for btn in [&bar.case_btn, &bar.word_btn, &bar.regex_btn] {
@@ -324,21 +357,24 @@ pub(crate) fn connect(app: &Rc<App>) {
         let app = Rc::clone(app);
         bar.replace_btn.connect_clicked(move |_| {
             let rep = app.editor_find.replace_entry.text().to_string();
-            if app.state.borrow_mut().in_file_replace_current(&rep) {
-                refresh_matches(&app, false);
-                app.after_edit();
-            }
+            in_pane(&app, || {
+                if app.state.borrow_mut().in_file_replace_current(&rep) {
+                    refresh_matches(&app, false);
+                    app.after_edit();
+                }
+            });
         });
     }
     {
         let app = Rc::clone(app);
         bar.replace_all_btn.connect_clicked(move |_| {
             let rep = app.editor_find.replace_entry.text().to_string();
-            let n = app.state.borrow_mut().in_file_replace_all(&rep);
-            if n > 0 {
-                refresh_matches(&app, false);
-                app.after_edit();
-            }
+            in_pane(&app, || {
+                if app.state.borrow_mut().in_file_replace_all(&rep) > 0 {
+                    refresh_matches(&app, false);
+                    app.after_edit();
+                }
+            });
         });
     }
     {

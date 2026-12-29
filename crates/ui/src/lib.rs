@@ -517,6 +517,66 @@ mod tests {
         assert_eq!(compute_tab_drop_index(0, 0, true, 1), 0);
     }
 
+    /// A search stays on the file it was started in (#43) while a pane shows it, and follows
+    /// an edit there; in one pane it follows the active tab. Jumping and replacing always use
+    /// the active tab's matches.
+    #[test]
+    fn in_file_find_stays_on_the_searched_pane_file() {
+        let dir = std::env::temp_dir().join(format!("glcode-split-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.go"), "package a\n").unwrap();
+        std::fs::write(dir.join("b.go"), "package b\nfunc onlyInB() {}\n").unwrap();
+        let mut wb = WorkbenchState::open_workspace(&dir).unwrap();
+        wb.open_file("a.go", None).unwrap();
+        wb.open_file("b.go", None).unwrap();
+        wb.active_tab = 0;
+        wb.dispatch_action("glcode.splitVertical");
+        wb.secondary_tab = Some(1);
+        let both = [0, 1];
+        let opts = glcode_editor::DocumentFindOptions::default();
+
+        // Search in the split pane, as `run_in_split` does, then hand the primary its tab back.
+        wb.active_tab = 1;
+        wb.update_in_file_find("onlyInB", opts.clone());
+        wb.active_tab = 0;
+        assert!(!wb.refresh_in_file_matches_if_stale(&both));
+        assert_eq!(wb.in_file_matches_for(&wb.open_tabs[1]).len(), 1);
+        assert!(wb.current_in_file_matches().is_empty());
+
+        // An edit in the split pane's file is searched again there.
+        wb.active_tab = 1;
+        wb.type_text("onlyInB ").unwrap();
+        wb.active_tab = 0;
+        assert!(wb.refresh_in_file_matches_if_stale(&both));
+        assert_eq!(wb.in_file_matches_for(&wb.open_tabs[1]).len(), 2);
+
+        // A search in the primary pane stays there while the split pane is edited, and a jump in
+        // the primary pane uses its own matches, never the split pane's offsets.
+        wb.update_in_file_find("package", opts.clone());
+        wb.active_tab = 1;
+        wb.type_text("x").unwrap();
+        assert!(!wb.refresh_in_file_matches_if_stale(&both));
+        wb.active_tab = 0;
+        assert_eq!(wb.jump_in_file_match(true), Some((1, 1)));
+        assert_eq!(wb.open_tabs[0].doc.cursors.primary().end(), "package".len());
+
+        // Matches of the split pane's file are not used for a jump in the primary pane.
+        wb.active_tab = 1;
+        wb.update_in_file_find("onlyInB", opts.clone());
+        wb.active_tab = 0;
+        assert_eq!(wb.jump_in_file_match(true), None);
+
+        // Without a split, the search follows the active tab.
+        wb.dispatch_action("glcode.unsplit");
+        wb.active_tab = 1;
+        wb.update_in_file_find("package", opts);
+        wb.active_tab = 0;
+        assert!(wb.refresh_in_file_matches_if_stale(&[0]));
+        assert_eq!(wb.current_in_file_matches().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn editor_tab_reorder_and_minimap_toggle() {
         let dir = std::env::temp_dir().join(format!("glcode-tab-mm-test-{}", std::process::id()));
