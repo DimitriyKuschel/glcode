@@ -3062,7 +3062,7 @@ impl App {
 
     fn save_all(self: &Rc<Self>) {
         self.markdown.flush_wysiwyg_to_doc(self);
-        let report = self.state.borrow_mut().save_all_dirty_files();
+        let report = self.state.borrow_mut().save_all_files();
         if !report.failed.is_empty() {
             self.refresh_status();
             let msg = report
@@ -3081,6 +3081,10 @@ impl App {
             return;
         }
         self.after_batch_save(&report.saved, false);
+        if let Some(msg) = report.not_reformatted {
+            self.state.borrow_mut().status_message = msg;
+            self.refresh_status();
+        }
     }
 
     fn after_batch_save(self: &Rc<Self>, saved: &[String], auto: bool) {

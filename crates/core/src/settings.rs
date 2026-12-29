@@ -63,7 +63,10 @@ pub struct EditorSettings {
     pub right_margin: usize,
     pub inlay_hints: bool,
     pub inline_blame: bool,
-    pub format_on_save: bool,
+    /// Reformat a file when you save it with Save or Save All (auto-save does not). It replaces
+    /// `format_on_save`, which GLCode never applied but wrote as `true` into every settings
+    /// file: reading that key would have turned formatting on for everyone.
+    pub reformat_on_save: bool,
     pub auto_save_ms: u64,
     pub word_wrap: bool,
 }
@@ -159,7 +162,7 @@ impl Default for EditorSettings {
             right_margin: 0,
             inlay_hints: true,
             inline_blame: true,
-            format_on_save: true,
+            reformat_on_save: false,
             auto_save_ms: 1500,
             word_wrap: false,
         }
@@ -432,6 +435,15 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             description: "Toggle right-hand code minimap".into(),
             value_type: "boolean".into(),
             default_value: "true".into(),
+        },
+        SettingDescriptor {
+            key: "editor.reformat_on_save".into(),
+            category: "Editor".into(),
+            title: "Reformat Code on Save".into(),
+            description:
+                "Reformat a file with its language server or formatter on Save and Save All".into(),
+            value_type: "boolean".into(),
+            default_value: "false".into(),
         },
         SettingDescriptor {
             key: "editor.right_margin".into(),

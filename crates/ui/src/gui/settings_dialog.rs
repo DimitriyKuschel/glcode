@@ -1,5 +1,6 @@
 //! Settings dialog for text in the interface, the editor and the terminal: font, size, line
-//! height, indentation, the editor's right margin and the terminal's scrollback. A change applies to the window, the open editors and terminals at
+//! height, indentation, the editor's right margin, reformatting on save and the terminal's
+//! scrollback. A change applies to the window, the open editors and terminals at
 //! once and is saved to the user's `settings.toml`. An option that the project's
 //! `.glcode/settings.toml` sets is shown read-only, with a note: the project's value wins over
 //! the user's.
@@ -173,6 +174,13 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         &right_margin,
     );
 
+    // On save
+    form.section(&app.t("settings-on-save"));
+    let reformat_on_save = gtk::CheckButton::with_label(&app.t("settings-reformat-on-save"));
+    reformat_on_save.set_active(s.editor.reformat_on_save);
+    reformat_on_save.set_tooltip_text(Some(&app.t("settings-reformat-on-save-hint")));
+    form.row("editor.reformat_on_save", "", &reformat_on_save);
+
     // The rows scroll when they would make the dialog taller than the screen; Reset to
     // Defaults and Close stay below them.
     let rows = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -288,6 +296,12 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         });
     }
     {
+        let ed = writer.clone();
+        reformat_on_save.connect_toggled(move |chk| {
+            ed.change(|s| &mut s.editor.reformat_on_save, chk.is_active())
+        });
+    }
+    {
         let combos = [editor_family.clone(), terminal_family.clone()];
         all_fonts_check.connect_toggled(move |chk| {
             let fonts = if chk.is_active() {
@@ -333,8 +347,13 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
                 spin.set_value(decimal(value));
             }
         }
-        if insert_spaces.is_sensitive() {
-            insert_spaces.set_active(e.insert_spaces);
+        for (check, value) in [
+            (&insert_spaces, e.insert_spaces),
+            (&reformat_on_save, e.reformat_on_save),
+        ] {
+            if check.is_sensitive() {
+                check.set_active(value);
+            }
         }
     });
 
