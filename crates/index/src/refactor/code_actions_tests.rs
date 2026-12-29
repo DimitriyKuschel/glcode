@@ -1292,6 +1292,47 @@ fn invert_boolean_negates_the_whole_operand() {
     }
 }
 
+/// Literals are keywords, so the word at the caret is read without `identifier_at` (#84).
+#[test]
+fn invert_boolean_swaps_literals() {
+    let cases = [
+        ("a.ts", "if (tr‸ue) {}", Some("if (false) {}")),
+        ("a.go", "x := fal‸se", Some("x := true")),
+        ("a.rs", "let x = true‸;", Some("let x = false;")),
+        ("A.java", "boolean b = ‸false;", Some("boolean b = true;")),
+        ("a.py", "x = Tr‸ue", Some("x = False")),
+        // PHP literals are case-insensitive and keep their spelling.
+        ("a.php", "return TR‸UE;", Some("return FALSE;")),
+        ("a.php", "return Fal‸se;", Some("return True;")),
+        ("a.php", "return tr‸ue;", Some("return false;")),
+        ("a.php", "return \\tr‸ue;", Some("return \\false;")),
+        ("a.php", "$s = 'a' . tr‸ue;", Some("$s = 'a' . false;")),
+        // A member or part of a longer name, not the literal.
+        ("a.ts", "if (obj.tr‸ue) {}", None),
+        ("a.ts", "if (obj?.\n  tr‸ue) {}", None),
+        ("a.ts", "if (this.#tr‸ue) {}", None),
+        ("a.ts", "if ($tr‸ue) {}", None),
+        ("a.rs", "if r#tr‸ue {}", None),
+        ("a.go", "if cfg.tr‸ue {}", None),
+        ("a.php", "if (Status::TR‸UE) {}", None),
+        ("a.php", "if ($o->tr‸ue) {}", None),
+        ("a.php", "if (App\\TR‸UE) {}", None),
+        // Not a literal: in a string, in prose, or `true` as a Python name.
+        ("a.ts", "const s = \"tr‸ue\";", None),
+        ("a.md", "This is tr‸ue.", None),
+        ("a.py", "if tr‸ue:", Some("if not true:")),
+    ];
+    for (path, marked, expected) in cases {
+        assert_eq!(
+            invert_at(path, marked).as_deref(),
+            expected,
+            "{path}: {marked:?}"
+        );
+    }
+    let plan = plan_invert_boolean("if (true) {}", "a.ts", 5).unwrap();
+    assert_eq!(plan.title, "Invert Boolean 'true' → 'false'");
+}
+
 #[test]
 fn invert_boolean_round_trips_and_titles_the_operand() {
     let src = "if cfg.enabled {";

@@ -559,6 +559,21 @@ fn member_op_before(b: &[u8], mask: &[bool], end: usize, lang: Language) -> usiz
     }
 }
 
+/// Whether the word at `s..e` in code stands alone: it is no member (`obj.true`, `$o->true`,
+/// `Status::TRUE`) and no part of a longer name (`this.#true`, `r#true`, `$true` in JS,
+/// `App\TRUE` in PHP). PHP's global `\true` stands alone.
+pub(super) fn stands_alone(b: &[u8], mask: &[bool], s: usize, e: usize, lang: Language) -> bool {
+    let namespace = |at: usize| lang == Language::Php && b.get(at) == Some(&b'\\');
+    let glued_before = s > 0
+        && (is_name_byte(b[s - 1], lang)
+            || b[s - 1] == b'#'
+            || namespace(s - 1) && s > 1 && is_name_byte(b[s - 2], lang));
+    let glued_after = b.get(e).is_some_and(|&c| is_name_byte(c, lang)) || namespace(e);
+    !glued_before
+        && !glued_after
+        && member_op_before(b, mask, skip_trivia_back(b, mask, s), lang) == 0
+}
+
 /// Length of the member/path operator starting at `pos` (see [`member_op_before`]).
 fn member_op_at(b: &[u8], mask: &[bool], pos: usize, lang: Language) -> usize {
     if pos >= b.len() || !is_code_at(mask, pos) {
