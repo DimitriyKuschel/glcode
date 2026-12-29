@@ -546,6 +546,51 @@ fn rename_takes_literal_keys_for_fields() {
     )]);
 }
 
+/// A parameter or a local variable named like a top-level symbol is another symbol in its
+/// function: all of that function's occurrences are offered, not renamed, so a local is never
+/// renamed apart from its uses (#54).
+#[test]
+fn textual_rename_offers_functions_with_locals_of_the_same_name() {
+    assert_renames(&[(
+        "a.go",
+        "package a\n\nfunc «total»() int { return 1 }\n\nfunc f() {\n\t‹total› := 2\n\tprintln(‹total›)\n}\n\nfunc g(‹total› int) int { return ‹total› }\n\nfunc h() int { return «total»() }\n\nfunc k() {\n\tif ‹total› := ‹total›(); ‹total› > 0 {\n\t}\n}\n",
+    )]);
+    // A Go receiver without a name, or unnamed parameters, declare nothing; a named receiver
+    // does.
+    assert_renames(&[(
+        "a.go",
+        "package a\n\ntype «Store» struct{}\n\nfunc («Store») Close() { _ = «Store»{} }\n\nfunc use(«Store», int) {}\n",
+    )]);
+    assert_renames(&[(
+        "a.go",
+        "package a\n\nfunc «total»() int { return 1 }\n\nfunc (‹total› *Store) Close() { _ = ‹total› }\n",
+    )]);
+    // From a call: a function with a local of its own name is still renamed itself.
+    assert_renames(&[(
+        "a.go",
+        "package a\n\nfunc main() { _ = «total»(nil) }\n\nfunc «total»(xs []int) int {\n\t‹total› := 0\n\treturn ‹total›\n}\n",
+    )]);
+    assert_renames(&[
+        (
+            "src/a.ts",
+            "export function «load»() {}\nfunction f(...‹load›: number[]) { return ‹load›; }\n",
+        ),
+        // A nested function uses the outer one's parameter.
+        (
+            "src/b.ts",
+            "import { «load» } from './a';\nfunction outer(‹load›: number) {\n  function inner() { return ‹load› + 1; }\n  return inner();\n}\n«load»();\n",
+        ),
+    ]);
+    assert_renames(&[(
+        "a.py",
+        "def «total»():\n    return 1\n\ndef f(*‹total›):\n    return ‹total›\n\ndef g(items):\n    return [‹total› + 1 for ‹total› in items]\n\ndef h():\n    return «total»()\n\ndef k():\n    def inner(‹total›):\n        return ‹total›\n    return inner(1)\n",
+    )]);
+    assert_renames(&[(
+        "a.rs",
+        "fn «total»() -> i32 { 1 }\n\nfn f() -> i32 { let ‹total› = 2; ‹total› }\n\nfn g() -> i32 { «total»() }\n",
+    )]);
+}
+
 /// A name that a file imports from another module is that module's symbol: offered, not
 /// renamed, also in the import from there (#54).
 #[test]
@@ -665,7 +710,8 @@ fn textual_rename_from_a_use() {
     assert_renames(&[
         (
             "n.rs",
-            "fn f() {\n    use crate::m::«issue»;\n    let «issue» = «issue»();\n}\n",
+            // The function has a local of that name: its other occurrences are offered.
+            "fn f() {\n    use crate::m::«issue»;\n    let ‹issue› = ‹issue›();\n}\n",
         ),
         ("m.rs", "pub fn «issue»() {}\n"),
     ]);
