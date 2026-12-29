@@ -66,10 +66,30 @@ pub fn is_single_sql_expression(expr: &str, engine: DbEngineKind) -> bool {
 /// inside string literals (`'it\'s'`) and `#` as a line comment.
 pub fn split_sql_statements_for(script: &str, engine: DbEngineKind) -> Vec<SqlStatementSpan> {
     let rules = match engine {
+        DbEngineKind::Redis => return redis_commands(script),
         DbEngineKind::MySql | DbEngineKind::MariaDb => SplitRules::MYSQL,
         _ => SplitRules::STANDARD,
     };
     split_with(script, rules)
+}
+
+/// The commands of a Redis console: one per line, without blank lines and `#` comments.
+fn redis_commands(script: &str) -> Vec<SqlStatementSpan> {
+    let mut out = Vec::new();
+    let mut line_start = 0;
+    for line in script.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let start_byte = line_start + (line.len() - line.trim_start().len());
+            out.push(SqlStatementSpan {
+                sql: trimmed.to_string(),
+                start_byte,
+                end_byte: start_byte + trimmed.len(),
+            });
+        }
+        line_start += line.len();
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -324,11 +344,20 @@ pub fn statement_at_offset_for(
     cursor_byte: usize,
     engine: DbEngineKind,
 ) -> Option<SqlStatementSpan> {
-    statement_at_offset_in(
-        split_sql_statements_for(script, engine),
-        script,
-        cursor_byte,
-    )
+    let statements = split_sql_statements_for(script, engine);
+    if engine == DbEngineKind::Redis {
+        // The command on the caret's line; on a blank or comment line, the closest one above.
+        let at = floor_char_boundary(script, cursor_byte);
+        let line_start = script[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = script[at..].find('\n').map_or(script.len(), |i| at + i);
+        if let Some(hit) = statements
+            .iter()
+            .find(|s| (line_start..=line_end).contains(&s.start_byte))
+        {
+            return Some(hit.clone());
+        }
+    }
+    statement_at_offset_in(statements, script, cursor_byte)
 }
 
 fn statement_at_offset_in(
@@ -1162,6 +1191,36 @@ mod splitter_tests {
 
     fn sqls(v: Vec<SqlStatementSpan>) -> Vec<String> {
         v.into_iter().map(|s| s.sql).collect()
+    }
+
+    /// A Redis console runs one command per line (#31): the command at the caret is the
+    /// line under it, never the lines below it as extra arguments.
+    #[test]
+    fn redis_commands_are_lines() {
+        let console = "# session cleanup\nDEL session:1\n\n  GET \"user 1\"\nINCR n";
+        assert_eq!(
+            sqls(split_sql_statements_for(console, DbEngineKind::Redis)),
+            ["DEL session:1", "GET \"user 1\"", "INCR n"]
+        );
+        let at = |needle: &str| {
+            let offset = console.find(needle).unwrap();
+            statement_at_offset_for(console, offset, DbEngineKind::Redis).map(|s| s.sql)
+        };
+        assert_eq!(at("DEL").as_deref(), Some("DEL session:1"));
+        assert_eq!(at("session:1").as_deref(), Some("DEL session:1"));
+        // The start of an indented line, and the end of the last one.
+        assert_eq!(at("  GET").as_deref(), Some("GET \"user 1\""));
+        let end = statement_at_offset_for(console, console.len(), DbEngineKind::Redis);
+        assert_eq!(end.map(|s| s.sql).as_deref(), Some("INCR n"));
+        // A blank line takes the command above it; the comment line above all, the first.
+        let blank = console.find("\n\n").unwrap() + 1;
+        let on_blank = statement_at_offset_for(console, blank, DbEngineKind::Redis);
+        assert_eq!(on_blank.map(|s| s.sql).as_deref(), Some("DEL session:1"));
+        // An offset inside a multi-byte character does not panic.
+        let utf8 = "GET ключ";
+        let inside = statement_at_offset_for(utf8, 5, DbEngineKind::Redis);
+        assert_eq!(inside.map(|s| s.sql).as_deref(), Some("GET ключ"));
+        assert_eq!(at("# session").as_deref(), Some("DEL session:1"));
     }
 
     #[test]

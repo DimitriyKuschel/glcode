@@ -17,8 +17,9 @@ use rusqlite::types::ValueRef;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 /// Live embedded SQLite connection powered by `rusqlite`.
@@ -423,11 +424,43 @@ impl CliCommandSpec {
                 cmd.env(env_var, secret);
             }
         }
-        let output = cmd.output()?;
-        if !output.status.success() {
+        let output = match &self.stdin {
+            None => cmd.output()?,
+            Some(input) => {
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = cmd.spawn()?;
+                let mut pipe = child.stdin.take().expect("stdin is piped");
+                let input = input.clone();
+                // On a thread of its own: a client that answers while it reads (as `redis-cli`
+                // does) fills its output pipe, and would wait for us while we wait for it.
+                let writer = std::thread::spawn(move || {
+                    let _ = pipe.write_all(input.as_bytes());
+                });
+                let output = child.wait_with_output()?;
+                let _ = writer.join();
+                output
+            }
+        };
+        // A client reading its commands from stdin may report a failure on stderr only and
+        // still exit 0: `redis-cli` does when it cannot connect, once per command.
+        let failed_silently =
+            self.stdin.is_some() && output.stdout.is_empty() && !output.stderr.is_empty();
+        if !output.status.success() || failed_silently {
+            let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if failed_silently {
+                let mut lines: Vec<&str> = Vec::new();
+                for line in stderr.lines() {
+                    if !lines.contains(&line) {
+                        lines.push(line);
+                    }
+                }
+                stderr = lines.join("\n");
+            }
             return Err(DbError::CommandFailed {
                 program: self.program.clone(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                stderr,
             });
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -1485,7 +1518,7 @@ impl DatabaseManager {
             .cloned()
             .ok_or_else(|| DbError::ConnectionNotFound(connection_id.to_string()))?;
 
-        if cfg.read_only && is_mutating_statement(sql) {
+        if cfg.read_only && is_mutating_statement(sql, cfg.engine) {
             let err = DbError::EditError(
                 "Connection is marked Read-only; mutating statements are blocked.".into(),
             );
@@ -1582,32 +1615,26 @@ impl DatabaseManager {
         if cfg.engine == DbEngineKind::Sqlite {
             return Ok(None);
         }
-        if cfg.read_only && is_mutating_statement(script) {
+        if cfg.read_only && is_mutating_statement(script, cfg.engine) {
             return Err(DbError::EditError(
                 "Connection is marked Read-only; mutating statements are blocked.".into(),
             ));
         }
+        if cfg.engine == DbEngineKind::Redis {
+            return self.redis_job(connection_id, &cfg, script).map(Some);
+        }
         // Each run is a new CLI process, so a transaction cannot span runs: a `BEGIN` run on
         // its own ends with its session, the statements run after it are committed one by
         // one, and a `ROLLBACK` run later has nothing to undo. Refuse instead of pretending.
-        if cfg.engine != DbEngineKind::Redis {
-            let spans = split_sql_statements_for(script, cfg.engine);
-            if !spans.is_empty() && spans.iter().all(|s| is_transaction_statement(&s.sql)) {
-                let first = strip_leading_sql_comments(&spans[0].sql);
-                return Err(DbError::LoneTransactionStatement(
-                    first.lines().next().unwrap_or_default().trim().to_string(),
-                ));
-            }
+        let spans = split_sql_statements_for(script, cfg.engine);
+        if !spans.is_empty() && spans.iter().all(|s| is_transaction_statement(&s.sql)) {
+            let first = strip_leading_sql_comments(&spans[0].sql);
+            return Err(DbError::LoneTransactionStatement(
+                first.lines().next().unwrap_or_default().trim().to_string(),
+            ));
         }
         let statements: Vec<String> = if !as_script {
             vec![script.to_string()]
-        } else if cfg.engine == DbEngineKind::Redis {
-            script
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(str::to_string)
-                .collect()
         } else {
             let spans = split_sql_statements_for(script, cfg.engine);
             if spans.len() > 1 && spans.iter().any(|s| is_session_statement(&s.sql)) {
@@ -1623,17 +1650,7 @@ impl DatabaseManager {
                 DbEngineKind::MySql | DbEngineKind::MariaDb => {
                     self.mysql_adapter.query_command(&cfg, &sql)?
                 }
-                DbEngineKind::Redis => {
-                    // Quotes group words: `SET k "hello world"` is three arguments.
-                    let parts = shlex::split(&sql)
-                        .unwrap_or_else(|| sql.split_whitespace().map(str::to_string).collect());
-                    if parts.is_empty() {
-                        continue;
-                    }
-                    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-                    self.redis_adapter.command_spec(&cfg, &refs)?
-                }
-                DbEngineKind::Sqlite => unreachable!("handled above"),
+                DbEngineKind::Redis | DbEngineKind::Sqlite => unreachable!("handled above"),
             };
             self.resolve_spec_secrets(connection_id, cfg.engine, &mut spec);
             jobs.push(NetworkQueryJob {
@@ -1643,6 +1660,38 @@ impl DatabaseManager {
             });
         }
         Ok(Some(jobs))
+    }
+
+    /// The job for a run of a Redis console: all its commands, one per line, go to one
+    /// `redis-cli` on its standard input. They share one connection, so `MULTI` … `EXEC`,
+    /// `WATCH` and `SELECT` work, and `redis-cli` parses each line itself, so a line is never
+    /// read as arguments of the one above. Either way (Run Statement on a selection or Execute
+    /// All) the result is one job.
+    fn redis_job(
+        &self,
+        connection_id: &str,
+        cfg: &ConnectionConfig,
+        script: &str,
+    ) -> DbResult<Vec<NetworkQueryJob>> {
+        let commands: Vec<String> = split_sql_statements_for(script, cfg.engine)
+            .into_iter()
+            .map(|c| c.sql)
+            .collect();
+        let Some(first) = commands.first() else {
+            return Ok(Vec::new());
+        };
+        if commands.iter().all(|c| is_redis_transaction_command(c)) {
+            return Err(DbError::LoneRedisTransactionCommand(first.clone()));
+        }
+        let sql = commands.join("\n");
+        let mut spec = self.redis_adapter.command_spec(cfg, &[])?;
+        spec.stdin = Some(format!("{sql}\n"));
+        self.resolve_spec_secrets(connection_id, cfg.engine, &mut spec);
+        Ok(vec![NetworkQueryJob {
+            engine: cfg.engine,
+            sql,
+            spec,
+        }])
     }
 
     fn resolve_spec_secrets(
@@ -1991,7 +2040,10 @@ impl DatabaseManager {
 /// Deny by default: a script is allowed only if *every* statement, after leading comments,
 /// starts with a known read-only keyword. `WITH` queries are refused when they contain a
 /// data-modifying CTE.
-fn is_mutating_statement(sql: &str) -> bool {
+/// Whether `sql` holds a statement that is not known to be read-only. A Redis script is
+/// checked line by line, as the console runs it: `GET a` above `DEL b` must not let the
+/// `DEL` through.
+fn is_mutating_statement(sql: &str, engine: DbEngineKind) -> bool {
     const READ_ONLY: &[&str] = &[
         "SELECT",
         "WITH",
@@ -2031,7 +2083,7 @@ fn is_mutating_statement(sql: &str) -> bool {
         "PING",
         "DBSIZE",
     ];
-    let statements = crate::sql::split_sql_statements(sql);
+    let statements = split_sql_statements_for(sql, engine);
     if statements.is_empty() {
         return false;
     }
@@ -2101,7 +2153,7 @@ mod read_only_tests {
             "EXPLAIN SELECT 1",
             "GET k",
         ] {
-            assert!(!is_mutating_statement(ok), "{ok}");
+            assert!(!is_mutating_statement(ok, DbEngineKind::Postgres), "{ok}");
         }
         for bad in [
             "-- c\nDELETE FROM t",
@@ -2115,7 +2167,7 @@ mod read_only_tests {
             "HSET k f v",
             "EVAL \"return 1\" 0",
         ] {
-            assert!(is_mutating_statement(bad), "{bad}");
+            assert!(is_mutating_statement(bad, DbEngineKind::Postgres), "{bad}");
         }
     }
 
@@ -2244,6 +2296,101 @@ mod transaction_statement_tests {
         );
         // SQLite keeps one connection per data source, so `BEGIN` on its own works there.
         assert!(mgr.network_jobs("lite", "BEGIN;", false).unwrap().is_none());
+    }
+
+    fn redis_manager(read_only: bool) -> DatabaseManager {
+        let mut mgr = DatabaseManager::new();
+        let mut cfg = ConnectionConfig::network(
+            "rd",
+            "rd",
+            DbEngineKind::Redis,
+            "localhost",
+            None,
+            Some("2".into()),
+            None,
+            None,
+        );
+        cfg.read_only = read_only;
+        mgr.add_connection(cfg);
+        mgr
+    }
+
+    /// A run of a Redis console (#31, #32) is one `redis-cli` reading its commands from
+    /// standard input: they share one connection, and a line is never read as arguments of
+    /// the line above it.
+    #[test]
+    fn a_redis_run_is_one_redis_cli_reading_its_commands() {
+        let mgr = redis_manager(false);
+        for as_script in [false, true] {
+            let jobs = mgr
+                .network_jobs("rd", "# count\nMULTI\nINCR counter\n\nEXEC", as_script)
+                .unwrap()
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            let spec = &jobs[0].spec;
+            assert_eq!(spec.stdin.as_deref(), Some("MULTI\nINCR counter\nEXEC\n"));
+            assert_eq!(
+                spec.args,
+                ["--raw", "-h", "localhost", "-p", "6379", "-n", "2"]
+            );
+            assert_eq!(jobs[0].sql(), "MULTI\nINCR counter\nEXEC");
+        }
+        // Transaction commands on their own cannot affect the next run.
+        for alone in ["MULTI", "exec", "WATCH k\nMULTI", "  DISCARD  ", "UNWATCH"] {
+            let res = mgr.network_jobs("rd", alone, false);
+            assert!(
+                matches!(res, Err(DbError::LoneRedisTransactionCommand(_))),
+                "{alone}"
+            );
+        }
+        let err = mgr.network_jobs("rd", "MULTI", false).unwrap_err();
+        assert!(err.to_string().starts_with("`MULTI` was not run"), "{err}");
+        assert!(mgr
+            .network_jobs("rd", "# only a comment", true)
+            .unwrap()
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The commands of a Redis run reach the client on stdin; a client that reports a failure
+    /// on stderr only and exits 0 (`redis-cli` that cannot connect) fails the run.
+    #[cfg(unix)]
+    #[test]
+    fn cli_commands_get_their_stdin_and_report_silent_failures() {
+        let sh = |script: &str, stdin: &str| CliCommandSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env_secret_keys: BTreeMap::new(),
+            env: BTreeMap::new(),
+            stdin: Some(stdin.into()),
+        };
+        let echoed = sh("cat", "PING\nGET a\n").execute_with_secrets(|_| None);
+        assert_eq!(echoed.unwrap(), "PING\nGET a\n");
+        let refused = "echo 'Could not connect' >&2; echo 'Could not connect' >&2";
+        let err = sh(refused, "PING\nGET a\n")
+            .execute_with_secrets(|_| None)
+            .unwrap_err();
+        assert!(
+            matches!(&err, DbError::CommandFailed { stderr, .. } if stderr == "Could not connect"),
+            "{err}"
+        );
+        // Output with a warning on stderr is a result, as before.
+        let warned = sh("echo OK; echo warning >&2", "PING\n").execute_with_secrets(|_| None);
+        assert_eq!(warned.unwrap(), "OK\n");
+    }
+
+    #[test]
+    fn a_read_only_redis_connection_checks_every_line() {
+        let mgr = redis_manager(true);
+        assert!(mgr.network_jobs("rd", "GET a\nHGETALL h", true).is_ok());
+        // A `;` is part of a key, not the end of a statement.
+        assert!(mgr
+            .network_jobs("rd", "GET session;1\nKEYS user;*", true)
+            .is_ok());
+        for script in ["GET a\nDEL b", "DEL b\nGET a", "GET a\n  flushall"] {
+            let res = mgr.network_jobs("rd", script, false);
+            assert!(matches!(res, Err(DbError::EditError(_))), "{script}");
+        }
     }
 }
 
@@ -2462,6 +2609,15 @@ fn is_transaction_statement(sql: &str) -> bool {
         ("SET", "AUTOCOMMIT", _) | ("SET", "SESSION" | "LOCAL", "AUTOCOMMIT") => true,
         _ => false,
     }
+}
+
+/// Redis commands that only make sense together with the commands after them on the same
+/// connection.
+fn is_redis_transaction_command(command: &str) -> bool {
+    let first = command.split_whitespace().next().unwrap_or("");
+    ["MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH"]
+        .iter()
+        .any(|c| first.eq_ignore_ascii_case(c))
 }
 
 /// Statements whose effect lasts for the rest of the session/connection.
