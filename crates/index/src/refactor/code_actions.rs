@@ -1470,6 +1470,13 @@ pub fn plan_rename_symbol(
         // A Go type has methods in any file of its package.
         let same_module = file == rel_path
             || lang == Language::Go && file.rsplit_once('/').map_or("", |(d, _)| d) == dir;
+        // Functions with a parameter or a local variable of that name: inside them the name is
+        // that variable, also before its declaration (Python, JS `var`) and in nested functions.
+        let shadowing = if owner.is_none() && !unknown_symbol {
+            functions_shadowing(&members, Language::from_path(file))
+        } else {
+            Vec::new()
+        };
         for &(s, e) in &members.occurrences {
             let at_caret = file == rel_path && s == sym_start;
             let qualifier = member_qualifier(&text, s, lang);
@@ -1498,6 +1505,7 @@ pub fn plan_rename_symbol(
                                 && !is_member
                                 && (!imported_elsewhere || in_import(false))
                                 && !in_import(true)
+                                && !shadowing.iter().any(|f| f.contains(&s))
                         }
                     };
             if !certain
@@ -2100,6 +2108,66 @@ fn detect_local_scope(
     } else {
         None
     }
+}
+
+/// The outermost functions of `members.src` with an occurrence of `members.ident` that declare
+/// it as a parameter, a Go receiver or a local variable, themselves or in a nested function, as
+/// byte ranges from the end of their name (from the start of its line for a Go receiver of that
+/// name) to the end of their body. All of a function is one unit: a local is never renamed apart
+/// from its uses.
+fn functions_shadowing(members: &TypeMembers<'_>, lang: Language) -> Vec<Range<usize>> {
+    let (src, ident, functions) = (members.src, members.ident, &members.functions);
+    let line_start = |at: usize| src[..at].rfind('\n').map_or(0, |i| i + 1);
+    let receiver = |f: &ParsedSignature| go_receiver(f).is_some_and(|(name, _)| name == ident);
+    let unit = |f: &ParsedSignature| {
+        let start = if receiver(f) {
+            line_start(f.name_start)
+        } else {
+            f.name_end
+        };
+        start..f.body_end
+    };
+    let inside = |outer: &ParsedSignature, f: &ParsedSignature| {
+        outer.name_start <= f.name_start && f.body_end <= outer.body_end
+    };
+    let parameter = |f: &ParsedSignature| {
+        // An unnamed Go parameter list (`func(Store, int)`) holds types.
+        let unnamed =
+            lang == Language::Go && f.params.last().is_some_and(|p| p.param_type.is_empty());
+        !unnamed
+            && f.params.iter().any(|p| {
+                // `ref mut x`, `...x` and `*args` declare `x` and `args`; `x?` is optional.
+                let name = p
+                    .name
+                    .trim()
+                    .trim_start_matches("ref ")
+                    .trim_start_matches("mut ");
+                name.trim_start_matches(['.', '*', '&'])
+                    .trim_end_matches('?')
+                    == ident
+            })
+    };
+    functions
+        .iter()
+        .filter(|f| {
+            !functions
+                .iter()
+                .any(|o| !std::ptr::eq(o, *f) && inside(o, f))
+        })
+        .filter(|f| {
+            let range = unit(f);
+            members.occurrences.iter().any(|(s, _)| range.contains(s))
+        })
+        // The outer body holds the nested functions' bodies.
+        .filter(|outer| {
+            functions
+                .iter()
+                .filter(|f| inside(outer, f))
+                .any(|f| parameter(f) || receiver(f))
+                || declares_local(&src[outer.body_start..outer.body_end], ident, lang)
+        })
+        .map(unit)
+        .collect()
 }
 
 /// `true` when `body` declares `ident` as a local variable/binding.
