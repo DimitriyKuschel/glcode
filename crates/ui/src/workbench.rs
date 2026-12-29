@@ -1838,6 +1838,20 @@ impl WorkbenchState {
         }
     }
 
+    /// Asks the language servers for the inlay hints of every open file, as opening it does
+    /// when `editor.inlay_hints` is on: turning the option on shows them without an edit.
+    pub fn request_inlay_hints(&self) {
+        for tab in self.open_tabs.iter().filter(|t| !t.doc.is_large_file()) {
+            let lsp_lang = editor_lang_to_lsp_id(tab.doc.language);
+            if !lsp_lang.is_empty() {
+                let abs = self.workspace_root.join(&tab.rel_path);
+                let end_ln = tab.doc.buffer.line_count().min(400) as u32;
+                self.lsp
+                    .request_inlay_hints_async(&tab.rel_path, &abs, lsp_lang, 1, end_ln.max(1));
+            }
+        }
+    }
+
     fn sync_tab_to_lsp(&mut self, idx: usize) {
         let Some(tab) = self.open_tabs.get(idx) else {
             return;
