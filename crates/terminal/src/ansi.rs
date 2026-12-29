@@ -986,23 +986,26 @@ impl TerminalGrid {
         if !self.alt_active {
             return;
         }
+        self.alt_active = false;
         if let Some(backup) = self.alt_backup.take() {
+            // Restore the main screen at the size it was saved with and fit it to the current
+            // one like any resize: a taller panel gets a scroll region over all rows, a shorter
+            // one moves the top rows to the scrollback instead of dropping the bottom ones,
+            // and a wide character cut by a narrower edge is blanked.
+            let (cols, rows) = (self.cols, self.rows);
+            self.rows = backup.cells.len();
+            self.cols = backup.cells.first().map_or(0, Vec::len);
             self.cells = backup.cells;
             self.wrapped_rows = backup.wrapped_rows;
-            self.cursor_row = backup.cursor_row.min(self.rows - 1);
-            self.cursor_col = backup.cursor_col.min(self.cols - 1);
+            self.cursor_row = backup.cursor_row;
+            self.cursor_col = backup.cursor_col;
             self.current_style = backup.style;
-            self.scroll_top = backup.scroll_top.min(self.rows - 1);
-            self.scroll_bottom = backup.scroll_bottom.min(self.rows - 1);
-            // Adjust backed-up cells if resized while in alt screen.
-            for row in &mut self.cells {
-                row.resize(self.cols, Cell::default());
+            self.scroll_top = backup.scroll_top;
+            self.scroll_bottom = backup.scroll_bottom;
+            if (self.cols, self.rows) != (cols, rows) {
+                self.resize(cols, rows);
             }
-            self.cells
-                .resize(self.rows, vec![Cell::default(); self.cols]);
-            self.wrapped_rows.resize(self.rows, false);
         }
-        self.alt_active = false;
     }
 
     fn dispatch_csi(&mut self, raw_params: &str, final_ch: char) {
@@ -1418,9 +1421,11 @@ impl TerminalGrid {
                         r.command_line
                             .map(|l| (l, r.command_col_start.unwrap_or(0)))
                     });
+                // `start_col` is a cell column: count cells, not characters, which a wide
+                // character in the prompt would make one fewer.
                 let captured_cmd = cmd_meta.and_then(|(cmd_line_abs, start_col)| {
-                    self.absolute_line_text(cmd_line_abs).map(|text| {
-                        let cmd: String = text.chars().skip(start_col).collect();
+                    self.absolute_line_cells(cmd_line_abs).map(|cells| {
+                        let cmd = row_to_string(cells.get(start_col..).unwrap_or_default());
                         cmd.trim().to_string()
                     })
                 });
@@ -1448,12 +1453,12 @@ impl TerminalGrid {
         }
     }
 
-    fn absolute_line_text(&self, abs_line: usize) -> Option<String> {
+    fn absolute_line_cells(&self, abs_line: usize) -> Option<&[Cell]> {
         if abs_line < self.scrollback.len() {
-            self.scrollback.get(abs_line).map(|r| row_to_string(r))
+            self.scrollback.get(abs_line).map(Vec::as_slice)
         } else {
             let vis = abs_line - self.scrollback.len();
-            self.cells.get(vis).map(|r| row_to_string(r))
+            self.cells.get(vis).map(Vec::as_slice)
         }
     }
 
@@ -1667,9 +1672,9 @@ impl TerminalGrid {
             return None;
         }
         let max_col = self.cols.saturating_sub(1);
-        match sel.mode {
-            SelectionMode::Block => Some((start.col.min(max_col), end.col.min(max_col))),
-            SelectionMode::Line => Some((0, max_col)),
+        let range = match sel.mode {
+            SelectionMode::Block => (start.col.min(max_col), end.col.min(max_col)),
+            SelectionMode::Line => (0, max_col),
             SelectionMode::Char | SelectionMode::Word => {
                 let c0 = if stable_line == start.line {
                     start.col
@@ -1681,9 +1686,13 @@ impl TerminalGrid {
                 } else {
                     max_col
                 };
-                Some((c0.min(max_col), c1.min(max_col)))
+                (c0.min(max_col), c1.min(max_col))
             }
-        }
+        };
+        Some(match self.stable_row_cells(stable_line) {
+            Some(row) => widen_to_whole_chars(row, range),
+            None => range,
+        })
     }
 
     /// Extracts the plain text covered by `sel`, preserving soft-wrapped lines cleanly and
@@ -1723,9 +1732,21 @@ impl TerminalGrid {
                     (s, e)
                 }
             };
+            // A row that ends before the selection starts (scrollback from a narrower
+            // terminal) has nothing selected: clamping would copy its last character.
+            let starts_past_end = match sel.mode {
+                SelectionMode::Block => start.col > max_c,
+                SelectionMode::Char | SelectionMode::Word => {
+                    line == start.line && start.col > max_c
+                }
+                SelectionMode::Line => false,
+            };
             let mut seg = String::with_capacity(c1.saturating_sub(c0) + 1);
-            for cell in row[c0..=c1].iter().filter(|c| !c.spacer) {
-                seg.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+            if !starts_past_end {
+                let (c0, c1) = widen_to_whole_chars(row, (c0, c1));
+                for cell in row[c0..=c1].iter().filter(|c| !c.spacer) {
+                    seg.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+                }
             }
             let wrapped = sel.mode != SelectionMode::Block
                 && line < end.line
@@ -1833,6 +1854,24 @@ impl TerminalGrid {
 
 fn display_cols(s: &str) -> usize {
     s.chars().map(glcode_common::text::char_cell_width).sum()
+}
+
+/// Widens the inclusive cell range `(c0, c1)` of `row` to whole characters. A selection that
+/// starts on the right half of a wide character (its spacer) or ends on its left half takes
+/// the whole character, so the highlight and the copied text agree.
+fn widen_to_whole_chars(row: &[Cell], (c0, c1): (usize, usize)) -> (usize, usize) {
+    let c0 = if c0 > 0 && row.get(c0).is_some_and(|c| c.spacer) {
+        c0 - 1
+    } else {
+        c0
+    };
+    let c1 = if row.get(c1).is_some_and(Cell::is_wide) && row.get(c1 + 1).is_some_and(|c| c.spacer)
+    {
+        c1 + 1
+    } else {
+        c1
+    };
+    (c0, c1)
 }
 
 fn row_to_string(row: &[Cell]) -> String {
@@ -2521,5 +2560,94 @@ mod wide_char_tests {
         g.feed("日本語".as_bytes());
         assert_eq!(g.visible_text(), "日本語");
         assert_eq!(g.word_bounds_at(g.viewport_top_line(0), 3), (0, 5));
+    }
+
+    /// A selection end on one half of a wide character takes the whole character, in the
+    /// highlight and in the copied text alike (#45).
+    #[test]
+    fn selection_takes_whole_wide_characters() {
+        let mut g = TerminalGrid::new(10, 2);
+        g.feed("a日b".as_bytes());
+        let line = g.viewport_top_line(0);
+        let sel = |from: usize, to: usize, mode: SelectionMode| TerminalSelection {
+            anchor: GridPoint { line, col: from },
+            head: GridPoint { line, col: to },
+            mode,
+            alt_screen: false,
+        };
+        // From the right half of `日`, and to its left half.
+        let s = sel(2, 3, SelectionMode::Char);
+        assert_eq!(g.selection_col_range(&s, line), Some((1, 3)));
+        assert_eq!(g.extract_selection(&s), "日b");
+        let s = sel(0, 1, SelectionMode::Char);
+        assert_eq!(g.selection_col_range(&s, line), Some((0, 2)));
+        assert_eq!(g.extract_selection(&s), "a日");
+        // A block selection on the right half.
+        let s = sel(2, 2, SelectionMode::Block);
+        assert_eq!(g.selection_col_range(&s, line), Some((1, 2)));
+        assert_eq!(g.extract_selection(&s), "日");
+    }
+
+    /// The command starts at a cell column, after a prompt whose wide characters are two
+    /// cells each (#46).
+    #[test]
+    fn osc133_command_text_follows_a_wide_prompt() {
+        let mut g = TerminalGrid::new(40, 4);
+        g.feed("\x1b]133;A\x07日本> \x1b]133;B\x07ls -la\x1b]133;C\x07\r\n".as_bytes());
+        assert_eq!(g.command_history().last().unwrap().command_text, "ls -la");
+    }
+
+    /// Leaving a full-screen program fits the main screen to a size changed meanwhile, like
+    /// any resize (#47).
+    #[test]
+    fn leaving_the_alt_screen_fits_the_main_screen_to_a_resize() {
+        // Taller: output uses all rows, not the old scroll region.
+        let mut g = TerminalGrid::new(10, 3);
+        g.feed(b"\x1b[?1049h");
+        g.resize(10, 6);
+        g.feed(b"\x1b[?1049l");
+        for i in 1..=6 {
+            g.feed(format!("{i}\r\n").as_bytes());
+        }
+        assert_eq!(g.visible_text(), "2\n3\n4\n5\n6");
+
+        // Shorter: the latest rows stay, the top ones go to the scrollback.
+        let mut g = TerminalGrid::new(10, 5);
+        g.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+        g.feed(b"\x1b[?1049h");
+        g.resize(10, 3);
+        g.feed(b"\x1b[?1049l");
+        assert_eq!(g.visible_text(), "3\n4\n5");
+        assert_eq!(g.scrollback_len(), 2);
+
+        // Narrower: a wide character cut by the new edge is not left half-drawn.
+        let mut g = TerminalGrid::new(4, 2);
+        g.feed("ab日".as_bytes());
+        g.feed(b"\x1b[?1049h");
+        g.resize(3, 2);
+        g.feed(b"\x1b[?1049l");
+        let row = g.stable_row_cells(g.viewport_top_line(0)).unwrap();
+        assert_eq!(row.len(), 3);
+        assert!(!row[2].is_wide(), "{row:?}");
+    }
+
+    /// A scrollback row from a narrower terminal ends before a selection that starts to its
+    /// right: nothing of it is copied (and nothing is highlighted).
+    #[test]
+    fn selection_right_of_a_short_scrollback_row_copies_nothing_of_it() {
+        let mut g = TerminalGrid::new(4, 1);
+        g.feed("ab日\r\n".as_bytes());
+        g.resize(10, 1);
+        let line = g.viewport_top_line(0) - 1;
+        assert_eq!(g.stable_row_cells(line).map(<[Cell]>::len), Some(4));
+        for mode in [SelectionMode::Block, SelectionMode::Char] {
+            let s = TerminalSelection {
+                anchor: GridPoint { line, col: 5 },
+                head: GridPoint { line, col: 7 },
+                mode,
+                alt_screen: false,
+            };
+            assert_eq!(g.extract_selection(&s), "", "{mode:?}");
+        }
     }
 }
