@@ -251,6 +251,9 @@ settings-font = Schrift
 settings-all-fonts = Alle Schriften zeigen, nicht nur nichtproportionale
 settings-size = Größe
 settings-line-height = Zeilenhöhe
+settings-letter-spacing = Zeichenabstand
+settings-ligatures = Ligaturen
+settings-ligatures-hint = Zeichnet Zeichenpaare wie => und != als ein Zeichen in Schriften mit Ligaturen, etwa Fira Code und JetBrains Mono. Ein Zeichenabstand ungleich 0 schaltet sie aus.
 settings-scrollback = Zeilen im Verlauf
 settings-tab-size = Tabulatorbreite
 settings-insert-spaces = Mit Leerzeichen einrücken

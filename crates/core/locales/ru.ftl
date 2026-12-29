@@ -251,6 +251,9 @@ settings-font = Шрифт
 settings-all-fonts = Показывать все шрифты, а не только моноширинные
 settings-size = Размер
 settings-line-height = Межстрочный интервал
+settings-letter-spacing = Межбуквенный интервал
+settings-ligatures = Лигатуры
+settings-ligatures-hint = Рисует пары символов вроде => и != одним знаком в шрифтах с лигатурами, например Fira Code и JetBrains Mono. Межбуквенный интервал их отключает.
 settings-scrollback = Строк в истории прокрутки
 settings-tab-size = Размер табуляции
 settings-insert-spaces = Отступ пробелами

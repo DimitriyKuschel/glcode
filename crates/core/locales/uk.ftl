@@ -251,6 +251,9 @@ settings-font = Шрифт
 settings-all-fonts = Показувати всі шрифти, а не лише моноширинні
 settings-size = Розмір
 settings-line-height = Міжрядковий інтервал
+settings-letter-spacing = Міжлітерний інтервал
+settings-ligatures = Лігатури
+settings-ligatures-hint = Малює пари символів на кшталт => і != одним знаком у шрифтах із лігатурами, наприклад Fira Code і JetBrains Mono. Міжлітерний інтервал їх вимикає.
 settings-scrollback = Рядків в історії прокрутки
 settings-tab-size = Розмір табуляції
 settings-insert-spaces = Відступ пробілами
