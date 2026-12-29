@@ -106,13 +106,78 @@ pub enum GutterRun {
 /// Maximum size of the Run tool window output kept in memory.
 pub const RUN_OUTPUT_CAP_BYTES: usize = 2 * 1024 * 1024;
 
-/// Outcome of [`WorkbenchState::save_all_dirty_files`].
+/// What formatting a file did.
+#[derive(Debug, PartialEq, Eq)]
+enum FormatOutcome {
+    Changed,
+    Unchanged,
+    /// The external formatter rejected the file (a syntax error); it stays as it is.
+    Rejected(String),
+    /// No tab, a read-only tab or a large file preview.
+    Skipped,
+}
+
+/// The edits that turn `old` into `new` line by line. A formatter returns the whole text, and
+/// one edit replacing all of it would move every caret; with line edits a caret outside the
+/// changed lines keeps its place, and one on a changed line stays on it. Falls back to that one
+/// edit when lines cannot express the change (a final line break added or removed).
+///
+/// Line breaks in the edits are `\n`: the document writes inserted text with its own line
+/// break, so the file keeps its line endings whatever the formatter prints. Lines that differ
+/// only in their line break are left alone.
+fn line_edits(old: &str, new: &str) -> Vec<TextEdit> {
+    let new = new.replace("\r\n", "\n");
+    let old_starts: Vec<usize> = std::iter::once(0)
+        .chain(old.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let start_of = |line: usize| old_starts.get(line).copied().unwrap_or(old.len());
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+    let mut edits = Vec::new();
+    for hunk in glcode_vcs::compute_gutter_changes(old, &new) {
+        let old_from = hunk.old_start_line as usize - 1;
+        let new_from = hunk.start_line as usize - 1;
+        let mut text = match hunk.new_count as usize {
+            0 => String::new(),
+            n => new_lines
+                .get(new_from..new_from + n)
+                .map(|lines| lines.concat())
+                .unwrap_or_default(),
+        };
+        let start = start_of(old_from);
+        let mut end = start_of(old_from + hunk.old_count as usize);
+        // A caret inside a replaced range lands at its end: keep the last line break out of
+        // both sides, so a caret on a reformatted line stays on it.
+        let old_break = [&b"\r\n"[..], b"\n"]
+            .into_iter()
+            .find(|br| old.as_bytes()[start..end].ends_with(br))
+            .map_or(0, <[u8]>::len);
+        if old_break > 0 && text.ends_with('\n') {
+            end -= old_break;
+            text.pop();
+        }
+        edits.push(TextEdit::new(start, end, text));
+    }
+    let mut applied = old.to_string();
+    for edit in edits.iter().rev() {
+        applied.replace_range(edit.start..edit.end, &edit.new_text);
+    }
+    if applied.replace("\r\n", "\n") == new {
+        edits
+    } else {
+        vec![TextEdit::new(0, old.len(), new)]
+    }
+}
+
+/// Outcome of [`WorkbenchState::save_all_dirty_files`] and [`WorkbenchState::save_all_files`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SaveAllReport {
     /// Relative paths that were written successfully.
     pub saved: Vec<String>,
     /// `(relative path, error)` for every dirty tab that could not be written.
     pub failed: Vec<(String, String)>,
+    /// The status message for a file Save All wrote without reformatting it because its
+    /// formatter rejected it.
+    pub not_reformatted: Option<String>,
 }
 
 /// An open editor buffer tab inside the workbench.
@@ -1577,8 +1642,42 @@ impl WorkbenchState {
             .collect()
     }
 
+    /// Save: with `editor.reformat_on_save` the file is reformatted first.
     pub fn save_active_file(&mut self) -> Result<(), String> {
-        self.save_tab(self.active_tab)
+        let idx = self.active_tab;
+        let not_reformatted = self.reformat_before_save(idx);
+        self.save_tab(idx)?;
+        if let (Some(error), Some(tab)) = (not_reformatted, self.open_tabs.get(idx)) {
+            self.status_message = self.l10n.t_args(
+                "status-saved-not-reformatted",
+                &[("file", &tab.rel_path), ("error", &error)],
+            );
+        }
+        Ok(())
+    }
+
+    /// Save All: with `editor.reformat_on_save` every modified file is reformatted first.
+    /// Auto-save calls [`Self::save_all_dirty_files`] and never reformats: it runs while you type.
+    pub fn save_all_files(&mut self) -> SaveAllReport {
+        let mut not_reformatted = None;
+        for idx in 0..self.open_tabs.len() {
+            if !self.open_tabs[idx].doc.dirty {
+                continue;
+            }
+            if let Some(error) = self.reformat_before_save(idx) {
+                not_reformatted.get_or_insert((self.open_tabs[idx].rel_path.clone(), error));
+            }
+        }
+        let mut report = self.save_all_dirty_files();
+        if let Some((file, error)) = not_reformatted.filter(|_| report.failed.is_empty()) {
+            let msg = self.l10n.t_args(
+                "status-saved-not-reformatted",
+                &[("file", &file), ("error", &error)],
+            );
+            self.status_message = msg.clone();
+            report.not_reformatted = Some(msg);
+        }
+        report
     }
 
     /// Saves the tab at `idx` (no-op when out of range), then refreshes LSP, gutter, index
@@ -1663,7 +1762,11 @@ impl WorkbenchState {
                 .t_args("ui-save-failed", &[("file", file), ("error", error)]);
         }
         if saved.is_empty() {
-            return SaveAllReport { saved, failed };
+            return SaveAllReport {
+                saved,
+                failed,
+                ..Default::default()
+            };
         }
         for (abs, lsp_lang, text) in lsp_saves {
             self.lsp.notify_change(&abs, lsp_lang, &text);
@@ -1692,7 +1795,11 @@ impl WorkbenchState {
             self.git_status = repo.status().unwrap_or_default();
         }
         self.git_state_stamp = compute_git_state_stamp(self.git_repo.as_ref());
-        SaveAllReport { saved, failed }
+        SaveAllReport {
+            saved,
+            failed,
+            ..Default::default()
+        }
     }
 
     /// Relative paths of open tabs with unsaved changes.
@@ -3558,8 +3665,10 @@ impl WorkbenchState {
                 Some(self.status_message.clone())
             }
             "glcode.saveAll" => {
-                let report = self.save_all_dirty_files();
-                if report.failed.is_empty() {
+                let report = self.save_all_files();
+                if let Some(msg) = report.not_reformatted {
+                    Some(msg)
+                } else if report.failed.is_empty() {
                     Some(format!("Saved {} file(s)", report.saved.len()))
                 } else {
                     Some(self.status_message.clone())
@@ -4636,19 +4745,41 @@ impl WorkbenchState {
 
     /// JetBrains `Ctrl+Alt+L` — Reformat Code (LSP → external formatter → built-in polyglot formatter).
     pub fn format_active_file(&mut self) -> Result<bool, String> {
-        self.ensure_lsp_synced();
-        let Some(tab) = self.open_tabs.get(self.active_tab) else {
-            return Ok(false);
+        let outcome = self.format_tab(self.active_tab, true)?;
+        self.status_message = match &outcome {
+            FormatOutcome::Skipped => return Ok(false),
+            FormatOutcome::Changed => {
+                self.record_edit_location();
+                self.l10n.t("status-reformatted")
+            }
+            FormatOutcome::Unchanged => self.l10n.t("status-already-formatted"),
+            FormatOutcome::Rejected(error) => self
+                .l10n
+                .t_args("status-format-rejected", &[("error", error)]),
+        };
+        Ok(outcome == FormatOutcome::Changed)
+    }
+
+    /// Formats the tab at `idx` with its language server, else with its external formatter
+    /// (`gofmt`, `rustfmt`, `ruff format`), else, if `builtin`, with the built-in structural
+    /// formatter. A file the external formatter rejects (a syntax error) stays as it is: the
+    /// built-in one would indent everything after an unbalanced bracket one level deeper.
+    fn format_tab(&mut self, idx: usize, builtin: bool) -> Result<FormatOutcome, String> {
+        let Some(tab) = self.open_tabs.get(idx) else {
+            return Ok(FormatOutcome::Skipped);
         };
         if tab.doc.is_large_file() || tab.doc.read_only {
-            return Ok(false);
+            return Ok(FormatOutcome::Skipped);
         }
+        let stale = self.lsp_synced_versions.get(&tab.rel_path) != Some(&tab.doc.content_version());
         let rel = tab.rel_path.clone();
         let lang = tab.doc.language;
         let content = tab.doc.buffer.to_string();
         let tab_size = self.settings.editor.tab_size;
         let insert_spaces = self.settings.editor.insert_spaces;
-        let ts = now_ms();
+        if stale {
+            self.sync_tab_to_lsp(idx);
+        }
 
         // 1. Live LSP formatting
         let lsp_lang = editor_lang_to_lsp_id(lang);
@@ -4662,8 +4793,7 @@ impl WorkbenchState {
                 std::time::Duration::from_millis(450),
             ) {
                 if edits.is_empty() {
-                    self.status_message = self.l10n.t("status-already-formatted");
-                    return Ok(false);
+                    return Ok(FormatOutcome::Unchanged);
                 }
                 let mut text_edits = Vec::new();
                 for te in edits {
@@ -4674,75 +4804,82 @@ impl WorkbenchState {
                     }
                 }
                 if !text_edits.is_empty() {
-                    if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
-                        tab.doc
-                            .apply_edits("Reformat Code", text_edits, ts)
-                            .map_err(|e| e.to_string())?;
-                        tab.doc.cursors.clamp_to_buffer(&tab.doc.buffer);
-                    }
-                    if let Some(tab) = self.open_tabs.get(self.active_tab) {
-                        let (base, diff, blame) = self.vcs_annotations(&rel, &tab.doc);
-                        if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
-                            tab.vcs_base_text = base;
-                            tab.gutter_diff = diff;
-                            tab.blame = blame;
-                        }
-                    }
-                    self.sync_active_to_lsp();
-                    self.record_edit_location();
-                    self.status_message = self.l10n.t("status-reformatted");
-                    return Ok(true);
+                    self.apply_format_edits(idx, &rel, text_edits)?;
+                    return Ok(FormatOutcome::Changed);
                 }
             }
         }
 
-        // 2. External system formatter (`gofmt`, `rustfmt`, `ruff format`), or the built-in
-        // structural formatter when there is none. A file the formatter rejects (a syntax
-        // error) stays as it is: the built-in one would indent everything after an unbalanced
-        // bracket one level deeper.
+        // 2. External system formatter, or the built-in structural formatter.
         let formatted =
             match try_external_formatter(&self.workspace_root.join(&rel), lang, &content) {
                 Some(Ok(formatted)) => formatted,
-                Some(Err(error)) => {
-                    self.status_message = self
-                        .l10n
-                        .t_args("status-format-rejected", &[("error", &error)]);
-                    return Ok(false);
-                }
-                None => format_code_builtin(&content, &rel, tab_size, insert_spaces)
+                Some(Err(error)) => return Ok(FormatOutcome::Rejected(error)),
+                None if builtin => format_code_builtin(&content, &rel, tab_size, insert_spaces)
                     .unwrap_or_else(|| content.clone()),
+                None => return Ok(FormatOutcome::Unchanged),
             };
-
         if formatted == content {
-            self.status_message = self.l10n.t("status-already-formatted");
-            return Ok(false);
+            return Ok(FormatOutcome::Unchanged);
         }
-        if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
-            let old_len = tab.doc.buffer.len_bytes();
-            let old_caret = tab.doc.cursors.primary().head;
+        let edits = line_edits(&content, &formatted);
+        if edits.is_empty() {
+            // Only the line breaks differ (a CRLF file); the document keeps its own.
+            return Ok(FormatOutcome::Unchanged);
+        }
+        let replaces_all =
+            matches!(edits.as_slice(), [e] if e.start == 0 && e.end == content.len());
+        let caret = self.open_tabs[idx].doc.cursors.primary().head;
+        self.apply_format_edits(idx, &rel, edits)?;
+        if replaces_all {
+            // One edit for the whole text would put the caret at its end; keep its offset.
+            if let Some(tab) = self.open_tabs.get_mut(idx) {
+                tab.doc.cursors = CursorSet::new(caret.min(tab.doc.buffer.len_bytes()));
+                tab.doc.cursors.clamp_to_buffer(&tab.doc.buffer);
+            }
+        }
+        Ok(FormatOutcome::Changed)
+    }
+
+    /// Applies a formatter's edits to the tab at `idx` as one undo step, then refreshes its Git
+    /// gutter and the language server's copy.
+    fn apply_format_edits(
+        &mut self,
+        idx: usize,
+        rel: &str,
+        edits: Vec<TextEdit>,
+    ) -> Result<(), String> {
+        let ts = now_ms();
+        if let Some(tab) = self.open_tabs.get_mut(idx) {
             tab.doc
-                .apply_edits(
-                    "Reformat Code",
-                    vec![TextEdit::new(0, old_len, formatted)],
-                    ts,
-                )
+                .apply_edits("Reformat Code", edits, ts)
                 .map_err(|e| e.to_string())?;
-            let clamped = old_caret.min(tab.doc.buffer.len_bytes());
-            tab.doc.cursors = CursorSet::new(clamped);
             tab.doc.cursors.clamp_to_buffer(&tab.doc.buffer);
         }
-        if let Some(tab) = self.open_tabs.get(self.active_tab) {
-            let (base, diff, blame) = self.vcs_annotations(&rel, &tab.doc);
-            if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
+        if let Some(tab) = self.open_tabs.get(idx) {
+            let (base, diff, blame) = self.vcs_annotations(rel, &tab.doc);
+            if let Some(tab) = self.open_tabs.get_mut(idx) {
                 tab.vcs_base_text = base;
                 tab.gutter_diff = diff;
                 tab.blame = blame;
             }
         }
-        self.sync_active_to_lsp();
-        self.record_edit_location();
-        self.status_message = self.l10n.t("status-reformatted");
-        Ok(true)
+        self.sync_tab_to_lsp(idx);
+        Ok(())
+    }
+
+    /// Reformats the tab at `idx` before Save or Save All when `editor.reformat_on_save` is on,
+    /// with its language server or external formatter only: the built-in formatter guesses, and
+    /// saving must not change code it cannot parse. Returns the reason when the file was not
+    /// reformatted (the formatter rejected it); it is saved as it is.
+    fn reformat_before_save(&mut self, idx: usize) -> Option<String> {
+        if !self.settings.editor.reformat_on_save {
+            return None;
+        }
+        match self.format_tab(idx, false) {
+            Ok(FormatOutcome::Rejected(error)) | Err(error) => Some(error),
+            Ok(_) => None,
+        }
     }
 
     /// JetBrains `Ctrl+Alt+O` — Optimize Imports (remove unused, deduplicate, sort/group).
@@ -6178,5 +6315,60 @@ mod transfer_job_tests {
         );
         assert_eq!(wb.rel_path_of(&base.join("elsewhere.go")), None);
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod line_edit_tests {
+    use super::*;
+
+    fn apply(old: &str, edits: &[TextEdit]) -> String {
+        let mut text = old.to_string();
+        for e in edits.iter().rev() {
+            text.replace_range(e.start..e.end, &e.new_text);
+        }
+        text
+    }
+
+    #[test]
+    fn formatter_output_becomes_edits_of_the_changed_lines() {
+        let old = "fn  a() {}\nfn b() {\n    let y = 2;\n}\nfn  c() {}\n";
+        let new = "fn a() {}\nfn b() {\n    let y = 2;\n}\nfn c() {}\n";
+        let edits = line_edits(old, new);
+        assert_eq!(
+            edits,
+            vec![
+                TextEdit::new(0, 10, "fn a() {}"),
+                TextEdit::new(37, 47, "fn c() {}"),
+            ]
+        );
+        assert_eq!(apply(old, &edits), new);
+
+        // Lines inserted and removed, and a file without a final line break.
+        for (old, new) in [
+            ("a\nb\n", "a\n\nb\n"),
+            ("a\n\n\nb\n", "a\n\nb\n"),
+            ("x\ny", "x\nz"),
+            ("", "a\n"),
+        ] {
+            assert_eq!(apply(old, &line_edits(old, new)), new, "{old:?} -> {new:?}");
+        }
+        // CRLF lines that only differ in their line break are left alone; the editor writes
+        // inserted lines with the file's line break.
+        assert_eq!(
+            line_edits("a\r\nb  \r\n", "a\nb\n"),
+            vec![TextEdit::new(3, 6, "b")]
+        );
+        assert!(line_edits("a\r\nb\r\n", "a\nb\n").is_empty());
+        // A formatter printing CRLF for an LF file does not bring CRLF into it.
+        assert_eq!(
+            line_edits("a  \nb\n", "a\r\nb\r\n"),
+            vec![TextEdit::new(0, 3, "a")]
+        );
+        // A final line break added: one edit for the whole text.
+        assert_eq!(
+            line_edits("a\nb", "a\nb\n"),
+            vec![TextEdit::new(0, 3, "a\nb\n")]
+        );
     }
 }

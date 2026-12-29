@@ -251,6 +251,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Reformat on Save (`editor.reformat_on_save`): off by default; Save and Save All
+    /// reformat, auto-save does not, and the caret stays on its line.
+    #[test]
+    fn reformat_on_save_runs_on_save_and_save_all_only() {
+        use glcode_editor::EditorLanguage;
+
+        let dir = std::env::temp_dir().join(format!("glcode-format-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let messy = "fn  a() {}\nfn b() {\n    let y = 2;\n}\n";
+        let clean = "fn a() {}\nfn b() {\n    let y = 2;\n}\n";
+        if !matches!(
+            code_sense::try_external_formatter(&dir.join("lib.rs"), EditorLanguage::Rust, messy),
+            Some(Ok(_))
+        ) {
+            return; // rustfmt is not installed
+        }
+        assert!(
+            !glcode_core::settings::Settings::default()
+                .editor
+                .reformat_on_save
+        );
+        let disk = || std::fs::read_to_string(dir.join("lib.rs")).unwrap();
+        let reset = |wb: &mut WorkbenchState| {
+            std::fs::write(dir.join("lib.rs"), messy).unwrap();
+            while !wb.open_tabs.is_empty() {
+                wb.close_tab(0);
+            }
+            wb.open_file("lib.rs", Some(3)).unwrap();
+        };
+
+        let mut wb = WorkbenchState::open_workspace(&dir).unwrap();
+        reset(&mut wb);
+        wb.save_active_file().unwrap();
+        assert_eq!(disk(), messy, "off by default");
+
+        wb.settings.editor.reformat_on_save = true;
+        reset(&mut wb);
+        let line_col = |wb: &WorkbenchState| {
+            let doc = &wb.active_tab().unwrap().doc;
+            let caret = doc.cursors.primary().head;
+            let line = doc.buffer.byte_to_line(caret);
+            (line, caret - doc.buffer.line_to_byte(line))
+        };
+        let before = line_col(&wb);
+        wb.save_active_file().unwrap();
+        assert_eq!(disk(), clean);
+        // Line 1 lost a space: the caret on line 3 keeps its line and column.
+        assert_eq!(line_col(&wb), before);
+        assert!(!wb.active_tab().unwrap().doc.dirty);
+
+        // A caret on the reformatted line stays on it.
+        reset(&mut wb);
+        wb.active_tab_mut().unwrap().doc.cursors = glcode_editor::CursorSet::new(6);
+        wb.save_active_file().unwrap();
+        assert_eq!(disk(), clean);
+        assert_eq!(line_col(&wb).0, 0);
+
+        // Auto-save saves as it is; Save All reformats.
+        reset(&mut wb);
+        wb.type_text(" ").unwrap();
+        assert!(wb.save_all_dirty_files().failed.is_empty());
+        assert!(disk().starts_with("fn  a"), "{}", disk());
+        wb.type_text(" ").unwrap();
+        assert!(wb.save_all_files().failed.is_empty());
+        assert!(disk().starts_with("fn a() {}\n"), "{}", disk());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reformat_keeps_files_the_external_formatter_accepts() {
         use glcode_editor::EditorLanguage;
