@@ -5,6 +5,7 @@ panel-project = Проєкт
 panel-structure = Структура
 panel-endpoints = Ендпоїнти
 panel-git = Git
+panel-commit = Коміт
 panel-terminal = Термінал
 panel-problems = Проблеми
 panel-tests = Тести

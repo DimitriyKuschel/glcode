@@ -322,6 +322,7 @@ pub(crate) enum BottomTool {
     Problems,
     Usages,
     Git,
+    Commit,
     Database,
     Docker,
     Agents,
@@ -364,7 +365,12 @@ impl BottomTool {
     fn refreshable(self) -> bool {
         matches!(
             self,
-            Self::Git | Self::Docker | Self::Agents | Self::Integrations | Self::Services
+            Self::Git
+                | Self::Commit
+                | Self::Docker
+                | Self::Agents
+                | Self::Integrations
+                | Self::Services
         )
     }
 
@@ -372,12 +378,13 @@ impl BottomTool {
         Self::ALL.into_iter().find(|tool| tool.id() == id)
     }
 
-    const ALL: [BottomTool; 10] = [
+    const ALL: [BottomTool; 11] = [
         Self::Terminal,
         Self::Run,
         Self::Problems,
         Self::Usages,
         Self::Git,
+        Self::Commit,
         Self::Database,
         Self::Docker,
         Self::Agents,
@@ -392,6 +399,7 @@ impl BottomTool {
             Self::Problems => "problems",
             Self::Usages => "usages",
             Self::Git => "git",
+            Self::Commit => "commit",
             Self::Database => "database",
             Self::Docker => "docker",
             Self::Agents => "agents",
@@ -406,6 +414,7 @@ impl BottomTool {
             Self::Problems => IconId::AlertTriangle,
             Self::Usages => IconId::ListTree,
             Self::Git => IconId::GitBranch,
+            Self::Commit => IconId::GitCommit,
             Self::Database => IconId::Database,
             Self::Docker => IconId::Container,
             Self::Agents => IconId::Sparkles,
@@ -420,6 +429,7 @@ impl BottomTool {
             Self::Problems => "panel-problems",
             Self::Usages => "panel-usages",
             Self::Git => "panel-git",
+            Self::Commit => "panel-commit",
             Self::Database => "panel-database",
             Self::Docker => "panel-docker",
             Self::Agents => "panel-agents",
@@ -434,6 +444,7 @@ impl BottomTool {
             Self::Problems => "glcode.toggleProblems",
             Self::Usages => "glcode.findUsages",
             Self::Git => "glcode.toggleGit",
+            Self::Commit => "glcode.gitCommit",
             Self::Database => "glcode.toggleDatabase",
             Self::Docker => "glcode.toggleDocker",
             Self::Agents => "glcode.toggleAgents",
@@ -1502,6 +1513,7 @@ fn run_ide_window(
     bottom_stack.add_named(&panels.problems_page, BottomTool::Problems.id());
     bottom_stack.add_named(&panels.usages_page, BottomTool::Usages.id());
     bottom_stack.add_named(&panels.git_panel.root, BottomTool::Git.id());
+    bottom_stack.add_named(&panels.git_panel.commit_page, BottomTool::Commit.id());
     bottom_stack.add_named(&panels.db_panel.root, BottomTool::Database.id());
     bottom_stack.add_named(&panels.docker_panel.root, BottomTool::Docker.id());
     bottom_stack.add_named(&panels.agents_panel.root, BottomTool::Agents.id());
@@ -2323,7 +2335,7 @@ impl App {
     fn refresh_git_badge(&self) {
         let n = self.state.borrow().git_status.len();
         for (tool, _, _, count) in &self.chrome.bottom_tabs {
-            if *tool == BottomTool::Git {
+            if matches!(tool, BottomTool::Git | BottomTool::Commit) {
                 count.set_text(&n.to_string());
                 count.set_visible(n > 0);
             }
@@ -4370,10 +4382,7 @@ impl App {
             "glcode.toggleProblems" => self.toggle_bottom(BottomTool::Problems),
             "glcode.toggleRun" => self.toggle_bottom(BottomTool::Run),
             "glcode.toggleGit" => self.toggle_bottom(BottomTool::Git),
-            "glcode.gitCommit" => {
-                self.show_bottom(BottomTool::Git, false);
-                self.panels.git_panel.show_commit_tab(self);
-            }
+            "glcode.gitCommit" => self.panels.git_panel.show_commit_tab(self),
             "glcode.gitPush" => git_dialogs::show_push_dialog(self),
             "glcode.gitPull" => git_dialogs::show_pull_dialog(self),
             "glcode.gitFetch" => git_dialogs::action_fetch(self),
@@ -5071,6 +5080,15 @@ impl App {
             }
         }
         c.right_stripe.set_visible(!right.is_empty());
+        // In the narrow right panel the Commit window puts its diff under the changes.
+        self.panels
+            .git_panel
+            .commit_page
+            .set_orientation(if right.contains(&BottomTool::Commit) {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            });
         if self.right_tool.get().is_some_and(|t| !right.contains(&t)) {
             self.right_tool.set(None);
             c.right_panel.hide();
@@ -5192,6 +5210,13 @@ impl App {
             BottomTool::Git => {
                 self.sync_external_changes_now();
                 self.panels.git_panel.refresh_if_dirty(self);
+            }
+            BottomTool::Commit => {
+                // A sync that found changes has refreshed the visible page already.
+                let refreshed = self.sync_external_changes_now();
+                if !refreshed {
+                    self.panels.git_panel.refresh_commit_tab(self);
+                }
             }
             BottomTool::Docker => {
                 self.panels.docker_panel.ensure_loaded(self);

@@ -395,6 +395,7 @@ pub(crate) fn show_recent_files(app: &Rc<App>) {
         ("bottom:problems", "Problems (Alt+6)"),
         ("bottom:services", "Services (Alt+8)"),
         ("bottom:git", "Git (Alt+9)"),
+        ("bottom:commit", "Commit (Ctrl+K)"),
         ("bottom:usages", "Find Usages"),
         ("bottom:database", "Database"),
     ];
@@ -582,6 +583,7 @@ pub(crate) fn show_recent_files(app: &Rc<App>) {
                     "bottom:problems" => app.show_bottom(BottomTool::Problems, false),
                     "bottom:services" => app.show_bottom(BottomTool::Services, false),
                     "bottom:git" => app.show_bottom(BottomTool::Git, false),
+                    "bottom:commit" => app.panels.git_panel.show_commit_tab(app),
                     "bottom:usages" => app.show_bottom(BottomTool::Usages, false),
                     "bottom:database" => app.show_bottom(BottomTool::Database, false),
                     _ => {}

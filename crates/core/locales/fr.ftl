@@ -5,6 +5,7 @@ panel-project = Projet
 panel-structure = Structure
 panel-endpoints = Points d'accès
 panel-git = Git
+panel-commit = Commit
 panel-terminal = Terminal
 panel-problems = Problèmes
 panel-tests = Tests

@@ -1366,6 +1366,9 @@ pub(crate) fn refresh_git(app: &Rc<App>) {
         app.panels.git_panel.refresh(app);
     } else {
         app.panels.git_panel.mark_dirty();
+        if app.is_tool_visible(super::BottomTool::Commit) {
+            app.panels.git_panel.refresh_commit_tab(app);
+        }
     }
 }
 
