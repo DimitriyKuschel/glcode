@@ -61,6 +61,12 @@ pub struct EditorSettings {
     pub indent_guides: bool,
     /// Column after which the editor draws a vertical line; 0 draws none.
     pub right_margin: usize,
+    /// Spaces and tabs drawn as dots and arrows: `none`, `trailing` (after a line's last other
+    /// character) or `all`.
+    pub show_whitespace: String,
+    /// `bar`, `block` or `underline`.
+    pub caret_shape: String,
+    pub caret_blink: bool,
     pub inlay_hints: bool,
     pub inline_blame: bool,
     /// Reformat a file when you save it with Save or Save All (auto-save does not). It replaces
@@ -165,6 +171,9 @@ impl Default for EditorSettings {
             sticky_scroll: true,
             indent_guides: true,
             right_margin: 0,
+            show_whitespace: "none".into(),
+            caret_shape: "bar".into(),
+            caret_blink: true,
             inlay_hints: true,
             inline_blame: true,
             reformat_on_save: false,
@@ -477,6 +486,31 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             description: "Column after which a vertical line is drawn; 0 draws none".into(),
             value_type: "integer".into(),
             default_value: "0".into(),
+        },
+        SettingDescriptor {
+            key: "editor.show_whitespace".into(),
+            category: "Editor".into(),
+            title: "Show Whitespace".into(),
+            description: "Draw spaces and tabs as dots and arrows: at line ends or everywhere"
+                .into(),
+            value_type: "enum(none,trailing,all)".into(),
+            default_value: "none".into(),
+        },
+        SettingDescriptor {
+            key: "editor.caret_shape".into(),
+            category: "Editor".into(),
+            title: "Caret Shape".into(),
+            description: "A bar between characters, a block over one, or a line under one".into(),
+            value_type: "enum(bar,block,underline)".into(),
+            default_value: "bar".into(),
+        },
+        SettingDescriptor {
+            key: "editor.caret_blink".into(),
+            category: "Editor".into(),
+            title: "Blinking Caret".into(),
+            description: "Make the caret blink while the editor has the focus".into(),
+            value_type: "boolean".into(),
+            default_value: "true".into(),
         },
         SettingDescriptor {
             key: "editor.sticky_scroll".into(),

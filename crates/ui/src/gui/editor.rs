@@ -97,6 +97,70 @@ pub(crate) fn set_tab_stops(layout: &pango::Layout, char_w: f64, tab_size: usize
     layout.set_tabs(Some(&tabs));
 }
 
+/// Draws a dot for each space and an arrow for each tab of `text` from byte `from` on, over the
+/// line `layout` draws at `x0`; `mid_y` is the middle of the line.
+fn draw_whitespace(
+    cr: &cairo::Context,
+    layout: &pango::Layout,
+    text: &str,
+    from: usize,
+    x0: f64,
+    mid_y: f64,
+    color: Rgb,
+) {
+    if !text[from..].contains([' ', '\t']) {
+        return;
+    }
+    // One pass over the line's characters: `index_to_pos` per character costs much more.
+    let mut spaces = Vec::new();
+    let mut tabs = Vec::new();
+    let mut iter = layout.iter();
+    loop {
+        let i = iter.index() as usize;
+        if i >= from {
+            let marks = match text.as_bytes().get(i) {
+                Some(b' ') => Some(&mut spaces),
+                Some(b'\t') => Some(&mut tabs),
+                _ => None,
+            };
+            if let Some(marks) = marks {
+                let extents = iter.char_extents();
+                let scale = pango::SCALE as f64;
+                let x1 = x0 + extents.x() as f64 / scale;
+                marks.push((x1, x1 + extents.width() as f64 / scale));
+            }
+        }
+        if !iter.next_char() {
+            break;
+        }
+    }
+    color.set_alpha(cr, 0.6);
+    for (x1, x2) in spaces {
+        // A pixel-aligned square: a circle this small looks the same and fills slower.
+        let side = ((x2 - x1) * 0.2).round().max(2.0);
+        let x = ((x1 + x2 - side) / 2.0).round();
+        cr.rectangle(x, (mid_y - side / 2.0).round(), side, side);
+    }
+    let _ = cr.fill();
+    let y = mid_y.floor() + 0.5;
+    for (x1, x2) in tabs {
+        // A tab that advances one column is a single cell wide: less padding, a smaller head.
+        let pad = if x2 - x1 >= 8.0 { 2.0 } else { 1.0 };
+        let (start, end) = (x1.round() + pad, x2.round() - pad);
+        if end - start < 2.0 {
+            continue;
+        }
+        let head = ((end - start) / 2.0).min(3.0);
+        cr.move_to(start, y);
+        cr.line_to(end, y);
+        cr.move_to(end - head, y - head);
+        cr.line_to(end, y);
+        cr.line_to(end - head, y + head);
+    }
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Geo {
     num_left: f64,
@@ -750,6 +814,10 @@ impl EditorView {
             }
         };
 
+        let show_whitespace = wb.settings.editor.show_whitespace.as_str();
+        let caret_shape = wb.settings.editor.caret_shape.as_str();
+        let caret_visible = self.caret_on.get() || !wb.settings.editor.caret_blink || !has_focus;
+
         let mut prev_indent_cols = 0usize;
         for (row, &line0) in visible_slice.iter().enumerate() {
             let y = row as f64 * m.line_h;
@@ -906,6 +974,14 @@ impl EditorView {
 
             draw_margin(y, m.line_h);
             gtk::render_layout(&sc, cr, base_x, y + m.text_dy, &layout);
+            let whitespace_from = match show_whitespace {
+                "all" => Some(0),
+                "trailing" => Some(text.trim_end_matches([' ', '\t']).len()),
+                _ => None,
+            };
+            if let Some(from) = whitespace_from {
+                draw_whitespace(cr, &layout, &text, from, base_x, y + m.line_h / 2.0, muted);
+            }
 
             // Ctrl+Hover link underline
             if let Some((ls, le)) = ctrl_link {
@@ -1015,19 +1091,69 @@ impl EditorView {
             }
 
             // Carets
-            if self.caret_on.get() || !has_focus {
+            if caret_visible {
                 for sel in &selections {
                     if sel.head < line_start || sel.head > line_end {
                         continue;
                     }
-                    let x = base_x + Self::x_of(&layout, sel.head - line_start);
+                    let col = sel.head - line_start;
+                    // The character after the caret, its whole grapheme cluster (a combining
+                    // mark, an emoji sequence); its width is negative in right-to-left text.
+                    let pos = layout.index_to_pos(col as i32);
+                    let scale = pango::SCALE as f64;
+                    let x = (base_x + pos.x() as f64 / scale).floor();
                     if has_focus {
                         accent.set(cr);
                     } else {
                         muted.set_alpha(cr, 0.5);
                     }
-                    cr.rectangle(x.floor(), y + 2.0, 2.0, m.line_h - 4.0);
-                    let _ = cr.fill();
+                    // A block or an underline covers that character, or a cell at the end of
+                    // the line.
+                    let cell = || {
+                        if pos.width() == 0 {
+                            return (x, m.char_w.round());
+                        }
+                        let (a, b) = (pos.x(), pos.x() + pos.width());
+                        let left = (base_x + a.min(b) as f64 / scale).floor();
+                        let right = (base_x + a.max(b) as f64 / scale).floor();
+                        (left, (right - left).max(2.0))
+                    };
+                    match caret_shape {
+                        "block" if has_focus => {
+                            let (x, w) = cell();
+                            cr.rectangle(x, y, w, m.line_h);
+                            let _ = cr.fill();
+                            // The character under the block, in the background colour.
+                            let inverse = layout.copy();
+                            let attrs = layout
+                                .attributes()
+                                .and_then(|a| a.copy())
+                                .unwrap_or_default();
+                            let (r, g, b) = editor_bg.to_pango();
+                            attrs.change(pango::AttrColor::new_foreground(r, g, b));
+                            inverse.set_attributes(Some(&attrs));
+                            let _ = cr.save();
+                            cr.rectangle(x, y, w, m.line_h);
+                            cr.clip();
+                            gtk::render_layout(&sc, cr, base_x, y + m.text_dy, &inverse);
+                            let _ = cr.restore();
+                        }
+                        "block" => {
+                            let (x, w) = cell();
+                            cr.set_line_width(1.0);
+                            cr.rectangle(x + 0.5, y + 0.5, w - 1.0, m.line_h - 1.0);
+                            let _ = cr.stroke();
+                        }
+                        "underline" => {
+                            let (x, w) = cell();
+                            cr.rectangle(x, y + m.line_h - 3.0, w, 2.0);
+                            let _ = cr.fill();
+                        }
+                        _ => {
+                            cr.rectangle(x, y + 2.0, 2.0, m.line_h - 4.0);
+                            let _ = cr.fill();
+                        }
+                    }
                 }
             }
         }
@@ -3178,12 +3304,16 @@ pub(crate) fn connect(app: &Rc<App>) {
         });
     }
 
-    // Caret blink (only while primary or split editor is focused).
+    // Caret blink (only while primary or split editor is focused, with `editor.caret_blink`).
     {
         let app = Rc::clone(app);
         glib::timeout_add_local(Duration::from_millis(560), move || {
             let ed = &app.editor;
-            if ed.canvas.has_focus() || ed.split_canvas.has_focus() {
+            let blink = app
+                .state
+                .try_borrow()
+                .is_ok_and(|wb| wb.settings.editor.caret_blink);
+            if blink && (ed.canvas.has_focus() || ed.split_canvas.has_focus()) {
                 ed.caret_on.set(!ed.caret_on.get());
                 if ed.canvas.has_focus() {
                     ed.canvas.queue_draw();

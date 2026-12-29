@@ -173,6 +173,72 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         &app.t("settings-right-margin"),
         &right_margin,
     );
+    let show_whitespace = choice(
+        &[
+            ("none", app.t("settings-whitespace-none")),
+            ("trailing", app.t("settings-whitespace-trailing")),
+            ("all", app.t("settings-whitespace-all")),
+        ],
+        &s.editor.show_whitespace,
+    );
+    form.row(
+        "editor.show_whitespace",
+        &app.t("settings-show-whitespace"),
+        &show_whitespace,
+    );
+    let caret_shape = choice(
+        &[
+            ("bar", app.t("settings-caret-bar")),
+            ("block", app.t("settings-caret-block")),
+            ("underline", app.t("settings-caret-underline")),
+        ],
+        &s.editor.caret_shape,
+    );
+    form.row(
+        "editor.caret_shape",
+        &app.t("settings-caret-shape"),
+        &caret_shape,
+    );
+    let display_checks = [
+        (
+            "editor.caret_blink",
+            app.t("settings-caret-blink"),
+            None,
+            s.editor.caret_blink,
+        ),
+        (
+            "editor.indent_guides",
+            app.t("settings-indent-guides"),
+            None,
+            s.editor.indent_guides,
+        ),
+        (
+            "editor.sticky_scroll",
+            app.t("settings-sticky-scroll"),
+            Some(app.t("settings-sticky-scroll-hint")),
+            s.editor.sticky_scroll,
+        ),
+        (
+            "editor.inlay_hints",
+            app.t("settings-inlay-hints"),
+            Some(app.t("settings-inlay-hints-hint")),
+            s.editor.inlay_hints,
+        ),
+        (
+            "editor.minimap",
+            app.t("ui-minimap"),
+            Some(app.t("ui-minimap-hint")),
+            s.editor.minimap,
+        ),
+    ]
+    .map(|(key, label, hint, active)| {
+        let check = gtk::CheckButton::with_label(&label);
+        check.set_active(active);
+        check.set_tooltip_text(hint.as_deref());
+        form.row(key, "", &check);
+        check
+    });
+    let [caret_blink, indent_guides, sticky_scroll, inlay_hints, minimap] = display_checks;
 
     // On save
     form.section(&app.t("settings-on-save"));
@@ -199,7 +265,13 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     // Tab into a row out of view scrolls it in.
     form.grid.set_focus_vadjustment(&rows.vadjustment());
     content.pack_start(&rows, true, true, 0);
-    for combo in [&ui_family, &editor_family, &terminal_family] {
+    for combo in [
+        &ui_family,
+        &editor_family,
+        &terminal_family,
+        &show_whitespace,
+        &caret_shape,
+    ] {
         wheel_scrolls_rows(combo);
     }
     for spin in [
@@ -305,6 +377,43 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     }
     {
         let ed = writer.clone();
+        show_whitespace.connect_changed(move |combo| {
+            if let Some(id) = combo.active_id() {
+                ed.change(|s| &mut s.editor.show_whitespace, id.to_string());
+            }
+        });
+    }
+    {
+        let ed = writer.clone();
+        caret_shape.connect_changed(move |combo| {
+            if let Some(id) = combo.active_id() {
+                ed.change(|s| &mut s.editor.caret_shape, id.to_string());
+            }
+        });
+    }
+    save_on_toggle(&caret_blink, &writer, |s| &mut s.editor.caret_blink);
+    save_on_toggle(&indent_guides, &writer, |s| &mut s.editor.indent_guides);
+    save_on_toggle(&sticky_scroll, &writer, |s| &mut s.editor.sticky_scroll);
+    {
+        let (ed, app) = (writer.clone(), Rc::clone(app));
+        inlay_hints.connect_toggled(move |chk| {
+            ed.change(|s| &mut s.editor.inlay_hints, chk.is_active());
+            if chk.is_active() {
+                // Files opened while the option was off have none yet.
+                app.state.borrow().request_inlay_hints();
+            }
+        });
+    }
+    {
+        let (ed, app) = (writer.clone(), Rc::clone(app));
+        minimap.connect_toggled(move |chk| {
+            ed.change(|s| &mut s.editor.minimap, chk.is_active());
+            // The gear menu and the header button show it too.
+            app.sync_minimap_ui(chk.is_active());
+        });
+    }
+    {
+        let ed = writer.clone();
         reformat_on_save.connect_toggled(move |chk| {
             ed.change(|s| &mut s.editor.reformat_on_save, chk.is_active())
         });
@@ -372,10 +481,25 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             (&reformat_on_save, e.reformat_on_save),
             (&trim_whitespace, e.trim_trailing_whitespace),
             (&final_newline, e.insert_final_newline),
+            (&caret_blink, e.caret_blink),
+            (&indent_guides, e.indent_guides),
+            (&sticky_scroll, e.sticky_scroll),
+            (&inlay_hints, e.inlay_hints),
+            (&minimap, e.minimap),
         ] {
             if check.is_sensitive() {
                 check.set_active(value);
             }
+        }
+        // A value the list does not know shows the default already, so selecting it changes
+        // nothing: write the default too.
+        if show_whitespace.is_sensitive() {
+            show_whitespace.set_active_id(Some(&e.show_whitespace));
+            writer.change(|s| &mut s.editor.show_whitespace, e.show_whitespace.clone());
+        }
+        if caret_shape.is_sensitive() {
+            caret_shape.set_active_id(Some(&e.caret_shape));
+            writer.change(|s| &mut s.editor.caret_shape, e.caret_shape.clone());
         }
     });
 
@@ -555,6 +679,30 @@ fn on_font_change(combo: &gtk::ComboBoxText, apply: impl Fn(String) + 'static) {
             apply(family);
         }
     });
+}
+
+/// Saves the option `field` points to whenever `check` is toggled.
+fn save_on_toggle(
+    check: &gtk::CheckButton,
+    writer: &Writer,
+    field: fn(&mut Settings) -> &mut bool,
+) {
+    let ed = writer.clone();
+    check.connect_toggled(move |chk| ed.change(field, chk.is_active()));
+}
+
+/// A list of choices shown by their labels and saved by their ids, such as `trailing`. A value
+/// it does not know shows the first choice, the default that the editor falls back to.
+fn choice(options: &[(&str, String)], current: &str) -> gtk::ComboBoxText {
+    let combo = gtk::ComboBoxText::new();
+    for (id, label) in options {
+        combo.append(Some(id), label);
+    }
+    if !combo.set_active_id(Some(current)) {
+        combo.set_active(Some(0));
+    }
+    combo.set_halign(gtk::Align::Start);
+    combo
 }
 
 /// `value` as the decimal that `settings.toml` holds: `1.45`, not `1.4500000476837158`. A spin
