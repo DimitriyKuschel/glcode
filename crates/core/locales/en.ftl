@@ -441,6 +441,7 @@ status-no-quick-doc = No documentation found for symbol
 status-no-refactorings = No refactorings available at caret
 status-refactor-no-changes = Refactoring produced no changes
 status-reformatted = Code reformatted
+status-format-rejected = Not reformatted, the formatter reported: { $error }
 tab-close-all = Close All Tabs
 tab-close-others = Close Other Tabs
 tab-close-unpinned = Close Unpinned Tabs

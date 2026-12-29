@@ -188,6 +188,69 @@ mod tests {
         wb.unfold_all();
     }
 
+    /// A file the external formatter rejects stays as it is (#49), and `rustfmt` formats with
+    /// the crate's edition (#50): a let chain needs 2024, where 2021 rejects it.
+    #[test]
+    fn reformat_leaves_rejected_files_alone_and_uses_the_crate_edition() {
+        use glcode_editor::EditorLanguage;
+
+        let dir =
+            std::env::temp_dir().join(format!("glcode-reformat-reject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let broken = "package main\n\nfunc f() {\n\tif true {\n\treturn\n}\n";
+        let chain = "fn f(a: Option<i32>) {\n    if let Some(x) = a\n        && x > 0\n    {}\n}\n";
+        std::fs::write(dir.join("main.go"), broken).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), chain).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let installed = |file: &str, lang: EditorLanguage, sample: &str| {
+            let res = code_sense::try_external_formatter(&dir.join(file), lang, sample);
+            matches!(res, Some(Ok(_)))
+        };
+        let mut wb = WorkbenchState::open_workspace(&dir).unwrap();
+        if installed("main.go", EditorLanguage::Go, "package main\n") {
+            wb.open_file("main.go", Some(1)).unwrap();
+            assert!(!wb.format_active_file().unwrap());
+            assert_eq!(wb.active_tab().unwrap().doc.buffer.to_string(), broken);
+            assert!(
+                wb.status_message.starts_with("Not reformatted"),
+                "{}",
+                wb.status_message
+            );
+        }
+        // Asked of rustfmt itself, so a regression in the edition GLCode passes cannot
+        // skip the check.
+        let rustfmt_2024 = glcode_lsp::resolve_server_binary("rustfmt").is_some_and(|exe| {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let Ok(mut child) = Command::new(exe)
+                .args(["--edition", "2024"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(chain.as_bytes());
+            }
+            child.wait().is_ok_and(|status| status.success())
+        });
+        if rustfmt_2024 {
+            wb.open_file("src/lib.rs", Some(1)).unwrap();
+            assert!(!wb.format_active_file().unwrap());
+            // Formatted as it is, not rejected (both leave the file unchanged).
+            assert_eq!(wb.status_message, "File is already formatted");
+            assert_eq!(wb.active_tab().unwrap().doc.buffer.to_string(), chain);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reformat_keeps_files_the_external_formatter_accepts() {
         use glcode_editor::EditorLanguage;
@@ -207,7 +270,10 @@ mod tests {
             ("a.py", EditorLanguage::Python, python, "x=1\n"),
         ] {
             // Skip languages whose formatter is not installed.
-            if code_sense::try_external_formatter(&dir, lang, messy).is_none() {
+            if !matches!(
+                code_sense::try_external_formatter(&dir.join(name), lang, messy),
+                Some(Ok(_))
+            ) {
                 continue;
             }
             std::fs::write(dir.join(name), clean).unwrap();

@@ -441,6 +441,7 @@ status-no-quick-doc = Aucune documentation trouvée pour ce symbole
 status-no-refactorings = Aucune refactorisation disponible au curseur
 status-refactor-no-changes = La refactorisation n'a produit aucun changement
 status-reformatted = Code reformaté
+status-format-rejected = Non reformaté, le formateur signale : { $error }
 tab-close-all = Fermer tous les onglets
 tab-close-others = Fermer les autres onglets
 tab-close-unpinned = Fermer les onglets non épinglés

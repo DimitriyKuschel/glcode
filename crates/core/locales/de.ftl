@@ -441,6 +441,7 @@ status-no-quick-doc = Keine Dokumentation für Symbol gefunden
 status-no-refactorings = Keine Refactorings an der Cursorposition verfügbar
 status-refactor-no-changes = Refactoring hat keine Änderungen erzeugt
 status-reformatted = Code neu formatiert
+status-format-rejected = Nicht formatiert, der Formatierer meldet: { $error }
 tab-close-all = Alle Tabs schließen
 tab-close-others = Andere Tabs schließen
 tab-close-unpinned = Nicht angeheftete Tabs schließen
