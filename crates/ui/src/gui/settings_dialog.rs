@@ -279,6 +279,12 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     );
     let display_checks = [
         (
+            "editor.word_wrap",
+            app.t("settings-soft-wrap"),
+            Some(app.t("settings-soft-wrap-hint")),
+            s.editor.word_wrap,
+        ),
+        (
             "editor.caret_blink",
             app.t("settings-caret-blink"),
             None,
@@ -316,7 +322,8 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         form.row(key, "", &check);
         check
     });
-    let [caret_blink, indent_guides, sticky_scroll, inlay_hints, minimap] = display_checks;
+    let [soft_wrap, caret_blink, indent_guides, sticky_scroll, inlay_hints, minimap] =
+        display_checks;
 
     // On save
     form.section(&app.t("settings-on-save"));
@@ -601,6 +608,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             }
         });
     }
+    save_on_toggle(&soft_wrap, &writer, |s| &mut s.editor.word_wrap);
     save_on_toggle(&caret_blink, &writer, |s| &mut s.editor.caret_blink);
     save_on_toggle(&indent_guides, &writer, |s| &mut s.editor.indent_guides);
     save_on_toggle(&sticky_scroll, &writer, |s| &mut s.editor.sticky_scroll);
@@ -701,6 +709,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             (&trim_whitespace, e.trim_trailing_whitespace),
             (&final_newline, e.insert_final_newline),
             (&ligatures, e.font_ligatures),
+            (&soft_wrap, e.word_wrap),
             (&caret_blink, e.caret_blink),
             (&indent_guides, e.indent_guides),
             (&sticky_scroll, e.sticky_scroll),

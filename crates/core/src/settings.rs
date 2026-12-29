@@ -86,6 +86,7 @@ pub struct EditorSettings {
     /// End a non-empty file with a line break on Save and Save All.
     pub insert_final_newline: bool,
     pub auto_save_ms: u64,
+    /// Soft wrap: long lines break into rows at the width of the editor pane.
     pub word_wrap: bool,
 }
 
@@ -545,6 +546,14 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             description: "A bar between characters, a block over one, or a line under one".into(),
             value_type: "enum(bar,block,underline)".into(),
             default_value: "bar".into(),
+        },
+        SettingDescriptor {
+            key: "editor.word_wrap".into(),
+            category: "Editor".into(),
+            title: "Soft Wrap".into(),
+            description: "Break long lines into rows at the width of the editor pane".into(),
+            value_type: "boolean".into(),
+            default_value: "false".into(),
         },
         SettingDescriptor {
             key: "editor.caret_blink".into(),
