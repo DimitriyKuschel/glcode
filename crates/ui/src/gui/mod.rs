@@ -269,6 +269,10 @@ pub(crate) enum LeftTool {
 }
 
 impl LeftTool {
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.id() == id)
+    }
+
     const ALL: [LeftTool; 5] = [
         Self::Project,
         Self::Bookmarks,
@@ -334,9 +338,43 @@ pub(crate) enum BottomTool {
 const RIGHT_PANEL_WIDTH: i32 = 400;
 /// Drag-and-drop target of a tool window's stripe button; private, so no text widget takes it.
 const TOOL_WINDOW_DND: &str = "application/x-glcode-tool-window";
+/// The same for the left group's buttons, which only change their order.
+const LEFT_TOOL_WINDOW_DND: &str = "application/x-glcode-left-tool-window";
 
 thread_local! {
     static ACTIVE_TOOL_MENU: RefCell<Option<gtk::Menu>> = const { RefCell::new(None) };
+}
+
+/// The left group's tools in stripe order: those `ids` names first, then the rest in their
+/// default order; unknown and repeated ids are dropped.
+fn left_tool_order(ids: &[String]) -> Vec<LeftTool> {
+    let mut order = Vec::new();
+    for tool in ids.iter().filter_map(|id| LeftTool::from_id(id)) {
+        if !order.contains(&tool) {
+            order.push(tool);
+        }
+    }
+    let rest: Vec<LeftTool> = LeftTool::ALL
+        .into_iter()
+        .filter(|tool| !order.contains(tool))
+        .collect();
+    order.extend(rest);
+    order
+}
+
+/// Where a drop at `y` (in `stripe`'s coordinates) goes among the stripe's buttons: before the
+/// first one whose middle is below it.
+fn stripe_drop_index(stripe: &gtk::Box, y: i32) -> usize {
+    let top = stripe.allocation().y();
+    stripe
+        .children()
+        .iter()
+        .filter(|child| child.is_visible())
+        .take_while(|child| {
+            let a = child.allocation();
+            a.y() - top + a.height() / 2 < y
+        })
+        .count()
 }
 
 /// The bottom group's tools in stripe order, split into the bottom and the right panel by
@@ -536,6 +574,7 @@ pub(crate) struct Chrome {
     banner_close: gtk::Button,
 
     stripe_left: Vec<(LeftTool, gtk::Button)>,
+    stripe_top_box: gtk::Box,
     stripe_bottom: Vec<(BottomTool, gtk::Button)>,
     stripe_bottom_box: gtk::Box,
     right_stripe: gtk::Box,
@@ -1320,12 +1359,15 @@ fn run_ide_window(
     stripe_inner.set_margin_top(6);
     stripe_inner.set_margin_bottom(6);
     stripe.pack_start(&stripe_inner, true, true, 0);
+    // The left group's buttons, in the order the user gives them (`App::apply_left_order`).
+    let stripe_top_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let mut stripe_left = Vec::new();
     for tool in LeftTool::ALL {
         let btn = icon_button(tool.icon(), 18, Tint::Muted, &mut reg);
-        stripe_inner.pack_start(&btn, false, false, 0);
+        stripe_top_box.pack_start(&btn, false, false, 0);
         stripe_left.push((tool, btn));
     }
+    stripe_inner.pack_start(&stripe_top_box, false, false, 0);
     // The bottom group's buttons; a tool docked in the right panel has its button in the right
     // stripe instead (`App::apply_tool_layout`).
     let stripe_bottom_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -1771,6 +1813,7 @@ fn run_ide_window(
         banner_trust,
         banner_close,
         stripe_left,
+        stripe_top_box,
         stripe_bottom,
         stripe_bottom_box,
         right_stripe,
@@ -5010,11 +5053,52 @@ impl App {
 
     /// Takes the tool windows' placement from the settings (after they are loaded again).
     fn reload_tool_layout(&self) {
+        self.apply_left_order();
         let layout = tool_window_layout(&self.state.borrow().settings.tool_windows);
         if *self.tool_layout.borrow() != layout {
             self.tool_layout.replace(layout);
             self.apply_tool_layout();
         }
+    }
+
+    /// Orders the left group's stripe buttons as the settings say.
+    fn apply_left_order(&self) {
+        let order = left_tool_order(&self.state.borrow().settings.tool_windows.left);
+        for (index, tool) in order.into_iter().enumerate() {
+            if let Some((_, btn)) = self.chrome.stripe_left.iter().find(|(t, _)| *t == tool) {
+                self.chrome.stripe_top_box.reorder_child(btn, index as i32);
+            }
+        }
+    }
+
+    /// Moves the left group's `tool` to `index` among its stripe buttons and saves the order to
+    /// the user's settings.
+    fn move_left_tool(&self, tool: LeftTool, index: usize) {
+        let mut order = left_tool_order(&self.state.borrow().settings.tool_windows.left);
+        let Some(old) = order.iter().position(|t| *t == tool) else {
+            return;
+        };
+        order.remove(old);
+        // Moving down: the tool's old place is gone from the list.
+        let index = if old < index { index - 1 } else { index }.min(order.len());
+        if index == old {
+            return;
+        }
+        order.insert(index, tool);
+        let ids: Vec<String> = order.iter().map(|t| t.id().to_string()).collect();
+        let saved = self
+            .state
+            .borrow_mut()
+            .edit_user_settings(|s| s.tool_windows.left = ids.clone());
+        if let Err(err) = saved {
+            let msg = self
+                .state
+                .borrow()
+                .l10n
+                .t_args("settings-save-failed", &[("error", &err.to_string())]);
+            self.set_status_notice(&msg);
+        }
+        self.apply_left_order();
     }
 
     /// Puts each tool of the bottom group where `tool_layout` says: its page in the bottom or
@@ -5136,18 +5220,17 @@ impl App {
             }
         }
         self.apply_tool_layout();
-        let tool_windows = {
+        let (bottom, right) = {
             let layout = self.tool_layout.borrow();
-            let ids = |tools: &[BottomTool]| tools.iter().map(|t| t.id().to_string()).collect();
-            ToolWindowSettings {
-                bottom: ids(&layout.0),
-                right: ids(&layout.1),
-            }
+            let ids = |tools: &[BottomTool]| -> Vec<String> {
+                tools.iter().map(|t| t.id().to_string()).collect()
+            };
+            (ids(&layout.0), ids(&layout.1))
         };
-        let saved = self
-            .state
-            .borrow_mut()
-            .edit_user_settings(|s| s.tool_windows = tool_windows.clone());
+        let saved = self.state.borrow_mut().edit_user_settings(|s| {
+            s.tool_windows.bottom = bottom.clone();
+            s.tool_windows.right = right.clone();
+        });
         if let Err(err) = saved {
             let msg = self
                 .state
@@ -5260,6 +5343,7 @@ impl App {
 
 /// Moving the bottom group's tools between the bottom and the right panel: a context menu on
 /// their stripe buttons and tabs, and dragging a stripe button within a stripe or to the other.
+/// The left group's buttons are dragged within their group to change the order.
 fn connect_tool_window_moves(app: &Rc<App>) {
     let c = &app.chrome;
     let menu_on = |widget: &gtk::Button, tool: BottomTool| {
@@ -5308,21 +5392,46 @@ fn connect_tool_window_moves(app: &Rc<App>) {
             let Some(tool) = BottomTool::from_id(&id) else {
                 return;
             };
-            // The drop goes before the first button whose middle is below the pointer.
-            let top = stripe.allocation().y();
-            let index = stripe
-                .children()
-                .iter()
-                .filter(|child| child.is_visible())
-                .take_while(|child| {
-                    let a = child.allocation();
-                    a.y() - top + a.height() / 2 < y
-                })
-                .count();
+            let index = stripe_drop_index(stripe, y);
             // The dragged button moves once the drag has finished with it.
             let app = Rc::clone(&app);
             glib::idle_add_local_once(move || app.place_tool(tool, right, Some(index)));
         });
+    }
+    // The left group's buttons change their order within the group.
+    let left_target = gtk::TargetEntry::new(LEFT_TOOL_WINDOW_DND, gtk::TargetFlags::SAME_APP, 0);
+    for (tool, btn) in &c.stripe_left {
+        let tool = *tool;
+        btn.drag_source_set(
+            gdk::ModifierType::BUTTON1_MASK,
+            std::slice::from_ref(&left_target),
+            gdk::DragAction::MOVE,
+        );
+        btn.connect_drag_data_get(move |_, _, data, _, _| {
+            data.set(
+                &gdk::Atom::intern(LEFT_TOOL_WINDOW_DND),
+                8,
+                tool.id().as_bytes(),
+            );
+        });
+    }
+    c.stripe_top_box.drag_dest_set(
+        gtk::DestDefaults::ALL,
+        std::slice::from_ref(&left_target),
+        gdk::DragAction::MOVE,
+    );
+    {
+        let app = Rc::clone(app);
+        c.stripe_top_box
+            .connect_drag_data_received(move |stripe, _, _, y, data, _, _| {
+                let id = String::from_utf8(data.data()).unwrap_or_default();
+                let Some(tool) = LeftTool::from_id(&id) else {
+                    return;
+                };
+                let index = stripe_drop_index(stripe, y);
+                let app = Rc::clone(&app);
+                glib::idle_add_local_once(move || app.move_left_tool(tool, index));
+            });
     }
     {
         let app = Rc::clone(app);
@@ -6010,6 +6119,7 @@ mod tool_window_layout_tests {
         let saved = ToolWindowSettings {
             bottom: ids(&["git", "terminal", "nonsense", "git"]),
             right: ids(&["agents", "git"]),
+            ..ToolWindowSettings::default()
         };
         let (bottom, right) = tool_window_layout(&saved);
         assert_eq!(right, [BottomTool::Agents, BottomTool::Git]);
@@ -6017,6 +6127,25 @@ mod tool_window_layout_tests {
         assert_eq!(bottom[0], BottomTool::Terminal);
         assert_eq!(bottom.len() + right.len(), BottomTool::ALL.len());
         assert!(!bottom.contains(&BottomTool::Agents));
+    }
+
+    #[test]
+    fn saved_left_order_keeps_every_tool_once() {
+        assert_eq!(left_tool_order(&[]), LeftTool::ALL.to_vec());
+        let ids: Vec<String> = ["todo", "nonsense", "project", "todo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            left_tool_order(&ids),
+            [
+                LeftTool::Todo,
+                LeftTool::Project,
+                LeftTool::Bookmarks,
+                LeftTool::Structure,
+                LeftTool::Endpoints,
+            ]
+        );
     }
 }
 
