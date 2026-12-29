@@ -18,7 +18,10 @@ use super::editor::{
     editor_font, font_attrs, letter_spacing as letter_spacing_px, measure_font, set_tab_stops,
     LETTER_SPACING_MAX, LETTER_SPACING_MIN,
 };
-use super::style::{add_class, ui_font_size, Rgb, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN};
+use super::style::{
+    add_class, ui_font_size, ui_scale, Rgb, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UI_SCALE_MAX,
+    UI_SCALE_MIN,
+};
 use super::App;
 use crate::workbench::{zoomed_font_size, FONT_SIZE_MAX, FONT_SIZE_MIN};
 
@@ -88,6 +91,16 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     form.row("ui_font", &app.t("settings-font"), &ui_family);
     let ui_size = spin(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX, 0.5, 1, ui_font_size(&s));
     form.row("ui_font_size", &app.t("settings-size"), &ui_size);
+    // In percent: 80 to 200.
+    let ui_scale_percent = spin(
+        (UI_SCALE_MIN * 100.0) as f32,
+        (UI_SCALE_MAX * 100.0) as f32,
+        5.0,
+        0,
+        (ui_scale(&s) * 100.0).round() as f32,
+    );
+    ui_scale_percent.set_tooltip_text(Some(&app.t("settings-ui-scale-hint")));
+    form.row("ui_scale", &app.t("settings-ui-scale"), &ui_scale_percent);
 
     // Editor font
     form.section(&app.t("settings-editor-font"));
@@ -342,6 +355,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     }
     for spin in [
         &ui_size,
+        &ui_scale_percent,
         &editor_size,
         &line_height,
         &letter_spacing,
@@ -371,6 +385,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         app: Rc::clone(app),
         preview: preview.clone(),
         restyle_gen: Rc::new(Cell::new(0)),
+        rescale_pending: Rc::new(Cell::new(false)),
     };
     {
         let ed = writer.clone();
@@ -384,6 +399,13 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         ui_size.connect_value_changed(move |sb| {
             ed.change(|s| &mut s.ui_font_size, sb.value() as f32);
             ed.restyle_soon();
+        });
+    }
+    {
+        let ed = writer.clone();
+        ui_scale_percent.connect_value_changed(move |sb| {
+            ed.change(|s| &mut s.ui_scale, (sb.value() / 100.0) as f32);
+            ed.rescale_soon();
         });
     }
     {
@@ -660,6 +682,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         set_family(&terminal_family, &t.font_family);
         for (spin, value) in [
             (&ui_size, d.ui_font_size),
+            (&ui_scale_percent, d.ui_scale * 100.0),
             (&editor_size, e.font_size),
             (&line_height, e.line_height),
             (&letter_spacing, e.letter_spacing),
@@ -729,8 +752,10 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
 struct Writer {
     app: Rc<App>,
     preview: gtk::DrawingArea,
-    /// Bumped by every interface font change; only the last one restyles the window.
+    /// Bumped by every interface font or scale change; only the last one restyles the window.
     restyle_gen: Rc<Cell<u64>>,
+    /// A scale change is waiting for the restyle: the icons and panels follow it too.
+    rescale_pending: Rc<Cell<bool>>,
 }
 
 impl Writer {
@@ -742,11 +767,23 @@ impl Writer {
         let gen = self.restyle_gen.get().wrapping_add(1);
         self.restyle_gen.set(gen);
         let (app, restyle_gen) = (Rc::clone(&self.app), Rc::clone(&self.restyle_gen));
+        let rescale = Rc::clone(&self.rescale_pending);
         glib::timeout_add_local_once(RESTYLE_DELAY, move || {
-            if restyle_gen.get() == gen {
+            if restyle_gen.get() != gen {
+                return;
+            }
+            if rescale.take() {
+                app.apply_ui_scale();
+            } else {
                 app.apply_css();
             }
         });
+    }
+
+    /// [`Self::restyle_soon`] for a scale change, which also redraws the icons and panels.
+    fn rescale_soon(&self) {
+        self.rescale_pending.set(true);
+        self.restyle_soon();
     }
 
     /// A font size set in the dialog is the size to see, so the Ctrl+wheel zoom ends.

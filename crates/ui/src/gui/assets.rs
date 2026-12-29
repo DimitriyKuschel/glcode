@@ -2,7 +2,7 @@
 //! into HiDPI-aware Cairo surfaces and GDK pixbufs for GTK windows, toolbars, and desktop
 //! integration (X11 `_NET_WM_ICON` + Wayland XDG hicolor icon / `.desktop` entry).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use gdk::prelude::GdkPixbufExt;
@@ -99,6 +99,7 @@ pub(crate) fn app_icon_list() -> Vec<gdk_pixbuf::Pixbuf> {
 /// Builds a HiDPI-aware `gtk::Image` displaying the GLCode application icon at `size`×`size`
 /// logical pixels.
 pub(crate) fn app_logo_image(size: i32, scale: i32) -> gtk::Image {
+    let size = scaled(size);
     let scale = scale.max(1);
     let surface =
         app_icon_pixbuf(size * scale).and_then(|pb| pb.create_surface(scale, None::<&gdk::Window>));
@@ -248,13 +249,32 @@ fn desktop_exec_program(exec: &str) -> Option<std::path::PathBuf> {
     (!program.is_empty()).then(|| program.into())
 }
 
-/// Returns a `size`×`size` logical-pixel surface rendered at `scale`× device resolution.
+thread_local! {
+    /// The interface scale (`ui_scale`) that icons are drawn at.
+    static UI_SCALE: Cell<f64> = const { Cell::new(1.0) };
+}
+
+/// Draws icons made from now on at `scale` times their size; see [`style::ui_scale`].
+///
+/// [`style::ui_scale`]: super::style::ui_scale
+pub(crate) fn set_ui_scale(scale: f64) {
+    UI_SCALE.with(|s| s.set(scale));
+}
+
+/// `size` logical pixels at the interface scale.
+pub(crate) fn scaled(size: i32) -> i32 {
+    (f64::from(size) * UI_SCALE.with(Cell::get)).round() as i32
+}
+
+/// Returns a surface for an icon of `size`×`size` logical pixels at the interface scale,
+/// rendered at `scale`× device resolution.
 pub(crate) fn icon_surface(
     icon: IconId,
     color: &str,
     size: i32,
     scale: i32,
 ) -> Option<cairo::Surface> {
+    let size = scaled(size);
     let scale = scale.max(1);
     let key = (icon, color.to_string(), size, scale);
     CACHE.with(|cache| {

@@ -118,6 +118,7 @@ pub fn launch_welcome_or_ide(initial_dir: Option<&Path>) -> Result<(), String> {
     startup::mark("settings + theme lookup");
     let applied_css = theme_css(&theme, &base_settings);
     load_theme_css(&css_provider, theme.appearance, &applied_css);
+    assets::set_ui_scale(style::ui_scale(&base_settings));
     if let Some(screen) = gdk::Screen::default() {
         gtk::StyleContext::add_provider_for_screen(
             &screen,
@@ -837,6 +838,7 @@ fn run_ide_window(
         load_theme_css(&css, wb.theme.appearance, &css_text);
         startup::mark("theme css (workspace)");
     }
+    assets::set_ui_scale(style::ui_scale(&wb.settings));
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title(&format!("{} — GLCode", wb.detection.name));
@@ -4561,8 +4563,14 @@ impl App {
     }
 
     fn trust_project(self: &Rc<Self>) {
+        let scale = style::ui_scale(&self.state.borrow().settings);
         self.state.borrow_mut().trust_current_project();
-        self.apply_css();
+        // The project's settings may set the interface scale.
+        if style::ui_scale(&self.state.borrow().settings) == scale {
+            self.apply_css();
+        } else {
+            self.apply_ui_scale();
+        }
         self.apply_text_settings();
         self.refresh_header();
         self.refresh_status();
@@ -4625,6 +4633,14 @@ impl App {
                 (file_url, status)
             }
         }
+    }
+
+    /// Applies `ui_scale` from the settings to the stylesheet, the icons and the panels.
+    pub fn apply_ui_scale(self: &Rc<Self>) {
+        assets::set_ui_scale(style::ui_scale(&self.state.borrow().settings));
+        self.apply_css();
+        self.apply_icons();
+        self.refresh_all();
     }
 
     fn switch_theme(self: &Rc<Self>, id: &str) {
@@ -4736,6 +4752,7 @@ impl App {
                 self.start_deferred_verification();
                 self.editor.split_box.hide();
                 self.panels.reset_tree_state();
+                assets::set_ui_scale(style::ui_scale(&self.state.borrow().settings));
                 self.apply_css();
                 self.apply_text_settings();
                 self.terminal.reset_for_workspace(self, &root);

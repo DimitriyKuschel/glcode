@@ -441,7 +441,7 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             key: "ui_scale".into(),
             category: "Appearance".into(),
             title: "UI Scale".into(),
-            description: "Global UI zoom factor (0.75 - 2.0)".into(),
+            description: "Global UI zoom factor (0.8 - 2.0)".into(),
             value_type: "number".into(),
             default_value: "1.0".into(),
         },

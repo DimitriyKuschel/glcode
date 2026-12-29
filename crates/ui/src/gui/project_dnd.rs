@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gtk::prelude::*;
 
-use super::assets::icon_surface;
+use super::assets::{icon_surface, scaled};
 use super::panels::{COL_IS_DIR, COL_KEY};
 use super::project_menu::{self, display_name, parent_rel, selected_targets, Target};
 use super::style::{add_class, file_type_color, Rgb};
@@ -177,7 +177,8 @@ fn drag_icon(app: &App, items: &[Target]) -> Option<cairo::ImageSurface> {
     };
     let layout = tree.create_pango_layout(Some(&label));
     let (tw, th) = layout.pixel_size();
-    let (w, h) = (tw + 42, th.max(16) + 12);
+    let icon_px = scaled(16);
+    let (w, h) = (tw + icon_px + 26, th.max(icon_px) + 12);
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
     let cr = cairo::Context::new(&surface).ok()?;
     let r = 7.0;
@@ -206,13 +207,13 @@ fn drag_icon(app: &App, items: &[Target]) -> Option<cairo::ImageSurface> {
     cr.set_line_width(1.0);
     let _ = cr.stroke();
     if let Some(glyph) = icon_surface(icon, &tint, 16, 1) {
-        let _ = cr.set_source_surface(&glyph, 9.0, ((h - 16) / 2) as f64);
+        let _ = cr.set_source_surface(&glyph, 9.0, ((h - icon_px) / 2) as f64);
         let _ = cr.paint();
     }
     gtk::render_layout(
         &tree.style_context(),
         &cr,
-        31.0,
+        f64::from(icon_px + 15),
         ((h - th) / 2) as f64,
         &layout,
     );
@@ -240,7 +241,8 @@ pub(crate) fn tab_drag_icon(
     };
     let layout = widget.create_pango_layout(Some(label));
     let (tw, th) = layout.pixel_size();
-    let (w, h) = (tw + 38, th.max(14) + 10);
+    let icon_px = scaled(14);
+    let (w, h) = (tw + icon_px + 24, th.max(icon_px) + 10);
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
     let cr = cairo::Context::new(&surface).ok()?;
     let r = 6.0;
@@ -269,13 +271,13 @@ pub(crate) fn tab_drag_icon(
     cr.set_line_width(1.0);
     let _ = cr.stroke();
     if let Some(glyph) = icon_surface(icon, tint, 14, 1) {
-        let _ = cr.set_source_surface(&glyph, 8.0, ((h - 14) / 2) as f64);
+        let _ = cr.set_source_surface(&glyph, 8.0, ((h - icon_px) / 2) as f64);
         let _ = cr.paint();
     }
     gtk::render_layout(
         &widget.style_context(),
         &cr,
-        28.0,
+        f64::from(icon_px + 14),
         ((h - th) / 2) as f64,
         &layout,
     );
