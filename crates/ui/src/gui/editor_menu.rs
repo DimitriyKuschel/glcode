@@ -10,9 +10,7 @@ use std::rc::Rc;
 use glcode_index::refactor::RefactorActionId;
 use gtk::prelude::*;
 
-use super::{
-    editor, git_branch_popup, git_dialogs, popups, refactor_ui, tab_groups, App, BottomTool,
-};
+use super::{editor, git_branch_popup, git_dialogs, popups, refactor_ui, tab_groups, App};
 use crate::layout::SplitOrientation;
 
 thread_local! {
@@ -544,10 +542,7 @@ fn build_editor_context_menu(app: &Rc<App>, ev: &gdk::EventButton) {
                 &t("git-ctx-commit"),
                 &sc("glcode.gitCommit"),
                 true,
-                move || {
-                    a.show_bottom(BottomTool::Git, false);
-                    a.panels.git_panel.show_commit_tab(&a);
-                },
+                move || a.panels.git_panel.show_commit_tab(&a),
             ));
         }
         {

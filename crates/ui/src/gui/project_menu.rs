@@ -501,8 +501,7 @@ fn build_menu(app: &Rc<App>, targets: &[Target]) -> gtk::Menu {
             sc("glcode.gitCommit").as_deref(),
         );
         on_activate(&commit_item, app, |app| {
-            app.show_bottom(BottomTool::Git, false);
-            app.panels.git_panel.show_commit_tab(app);
+            app.panels.git_panel.show_commit_tab(app)
         });
         sub.append(&commit_item);
 

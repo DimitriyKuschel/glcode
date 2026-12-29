@@ -229,10 +229,7 @@ pub(crate) fn show_branches_popover(app: &Rc<App>, anchor: &impl IsA<gtk::Widget
                     IconId::GitCommit,
                     app.t("git-ctx-commit"),
                     app.shortcut_for("glcode.gitCommit"),
-                    Box::new(|a| {
-                        a.show_bottom(BottomTool::Git, false);
-                        a.panels.git_panel.show_commit_tab(a);
-                    }),
+                    Box::new(|a| a.panels.git_panel.show_commit_tab(a)),
                 ),
                 (
                     IconId::GitPush,

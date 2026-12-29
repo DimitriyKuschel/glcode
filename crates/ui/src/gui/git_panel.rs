@@ -95,6 +95,8 @@ struct SelectedChange {
 
 pub(crate) struct GitPanel {
     pub root: gtk::Box,
+    /// The Commit tool window's page: changes, the message and the diff of the selected file.
+    pub commit_page: gtk::Paned,
     pub graph: Rc<GitGraphCanvas>,
 
     // Top sub-tabs & quick action bar
@@ -463,10 +465,10 @@ impl GitPanel {
         commit_right.pack_start(&diff_hdr, false, false, 0);
         commit_right.pack_start(&scrolled(&commit_diff_box), true, true, 0);
 
-        let commit_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
-        commit_paned.pack1(&commit_left, false, false);
-        commit_paned.pack2(&commit_right, true, false);
-        commit_paned.set_position(370);
+        let commit_page = gtk::Paned::new(gtk::Orientation::Horizontal);
+        commit_page.pack1(&commit_left, false, false);
+        commit_page.pack2(&commit_right, true, false);
+        commit_page.set_position(370);
 
         // ================================================================================
         // Tab 3: Stashes
@@ -505,7 +507,6 @@ impl GitPanel {
         // ================================================================================
         let stack = gtk::Stack::new();
         stack.add_named(&log_outer_paned, "log");
-        stack.add_named(&commit_paned, "commit");
         stack.add_named(&stash_paned, "stash");
         stack.set_visible_child_name("log");
 
@@ -521,6 +522,7 @@ impl GitPanel {
 
         Self {
             root,
+            commit_page,
             graph,
             tab_log_btn,
             tab_commit_btn,
@@ -622,9 +624,9 @@ impl GitPanel {
         self.graph.refresh(app);
     }
 
+    /// Opens the Commit tool window with the focus in the commit message.
     pub fn show_commit_tab(&self, app: &Rc<App>) {
-        self.switch_subtab("commit");
-        self.refresh_commit_tab(app);
+        app.show_bottom(super::BottomTool::Commit, false);
         self.commit_msg_view.grab_focus();
     }
 
@@ -636,7 +638,6 @@ impl GitPanel {
     fn switch_subtab(&self, name: &str) {
         self.stack.set_visible_child_name(name);
         set_class(&self.tab_log_btn, "glc-active", name == "log");
-        set_class(&self.tab_commit_btn, "glc-active", name == "commit");
         set_class(&self.tab_stash_btn, "glc-active", name == "stash");
     }
 
@@ -1450,7 +1451,7 @@ impl GitPanel {
     // Tab 2: Commit & Changes
     // ------------------------------------------------------------------------------------
 
-    fn refresh_commit_tab(&self, app: &Rc<App>) {
+    pub(crate) fn refresh_commit_tab(&self, app: &Rc<App>) {
         clear_box(&self.commit_changes_box);
         let (status, theme, has_git) = {
             let wb = app.state.borrow();
