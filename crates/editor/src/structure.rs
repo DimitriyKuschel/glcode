@@ -480,6 +480,11 @@ impl FoldState {
             .find(|r| line <= r.end_line)
     }
 
+    /// Start lines of the collapsed folds, in order.
+    pub fn collapsed_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.collapsed.iter().copied()
+    }
+
     /// `true` when no fold is collapsed (lets callers skip per-line fold mapping).
     pub fn has_collapsed(&self) -> bool {
         !self.collapsed.is_empty()

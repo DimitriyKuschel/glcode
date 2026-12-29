@@ -141,16 +141,17 @@ pub(crate) fn set_tab_stops(layout: &pango::Layout, char_w: f64, tab_size: usize
 }
 
 /// Draws a dot for each space and an arrow for each tab of `text` from byte `from` on, over the
-/// line `layout` draws at `x0`; `mid_y` is the middle of the line.
+/// line that `layout` draws with its first row at `(x0, top)` and rows `line_h` apart.
 fn draw_whitespace(
     cr: &cairo::Context,
     layout: &pango::Layout,
     text: &str,
     from: usize,
-    x0: f64,
-    mid_y: f64,
+    (x0, top): (f64, f64),
+    line_h: f64,
     color: Rgb,
 ) {
+    let mid_y = top + line_h / 2.0;
     if !text[from..].contains([' ', '\t']) {
         return;
     }
@@ -170,7 +171,9 @@ fn draw_whitespace(
                 let extents = iter.char_extents();
                 let scale = pango::SCALE as f64;
                 let x1 = x0 + extents.x() as f64 / scale;
-                marks.push((x1, x1 + extents.width() as f64 / scale));
+                // Rows below the first when soft wrap breaks the line.
+                let row = f64::from(layout.index_to_line_x(i as i32, false).0.max(0)) * line_h;
+                marks.push((x1, x1 + extents.width() as f64 / scale, row));
             }
         }
         if !iter.next_char() {
@@ -178,15 +181,15 @@ fn draw_whitespace(
         }
     }
     color.set_alpha(cr, 0.6);
-    for (x1, x2) in spaces {
+    for (x1, x2, row) in spaces {
         // A pixel-aligned square: a circle this small looks the same and fills slower.
         let side = ((x2 - x1) * 0.2).round().max(2.0);
         let x = ((x1 + x2 - side) / 2.0).round();
-        cr.rectangle(x, (mid_y - side / 2.0).round(), side, side);
+        cr.rectangle(x, (mid_y + row - side / 2.0).round(), side, side);
     }
     let _ = cr.fill();
-    let y = mid_y.floor() + 0.5;
-    for (x1, x2) in tabs {
+    for (x1, x2, row) in tabs {
+        let y = (mid_y + row).floor() + 0.5;
         // A tab that advances one column is a single cell wide: less padding, a smaller head.
         let pad = if x2 - x1 >= 8.0 { 2.0 } else { 1.0 };
         let (start, end) = (x1.round() + pad, x2.round() - pad);
@@ -202,6 +205,94 @@ fn draw_whitespace(
     }
     cr.set_line_width(1.0);
     let _ = cr.stroke();
+}
+
+/// The visual row of `layout` that byte `i` is in (more than one row when soft wrap breaks the
+/// line) and its x in px from the layout's left.
+fn row_x(layout: &pango::Layout, i: usize) -> (usize, f64) {
+    let (row, x) = layout.index_to_line_x(i as i32, false);
+    (row.max(0) as usize, x as f64 / pango::SCALE as f64)
+}
+
+/// The rows of `layout` that bytes `a..b` cover, as `(row, x1, x2)` in px from its left with
+/// `x1 <= x2`; a row with text of both directions may give several spans.
+fn row_spans(layout: &pango::Layout, a: usize, b: usize) -> Vec<(usize, f64, f64)> {
+    let scale = pango::SCALE as f64;
+    let mut spans = Vec::new();
+    for row in 0..layout.line_count() {
+        let Some(line) = layout.line_readonly(row) else {
+            continue;
+        };
+        let start = line.start_index() as usize;
+        let (s, e) = (a.max(start), b.min(start + line.length() as usize));
+        if s < e {
+            for &[x1, x2] in line.x_ranges(s as i32, e as i32).as_chunks::<2>().0 {
+                let (x1, x2) = (f64::from(x1) / scale, f64::from(x2) / scale);
+                spans.push((row as usize, x1, x2));
+            }
+        }
+    }
+    spans
+}
+
+/// Draws `layout` for a line whose first row starts at `(x, top)`: each row `line_h` below the
+/// last and `text_dy` into its band, clipped to it, so a row with a taller glyph (a fallback
+/// font, an emoji) keeps the rows below it on the editor's grid.
+fn render_rows(
+    sc: &gtk::StyleContext,
+    cr: &cairo::Context,
+    layout: &pango::Layout,
+    (x, top): (f64, f64),
+    text_dy: f64,
+    line_h: f64,
+) {
+    if layout.line_count() <= 1 {
+        gtk::render_layout(sc, cr, x, top + text_dy, layout);
+        return;
+    }
+    let scale = pango::SCALE as f64;
+    let (_, clip_top, _, clip_bottom) = cr.clip_extents().unwrap_or((0.0, f64::MIN, 0.0, f64::MAX));
+    let mut iter = layout.iter();
+    let mut band = top;
+    loop {
+        // Rows outside the clip (a block caret's cell, the pane) are not drawn.
+        if band + line_h > clip_top && band < clip_bottom {
+            let row_y = iter.line_extents().1.y();
+            let _ = cr.save();
+            cr.rectangle(x - 1e4, band, 2e5, line_h);
+            cr.clip();
+            let origin = band + text_dy - f64::from(row_y) / scale;
+            gtk::render_layout(sc, cr, x, origin, layout);
+            let _ = cr.restore();
+        }
+        band += line_h;
+        if !iter.next_line() {
+            break;
+        }
+    }
+}
+
+/// The byte that a hit on `row` of `layout` stands for: after the grapheme hit on its trailing
+/// side, except past the end of a row that wraps, where it stays before the break.
+fn hit_byte(
+    layout: &pango::Layout,
+    row: &pango::LayoutLine,
+    wraps: bool,
+    hit: pango::HitPosition,
+) -> usize {
+    let text = layout.text();
+    let byte = (hit.index().max(0) as usize).min(text.len());
+    let step: usize = text[byte..]
+        .chars()
+        .take(hit.trailing().max(0) as usize)
+        .map(char::len_utf8)
+        .sum();
+    let row_end = (row.start_index() + row.length()) as usize;
+    if wraps && byte + step >= row_end {
+        byte
+    } else {
+        byte + step
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,6 +323,11 @@ enum PointerZone {
 type StickyKey = (String, usize, usize, usize, u64);
 type OccurKey = (String, usize, usize, u64);
 type OccurCache = Option<(OccurKey, Vec<(usize, usize)>)>;
+/// What a pane's rows depend on: file, content version, scroll line, wrap width, line height,
+/// tab size and the collapsed folds (hashed).
+type RowsKey = (String, u64, usize, u64, u64, usize, u64);
+/// Each drawn buffer line of a pane with soft wrap: the line, the y of its first row, its height.
+type PaintedRows = Option<(RowsKey, Vec<(usize, f64, f64)>)>;
 
 pub(crate) struct EditorView {
     /// Input method for the editor canvas (dead keys, Compose, CJK input methods). Typed text
@@ -258,6 +354,10 @@ pub(crate) struct EditorView {
     hover_gen: Cell<u64>,
     lsp_sync_gen: Cell<u64>,
     sticky_lines: RefCell<Vec<usize>>,
+    /// Where `draw_pane` last put the lines of the primary and the split pane with soft wrap:
+    /// clicks and caret moves find their rows without laying the lines out again.
+    painted_rows: RefCell<PaintedRows>,
+    split_painted_rows: RefCell<PaintedRows>,
     sticky_cache: RefCell<Option<(StickyKey, Vec<usize>)>>,
     occur_cache: RefCell<OccurCache>,
     traffic_rect: Cell<(f64, f64, f64, f64)>,
@@ -428,6 +528,8 @@ impl EditorView {
             hover_gen: Cell::new(0),
             lsp_sync_gen: Cell::new(0),
             sticky_lines: RefCell::new(Vec::new()),
+            painted_rows: RefCell::new(None),
+            split_painted_rows: RefCell::new(None),
             sticky_cache: RefCell::new(None),
             occur_cache: RefCell::new(None),
             traffic_rect: Cell::new((0.0, 0.0, 0.0, 0.0)),
@@ -466,6 +568,9 @@ impl EditorView {
         let desc = editor_font(&es.font_family, wb.editor_font_size() as f64);
         self.metrics
             .set(measure_font(&self.canvas.pango_context(), &desc, es));
+        // Rows laid out with the old font are stale.
+        self.painted_rows.replace(None);
+        self.split_painted_rows.replace(None);
         *self.font.borrow_mut() = desc;
 
         let mut ui =
@@ -556,11 +661,31 @@ impl EditorView {
         layout
     }
 
+    /// The width that lines wrap at in `canvas` with soft wrap (`editor.word_wrap`) on.
+    fn wrap_width(
+        &self,
+        wb: &WorkbenchState,
+        tab: &OpenTab,
+        canvas: &gtk::DrawingArea,
+    ) -> Option<f64> {
+        if !wb.settings.editor.word_wrap {
+            return None;
+        }
+        let alloc = canvas.allocation();
+        let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
+        let m = self.metrics.get();
+        // A cell is kept free for the caret at the end of a row.
+        Some((g.text_right - g.text_x - m.char_w).max(m.char_w * 8.0))
+    }
+
+    /// The layout of buffer line `line0`. With `wrap`, it breaks into rows of at most that
+    /// width; [`render_rows`] draws them one editor line apart.
     fn line_layout(
         &self,
         wb: &WorkbenchState,
         tab: &OpenTab,
         line0: usize,
+        wrap: Option<f64>,
     ) -> (pango::Layout, String) {
         let raw = tab.doc.buffer.line(line0);
         let text = raw.trim_end_matches(['\r', '\n']).to_string();
@@ -592,6 +717,14 @@ impl EditorView {
             }
         }
         layout.set_attributes(Some(&attrs));
+        if let Some(width) = wrap {
+            let scale = pango::SCALE as f64;
+            layout.set_width((width * scale) as i32);
+            layout.set_wrap(pango::WrapMode::WordChar);
+            // Rows a full line apart: `render_rows` clips each to its band, and no part of a
+            // neighbour may reach into it.
+            layout.set_spacing((m.line_h * scale) as i32);
+        }
         (layout, text)
     }
 
@@ -641,14 +774,28 @@ impl EditorView {
         let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
         let head = tab.doc.cursors.primary().head;
         let line0 = tab.doc.buffer.byte_to_line(head);
-        let vis = visible_buffer_lines(tab);
-        let start_vis = buffer_line_to_vis_row(&vis, scroll_line);
-        let cur_vis = buffer_line_to_vis_row(&vis, line0);
-        let row = cur_vis.saturating_sub(start_vis);
-        let y = (row as f64 * m.line_h).clamp(0.0, (alloc.height() as f64 - m.line_h).max(0.0));
+        let canvas = self.pane_canvas();
         let line_start = tab.doc.buffer.line_to_byte(line0);
-        let (layout, _) = self.line_layout(wb, tab, line0);
-        let x = (g.text_x - scroll_x + Self::x_of(&layout, head.saturating_sub(line_start)))
+        let (layout, _) = self.line_layout(wb, tab, line0, self.wrap_width(wb, tab, canvas));
+        let col = head.saturating_sub(line_start).min(layout.text().len());
+        let (row, caret_x) = row_x(&layout, col);
+        let scroll_x = if wb.settings.editor.word_wrap {
+            0.0
+        } else {
+            scroll_x
+        };
+        // The caret's line from the top of the pane: off screen it is clamped to an edge.
+        let vis = visible_buffer_lines(tab);
+        let above = buffer_line_to_vis_row(&vis, line0) < buffer_line_to_vis_row(&vis, scroll_line);
+        let top = if above {
+            0.0
+        } else {
+            self.line_top(wb, (tab, &vis), canvas, scroll_line, line0)
+                .unwrap_or(alloc.height() as f64)
+        };
+        let y =
+            (top + row as f64 * m.line_h).clamp(0.0, (alloc.height() as f64 - m.line_h).max(0.0));
+        let x = (g.text_x - scroll_x + caret_x)
             .clamp(g.text_x, (alloc.width() as f64 - 16.0).max(g.text_x));
         Some(gdk::Rectangle::new(x as i32, y as i32, 2, m.line_h as i32))
     }
@@ -727,6 +874,12 @@ impl EditorView {
 
         let g = self.geo(wb, Some(tab), width, height);
         let sc = canvas.style_context();
+        // Soft wrap fits every row in the pane.
+        let scroll_x = if wb.settings.editor.word_wrap {
+            0.0
+        } else {
+            scroll_x
+        };
 
         let fg = Rgb::hex(&ui.text_primary);
         let muted = Rgb::hex(&ui.text_muted);
@@ -866,20 +1019,43 @@ impl EditorView {
         let caret_visible = self.caret_on.get() || !wb.settings.editor.caret_blink || !has_focus;
 
         let mut prev_indent_cols = 0usize;
-        for (row, &line0) in visible_slice.iter().enumerate() {
-            let y = row as f64 * m.line_h;
-            let (layout, text) = self.line_layout(wb, tab, line0);
+        // With soft wrap a buffer line takes `rows` rows; `painted` keeps where each line went
+        // for the gutter.
+        let wrap = self.wrap_width(wb, tab, canvas);
+        let mut painted: Vec<(usize, f64, f64)> = Vec::new();
+        let mut next_y = 0.0;
+        for &line0 in visible_slice {
+            let y = next_y;
+            if y >= height {
+                break;
+            }
+            let (layout, text) = self.line_layout(wb, tab, line0, wrap);
+            let rows = if wrap.is_some() {
+                layout.line_count().max(1)
+            } else {
+                1
+            };
+            let line_px = f64::from(rows) * m.line_h;
+            next_y += line_px;
+            painted.push((line0, y, line_px));
             let line_start = tab.doc.buffer.line_to_byte(line0);
             let line_end = line_start + text.len();
+            // The top of the row that byte `i` of the line is in, and its x.
+            let at = |i: usize| {
+                let (row, x) = row_x(&layout, i);
+                (y + row as f64 * m.line_h, base_x + x)
+            };
+            // The rows that bytes `a..b` cover: `(top, x1, x2)`.
+            let spans = |a: usize, b: usize| {
+                row_spans(&layout, a, b)
+                    .into_iter()
+                    .map(|(row, x1, x2)| (y + row as f64 * m.line_h, base_x + x1, base_x + x2))
+                    .collect::<Vec<_>>()
+            };
 
             if line0 == cur_line && primary.is_empty() {
                 active_line.set(cr);
-                cr.rectangle(
-                    g.gutter_w,
-                    y,
-                    (g.text_right - g.gutter_w).max(0.0),
-                    m.line_h,
-                );
+                cr.rectangle(g.gutter_w, y, (g.text_right - g.gutter_w).max(0.0), line_px);
                 let _ = cr.fill();
             }
 
@@ -898,12 +1074,7 @@ impl EditorView {
                         GutterChangeKind::Deleted => Rgb::hex(&ui.git_deleted),
                     };
                     hcol.set_alpha(cr, 0.14);
-                    cr.rectangle(
-                        g.gutter_w,
-                        y,
-                        (g.text_right - g.gutter_w).max(0.0),
-                        m.line_h,
-                    );
+                    cr.rectangle(g.gutter_w, y, (g.text_right - g.gutter_w).max(0.0), line_px);
                     let _ = cr.fill();
                 }
             }
@@ -915,10 +1086,10 @@ impl EditorView {
                 }
                 let a = os.max(line_start) - line_start;
                 let b = oe.min(line_end) - line_start;
-                let x1 = base_x + Self::x_of(&layout, a);
-                let x2 = base_x + Self::x_of(&layout, b);
                 accent.set_alpha(cr, 0.14);
-                cr.rectangle(x1, y + 1.0, (x2 - x1).max(2.0), m.line_h - 2.0);
+                for (y, x1, x2) in spans(a, b) {
+                    cr.rectangle(x1, y + 1.0, (x2 - x1).max(2.0), m.line_h - 2.0);
+                }
                 let _ = cr.fill();
             }
 
@@ -931,17 +1102,18 @@ impl EditorView {
                     }
                     let a = fm.start.max(line_start) - line_start;
                     let b = fm.end.min(line_end) - line_start;
-                    let x1 = base_x + Self::x_of(&layout, a);
-                    let x2 = base_x + Self::x_of(&layout, b);
                     let is_active = fm.start == primary.start() && fm.end == primary.end();
-                    warning.set_alpha(cr, if is_active { 0.38 } else { 0.20 });
-                    cr.rectangle(x1, y + 1.0, (x2 - x1).max(2.0), m.line_h - 2.0);
-                    let _ = cr.fill();
-                    if is_active {
-                        warning.set(cr);
-                        cr.set_line_width(1.2);
-                        cr.rectangle(x1 + 0.5, y + 1.5, (x2 - x1).max(2.0) - 1.0, m.line_h - 3.0);
-                        let _ = cr.stroke();
+                    for (y, x1, x2) in spans(a, b) {
+                        warning.set_alpha(cr, if is_active { 0.38 } else { 0.20 });
+                        cr.rectangle(x1, y + 1.0, (x2 - x1).max(2.0), m.line_h - 2.0);
+                        let _ = cr.fill();
+                        if is_active {
+                            warning.set(cr);
+                            cr.set_line_width(1.2);
+                            let w = (x2 - x1).max(2.0) - 1.0;
+                            cr.rectangle(x1 + 0.5, y + 1.5, w, m.line_h - 3.0);
+                            let _ = cr.stroke();
+                        }
                     }
                 }
             }
@@ -951,8 +1123,10 @@ impl EditorView {
                 for bpos in [b1, b2] {
                     if bpos >= line_start && bpos < line_end {
                         let rel = bpos - line_start;
-                        let x1 = base_x + Self::x_of(&layout, rel);
-                        let x2 = base_x + Self::x_of(&layout, (rel + 1).min(text.len()));
+                        let Some(&(y, x1, x2)) = spans(rel, (rel + 1).min(text.len())).first()
+                        else {
+                            continue;
+                        };
                         accent.set_alpha(cr, 0.22);
                         cr.rectangle(x1, y + 1.0, (x2 - x1).max(m.char_w), m.line_h - 2.0);
                         let _ = cr.fill();
@@ -977,17 +1151,23 @@ impl EditorView {
                 }
                 let a = s.max(line_start) - line_start;
                 let b = e.min(line_end) - line_start;
-                let x1 = Self::x_of(&layout, a);
-                let mut x2 = Self::x_of(&layout, b);
+                let mut rows = spans(a, b);
                 if e > line_end {
-                    x2 += m.char_w * 0.6;
+                    // The selection goes on past the line break.
+                    let (row_y, x) = at(text.len());
+                    match rows.last_mut() {
+                        Some(last) if last.0 == row_y => last.2 += m.char_w * 0.6,
+                        _ => rows.push((row_y, x, x + m.char_w * 0.6)),
+                    }
                 }
                 if has_focus {
                     selection.set(cr);
                 } else {
                     selection.set_alpha(cr, 0.6);
                 }
-                cr.rectangle(base_x + x1, y, (x2 - x1).max(1.0), m.line_h);
+                for (y, x1, x2) in rows {
+                    cr.rectangle(x1, y, (x2 - x1).max(1.0), m.line_h);
+                }
                 let _ = cr.fill();
             }
 
@@ -1013,21 +1193,21 @@ impl EditorView {
                 for lvl in 0..levels {
                     let x = (base_x + (lvl * tab_size) as f64 * m.char_w).floor() + 0.5;
                     if x > g.gutter_w {
-                        cr.rectangle(x, y, 1.0, m.line_h);
+                        cr.rectangle(x, y, 1.0, line_px);
                     }
                 }
                 let _ = cr.fill();
             }
 
-            draw_margin(y, m.line_h);
-            gtk::render_layout(&sc, cr, base_x, y + m.text_dy, &layout);
+            draw_margin(y, line_px);
+            render_rows(&sc, cr, &layout, (base_x, y), m.text_dy, m.line_h);
             let whitespace_from = match show_whitespace {
                 "all" => Some(0),
                 "trailing" => Some(text.trim_end_matches([' ', '\t']).len()),
                 _ => None,
             };
             if let Some(from) = whitespace_from {
-                draw_whitespace(cr, &layout, &text, from, base_x, y + m.line_h / 2.0, muted);
+                draw_whitespace(cr, &layout, &text, from, (base_x, y), m.line_h, muted);
             }
 
             // Ctrl+Hover link underline
@@ -1035,39 +1215,42 @@ impl EditorView {
                 if le > line_start && ls < line_end {
                     let a = ls.max(line_start) - line_start;
                     let b = le.min(line_end) - line_start;
-                    let x1 = base_x + Self::x_of(&layout, a);
-                    let x2 = base_x + Self::x_of(&layout, b);
                     accent.set(cr);
                     cr.set_line_width(1.2);
-                    cr.move_to(x1, y + m.line_h - 3.0);
-                    cr.line_to(x2, y + m.line_h - 3.0);
+                    for (y, x1, x2) in spans(a, b) {
+                        cr.move_to(x1, y + m.line_h - 3.0);
+                        cr.line_to(x2, y + m.line_h - 3.0);
+                    }
                     let _ = cr.stroke();
                 }
             }
+
+            // Folds, inlay hints and blame go after the end of the line's last row.
+            let (end_y, end_x) = at(text.len());
 
             // Collapsed fold pill `[ ... N lines ]`
             if let Some(fr) = tab.doc.folds.fold_starting_at(line0) {
                 if tab.doc.folds.is_folded(line0) {
                     let hidden_n = fr.end_line.saturating_sub(fr.start_line);
                     let pill_txt = format!(" … {hidden_n} lines ");
-                    let px = base_x + Self::x_of(&layout, text.len()) + 8.0;
+                    let px = end_x + 8.0;
                     let pl = self.small_ui_layout(&pill_txt, muted, false);
                     let (pw, ph) = pl.pixel_size();
                     border.set_alpha(cr, 0.85);
-                    cr.rectangle(px, y + 2.0, pw as f64 + 6.0, m.line_h - 4.0);
+                    cr.rectangle(px, end_y + 2.0, pw as f64 + 6.0, m.line_h - 4.0);
                     let _ = cr.fill();
                     gtk::render_layout(
                         &sc,
                         cr,
                         px + 3.0,
-                        y + ((m.line_h - ph as f64) / 2.0).floor(),
+                        end_y + ((m.line_h - ph as f64) / 2.0).floor(),
                         &pl,
                     );
                 }
             }
 
             // Inlay hints on this line (drawn after line end or inline subtly)
-            let mut end_extra_x = base_x + Self::x_of(&layout, text.len()) + 10.0;
+            let mut end_extra_x = end_x + 10.0;
             if wb.settings.editor.inlay_hints {
                 for h in tab
                     .doc
@@ -1079,13 +1262,13 @@ impl EditorView {
                     let hl = self.small_ui_layout(&h.label, muted, false);
                     let (hw, hh) = hl.pixel_size();
                     muted.set_alpha(cr, 0.13);
-                    cr.rectangle(end_extra_x, y + 2.0, hw as f64 + 8.0, m.line_h - 4.0);
+                    cr.rectangle(end_extra_x, end_y + 2.0, hw as f64 + 8.0, m.line_h - 4.0);
                     let _ = cr.fill();
                     gtk::render_layout(
                         &sc,
                         cr,
                         end_extra_x + 4.0,
-                        y + ((m.line_h - hh as f64) / 2.0).floor(),
+                        end_y + ((m.line_h - hh as f64) / 2.0).floor(),
                         &hl,
                     );
                     end_extra_x += hw as f64 + 14.0;
@@ -1105,7 +1288,7 @@ impl EditorView {
                         &sc,
                         cr,
                         end_extra_x + 6.0,
-                        y + ((m.line_h - bh as f64) / 2.0).floor(),
+                        end_y + ((m.line_h - bh as f64) / 2.0).floor(),
                         &bl_layout,
                     );
                 }
@@ -1119,22 +1302,20 @@ impl EditorView {
                     DiagnosticSeverity::Warning => warning,
                     _ => info,
                 };
-                let (x1, x2) = if ec0 > sc0 {
-                    let b1 = char_col_to_byte(&text, sc0);
-                    let b2 = char_col_to_byte(&text, ec0);
-                    (
-                        base_x + Self::x_of(&layout, b1),
-                        base_x + Self::x_of(&layout, b2).max(Self::x_of(&layout, b1) + m.char_w),
-                    )
+                let (a, b) = if ec0 > sc0 {
+                    (char_col_to_byte(&text, sc0), char_col_to_byte(&text, ec0))
                 } else {
-                    let lead = text.len() - text.trim_start().len();
-                    let a = base_x + Self::x_of(&layout, lead);
-                    let b = base_x
-                        + Self::x_of(&layout, text.trim_end().len())
-                            .max(a - base_x + m.char_w * 2.0);
-                    (a, b)
+                    (text.len() - text.trim_start().len(), text.trim_end().len())
                 };
-                draw_squiggle(cr, color, x1, x2, y + m.line_h - 2.5);
+                let rows = spans(a, b);
+                if rows.is_empty() {
+                    // An empty range or line: a short squiggle where it starts.
+                    let (y, x) = at(a);
+                    draw_squiggle(cr, color, x, x + m.char_w * 2.0, y + m.line_h - 2.5);
+                }
+                for (y, x1, x2) in rows {
+                    draw_squiggle(cr, color, x1, x2.max(x1 + m.char_w), y + m.line_h - 2.5);
+                }
             }
 
             // Carets
@@ -1149,6 +1330,9 @@ impl EditorView {
                     let pos = layout.index_to_pos(col as i32);
                     let scale = pango::SCALE as f64;
                     let x = (base_x + pos.x() as f64 / scale).floor();
+                    // The top of the caret's row: with soft wrap it may be below the line's.
+                    let line_y = y;
+                    let y = y + row_x(&layout, col).0 as f64 * m.line_h;
                     if has_focus {
                         accent.set(cr);
                     } else {
@@ -1182,7 +1366,7 @@ impl EditorView {
                             let _ = cr.save();
                             cr.rectangle(x, y, w, m.line_h);
                             cr.clip();
-                            gtk::render_layout(&sc, cr, base_x, y + m.text_dy, &inverse);
+                            render_rows(&sc, cr, &inverse, (base_x, line_y), m.text_dy, m.line_h);
                             let _ = cr.restore();
                         }
                         "block" => {
@@ -1204,7 +1388,16 @@ impl EditorView {
                 }
             }
         }
-        let rows_end = visible_slice.len() as f64 * m.line_h;
+        if let Some(width) = wrap {
+            let key = self.rows_key(wb, tab, scroll_line, width);
+            let cache = if is_primary {
+                &self.painted_rows
+            } else {
+                &self.split_painted_rows
+            };
+            *cache.borrow_mut() = Some((key, painted.clone()));
+        }
+        let rows_end = next_y;
         if rows_end < height {
             draw_margin(rows_end, height - rows_end);
         }
@@ -1232,8 +1425,8 @@ impl EditorView {
         };
         let bp_cx = (g.num_left + g.num_right) / 2.0 + m.digit_w * 0.3;
 
-        for (row, &line0) in visible_slice.iter().enumerate() {
-            let y = row as f64 * m.line_h;
+        // Markers sit on a line's first row; change bars run along all of its rows.
+        for &(line0, y, line_px) in &painted {
             let line1 = line0 as u32 + 1;
             let has_bp = bp_lines.contains(&line1);
             let bm = wb.bookmark_at(&tab.rel_path, line1);
@@ -1361,14 +1554,14 @@ impl EditorView {
                     Rgb::hex(color).set(cr);
                     if hunk.kind == GutterChangeKind::Deleted {
                         let extra = if emphasized { 1.5 } else { 0.0 };
-                        cr.move_to(g.diff_x - 1.0 - extra, y + m.line_h - 4.0 - extra);
-                        cr.line_to(g.diff_x + 4.5 + extra, y + m.line_h);
-                        cr.line_to(g.diff_x - 1.0 - extra, y + m.line_h + 4.0 + extra);
+                        cr.move_to(g.diff_x - 1.0 - extra, y + line_px - 4.0 - extra);
+                        cr.line_to(g.diff_x + 4.5 + extra, y + line_px);
+                        cr.line_to(g.diff_x - 1.0 - extra, y + line_px + 4.0 + extra);
                         cr.close_path();
                     } else {
                         let w = if emphasized { 5.0 } else { 3.0 };
                         let x = if emphasized { g.diff_x - 1.0 } else { g.diff_x };
-                        cr.rectangle(x, y, w, m.line_h);
+                        cr.rectangle(x, y, w, line_px);
                     }
                     let _ = cr.fill();
                 }
@@ -1429,7 +1622,7 @@ impl EditorView {
                     m.line_h,
                 );
                 cr.clip();
-                let (layout, _) = self.line_layout(wb, tab, *line0);
+                let (layout, _) = self.line_layout(wb, tab, *line0, None);
                 gtk::render_layout(&sc, cr, base_x, y + m.text_dy, &layout);
                 let _ = cr.restore();
             }
@@ -1802,37 +1995,202 @@ impl EditorView {
         }
     }
 
+    fn rows_key(
+        &self,
+        wb: &WorkbenchState,
+        tab: &OpenTab,
+        scroll_line: usize,
+        wrap: f64,
+    ) -> RowsKey {
+        use std::hash::{Hash, Hasher};
+        let line_h = self.metrics.get().line_h;
+        let (path, version) = (tab.rel_path.clone(), tab.doc.content_version());
+        let tab_size = wb.settings.editor.indent_for(tab.doc.language.id()).0;
+        let mut folds = std::collections::hash_map::DefaultHasher::new();
+        tab.doc
+            .folds
+            .collapsed_starts()
+            .for_each(|l| l.hash(&mut folds));
+        let (wrap, line_h) = (wrap.to_bits(), line_h.to_bits());
+        (
+            path,
+            version,
+            scroll_line,
+            wrap,
+            line_h,
+            tab_size,
+            folds.finish(),
+        )
+    }
+
+    /// The lines `draw_pane` last put in `canvas`, if it drew this state with soft wrap.
+    fn painted_rows(
+        &self,
+        wb: &WorkbenchState,
+        (tab, canvas): (&OpenTab, &gtk::DrawingArea),
+        scroll_line: usize,
+        wrap: Option<f64>,
+    ) -> Option<Vec<(usize, f64, f64)>> {
+        let key = self.rows_key(wb, tab, scroll_line, wrap?);
+        let cache = if canvas == &self.split_canvas {
+            &self.split_painted_rows
+        } else {
+            &self.painted_rows
+        };
+        let cache = cache.borrow();
+        cache
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, rows)| rows.clone())
+    }
+
+    /// The buffer line at `y` in `canvas` scrolled to `scroll_line`, and the y of its first row
+    /// (lines take several rows with soft wrap). Above the first row it is the line before it;
+    /// below the last, the last line.
+    fn line_at_y(
+        &self,
+        wb: &WorkbenchState,
+        tab: &OpenTab,
+        canvas: &gtk::DrawingArea,
+        scroll_line: usize,
+        y: f64,
+    ) -> Option<(usize, f64)> {
+        let m = self.metrics.get();
+        let wrap = self.wrap_width(wb, tab, canvas);
+        if y >= 0.0 {
+            let painted = self.painted_rows(wb, (tab, canvas), scroll_line, wrap);
+            if let Some(&(line0, top, _)) = painted
+                .as_deref()
+                .and_then(|rows| rows.iter().find(|&&(_, top, h)| y < top + h))
+            {
+                return Some((line0, top));
+            }
+        }
+        let vis = visible_buffer_lines(tab);
+        let start = buffer_line_to_vis_row(&vis, scroll_line);
+        if y < 0.0 {
+            let top = if start == 0 { 0.0 } else { -m.line_h };
+            return vis.get(start.saturating_sub(1)).map(|&l| (l, top));
+        }
+        let mut top = 0.0;
+        let mut last = None;
+        for &line0 in vis.get(start..).unwrap_or_default() {
+            let rows = match wrap {
+                Some(_) => self.line_layout(wb, tab, line0, wrap).0.line_count().max(1),
+                None => 1,
+            };
+            let bottom = top + f64::from(rows) * m.line_h;
+            if y < bottom {
+                return Some((line0, top));
+            }
+            last = Some((line0, top));
+            top = bottom;
+        }
+        last
+    }
+
+    /// The folded line whose fold pill (past the end of its last row) is at `(x, y)`.
+    fn folded_line_end_hit(
+        &self,
+        wb: &WorkbenchState,
+        tab: &OpenTab,
+        canvas: &gtk::DrawingArea,
+        scroll_line: usize,
+        scroll_x: f64,
+        (x, y): (f64, f64),
+    ) -> Option<usize> {
+        let (line0, top) = self.line_at_y(wb, tab, canvas, scroll_line, y)?;
+        if !tab.doc.folds.is_folded(line0) {
+            return None;
+        }
+        let alloc = canvas.allocation();
+        let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
+        let (layout, text) = self.line_layout(wb, tab, line0, self.wrap_width(wb, tab, canvas));
+        let (row, end) = row_x(&layout, text.len());
+        let m = self.metrics.get();
+        let scroll_x = if wb.settings.editor.word_wrap {
+            0.0
+        } else {
+            scroll_x
+        };
+        let on_last_row = y >= top + row as f64 * m.line_h;
+        (on_last_row && x >= g.text_x - scroll_x + end + 4.0).then_some(line0)
+    }
+
+    /// The y of the first row of `line0` in `canvas` scrolled to `scroll_line`, if it is at or
+    /// below the top and starts on screen.
+    fn line_top(
+        &self,
+        wb: &WorkbenchState,
+        (tab, vis): (&OpenTab, &[usize]),
+        canvas: &gtk::DrawingArea,
+        scroll_line: usize,
+        line0: usize,
+    ) -> Option<f64> {
+        let m = self.metrics.get();
+        let height = canvas.allocation().height() as f64;
+        let start = buffer_line_to_vis_row(vis, scroll_line);
+        let wrap = self.wrap_width(wb, tab, canvas);
+        if let Some(rows) = self.painted_rows(wb, (tab, canvas), scroll_line, wrap) {
+            if let Some(&(_, top, _)) = rows.iter().find(|&&(l, _, _)| l == line0) {
+                return Some(top);
+            }
+        }
+        let mut top = 0.0;
+        for &line in vis.get(start..).unwrap_or_default() {
+            if line == line0 {
+                return Some(top);
+            }
+            if top >= height {
+                return None;
+            }
+            let rows = match wrap {
+                Some(_) => self.line_layout(wb, tab, line, wrap).0.line_count().max(1),
+                None => 1,
+            };
+            top += f64::from(rows) * m.line_h;
+        }
+        None
+    }
+
+    /// The byte offset at `(x, y)` in `canvas` scrolled to `scroll_line` and `scroll_x`.
+    fn offset_in(
+        &self,
+        wb: &WorkbenchState,
+        tab: &OpenTab,
+        canvas: &gtk::DrawingArea,
+        (scroll_line, scroll_x): (usize, f64),
+        (x, y): (f64, f64),
+    ) -> Option<usize> {
+        let alloc = canvas.allocation();
+        let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
+        let (line0, top) = self.line_at_y(wb, tab, canvas, scroll_line, y)?;
+        let wrap = self.wrap_width(wb, tab, canvas);
+        let scroll_x = if wrap.is_some() { 0.0 } else { scroll_x };
+        let (layout, text) = self.line_layout(wb, tab, line0, wrap);
+        // The row on the editor's grid, as `render_rows` draws it.
+        let rows = layout.line_count().max(1);
+        let m = self.metrics.get();
+        let row = (((y - top) / m.line_h).floor().max(0.0) as i32).min(rows - 1);
+        let row_line = layout.line_readonly(row)?;
+        let px = ((x - g.text_x + scroll_x).max(0.0) * pango::SCALE as f64) as i32;
+        let byte = hit_byte(&layout, &row_line, row + 1 < rows, row_line.x_to_index(px));
+        Some(tab.doc.buffer.line_to_byte(line0) + byte.min(text.len()))
+    }
+
     fn split_buffer_line_at_y(&self, wb: &WorkbenchState, y: f64) -> Option<usize> {
         let sec_idx = wb.secondary_tab.unwrap_or(wb.active_tab);
         let tab = wb.open_tabs.get(sec_idx)?;
-        let m = self.metrics.get();
-        let vis = visible_buffer_lines(tab);
-        let start_vis = buffer_line_to_vis_row(&vis, self.split_scroll_line.get());
-        let row = (y / m.line_h).floor();
-        let vis_idx = if row < 0.0 {
-            start_vis.saturating_sub(1)
-        } else {
-            (start_vis + row as usize).min(vis.len().saturating_sub(1))
-        };
-        vis.get(vis_idx).copied()
+        let scroll = self.split_scroll_line.get();
+        self.line_at_y(wb, tab, &self.split_canvas, scroll, y)
+            .map(|(line0, _)| line0)
     }
 
     fn split_offset_at(&self, wb: &WorkbenchState, x: f64, y: f64) -> Option<usize> {
         let sec_idx = wb.secondary_tab.unwrap_or(wb.active_tab);
         let tab = wb.open_tabs.get(sec_idx)?;
-        let alloc = self.split_canvas.allocation();
-        let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
-        let line0 = self.split_buffer_line_at_y(wb, y)?;
-        let (layout, text) = self.line_layout(wb, tab, line0);
-        let px = ((x - g.text_x + self.split_scroll_x.get()).max(0.0) * pango::SCALE as f64) as i32;
-        let (_inside, index, trailing) = layout.xy_to_index(px, 0);
-        let mut byte = (index.max(0) as usize).min(text.len());
-        if trailing > 0 {
-            if let Some(ch) = text[byte..].chars().next() {
-                byte += ch.len_utf8();
-            }
-        }
-        Some(tab.doc.buffer.line_to_byte(line0) + byte.min(text.len()))
+        let scroll = (self.split_scroll_line.get(), self.split_scroll_x.get());
+        self.offset_in(wb, tab, &self.split_canvas, scroll, (x, y))
     }
 
     fn split_minimap_scroll(&self, wb: &WorkbenchState, y: f64) {
@@ -1871,6 +2229,107 @@ impl EditorView {
         }
     }
 
+    /// With soft wrap, Up and Down move the active tab's carets by one row, which may stay in
+    /// the same buffer line, keeping their x. Returns false, moving nothing, with soft wrap off.
+    pub(crate) fn move_by_row(&self, wb: &mut WorkbenchState, up: bool, extend: bool) -> bool {
+        let canvas = self.pane_canvas();
+        let Some(tab) = wb.active_tab() else {
+            return false;
+        };
+        let Some(wrap) = self.wrap_width(wb, tab, canvas) else {
+            return false;
+        };
+        let buffer = &tab.doc.buffer;
+        let vis = visible_buffer_lines(tab);
+        let layout_of = |line: usize| self.line_layout(wb, tab, line, Some(wrap)).0;
+        let rows_of = |layout: &pango::Layout| layout.line_count().max(1) as usize;
+        let scale = pango::SCALE as f64;
+        let primary = tab.doc.cursors.primary_index();
+        let mut moved = Vec::new();
+        for (i, sel) in tab.doc.cursors.selections().iter().enumerate() {
+            let line = buffer.byte_to_line(sel.head);
+            let layout = layout_of(line);
+            let col = (sel.head - buffer.line_to_byte(line)).min(layout.text().len());
+            let (row, x) = row_x(&layout, col);
+            let next = buffer_line_to_vis_row(&vis, line);
+            let target = match (up, row) {
+                (true, 0) => next
+                    .checked_sub(1)
+                    .and_then(|v| vis.get(v))
+                    .map(|&l| (l, layout_of(l)))
+                    .map(|(l, lay)| {
+                        let last = rows_of(&lay) - 1;
+                        (l, lay, last)
+                    }),
+                (true, row) => Some((line, layout, row - 1)),
+                (false, row) if row + 1 < rows_of(&layout) => Some((line, layout, row + 1)),
+                (false, _) => vis.get(next + 1).map(|&l| (l, layout_of(l), 0)),
+            };
+            // At the first or last row of the text the caret stays.
+            let head = target.map_or(sel.head, |(l, lay, r)| {
+                let Some(row_line) = lay.line_readonly(r as i32) else {
+                    return sel.head;
+                };
+                let hit = row_line.x_to_index((x * scale) as i32);
+                let byte = hit_byte(&lay, &row_line, r + 1 < rows_of(&lay), hit);
+                buffer.line_to_byte(l) + byte.min(lay.text().len())
+            });
+            let anchor = if extend { sel.anchor } else { head };
+            moved.push((i == primary, Selection::new(anchor, head)));
+        }
+        // The primary caret goes last, which `CursorSet::from_selections` takes as primary.
+        moved.sort_by_key(|(is_primary, _)| *is_primary);
+        if let Some(tab) = wb.active_tab_mut() {
+            tab.doc.cursors =
+                CursorSet::from_selections(moved.into_iter().map(|(_, s)| s).collect());
+        }
+        true
+    }
+
+    /// With soft wrap: the scroll line that shows the primary caret of `tab` in `canvas`, with a
+    /// row under it, when `scroll_line` does not; the caret's line goes to the top when it is
+    /// above, else the pane scrolls down just enough.
+    fn wrapped_scroll_for_caret(
+        &self,
+        wb: &WorkbenchState,
+        tab: &OpenTab,
+        canvas: &gtk::DrawingArea,
+        scroll_line: usize,
+    ) -> Option<usize> {
+        let wrap = self.wrap_width(wb, tab, canvas);
+        let m = self.metrics.get();
+        let height = canvas.allocation().height() as f64;
+        let head = tab.doc.cursors.primary().head;
+        let line = tab.doc.buffer.byte_to_line(head);
+        let (layout, text) = self.line_layout(wb, tab, line, wrap);
+        let col = (head - tab.doc.buffer.line_to_byte(line)).min(text.len());
+        let (row, _) = row_x(&layout, col);
+        let vis = visible_buffer_lines(tab);
+        let cur = buffer_line_to_vis_row(&vis, line);
+        if cur < buffer_line_to_vis_row(&vis, scroll_line) {
+            return vis.get(cur).copied();
+        }
+        let needed = (row + 2) as f64 * m.line_h;
+        let fits = self
+            .line_top(wb, (tab, &vis), canvas, scroll_line, line)
+            .is_some_and(|top| top + needed <= height);
+        if fits {
+            return None;
+        }
+        let mut first = cur;
+        let mut used = needed;
+        while first > 0 {
+            let above = self.line_layout(wb, tab, vis[first - 1], wrap).0;
+            let h = f64::from(above.line_count().max(1)) * m.line_h;
+            if used + h > height {
+                break;
+            }
+            used += h;
+            first -= 1;
+        }
+        Some(vis[first])
+    }
+
     pub fn reveal_split_caret(&self, wb: &WorkbenchState) {
         let sec_idx = wb.secondary_tab.unwrap_or(wb.active_tab);
         let Some(tab) = wb.open_tabs.get(sec_idx) else {
@@ -1882,8 +2341,16 @@ impl EditorView {
         let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
         let head = tab.doc.cursors.primary().head;
         let line = tab.doc.buffer.byte_to_line(head);
+        if wb.settings.editor.word_wrap {
+            self.split_scroll_x.set(0.0);
+            let scroll = self.split_scroll_line.get();
+            if let Some(line) = self.wrapped_scroll_for_caret(wb, tab, &self.split_canvas, scroll) {
+                self.split_scroll_line.set(line);
+            }
+            return;
+        }
         let byte_in_line = head - tab.doc.buffer.line_to_byte(line);
-        let (layout, _) = self.line_layout(wb, tab, line);
+        let (layout, _) = self.line_layout(wb, tab, line, None);
         let caret_x = Self::x_of(&layout, byte_in_line);
         let text_w = (g.text_right - g.text_x).max(m.char_w * 8.0);
         let sx = self.split_scroll_x.get();
@@ -2046,34 +2513,15 @@ impl EditorView {
 
     fn buffer_line_at_y(&self, wb: &WorkbenchState, y: f64) -> Option<usize> {
         let tab = wb.active_tab()?;
-        let m = self.metrics.get();
-        let vis = visible_buffer_lines(tab);
-        let start_vis = buffer_line_to_vis_row(&vis, tab.scroll_line);
-        let row = (y / m.line_h).floor();
-        let vis_idx = if row < 0.0 {
-            start_vis.saturating_sub(1)
-        } else {
-            (start_vis + row as usize).min(vis.len().saturating_sub(1))
-        };
-        vis.get(vis_idx).copied()
+        self.line_at_y(wb, tab, &self.canvas, tab.scroll_line, y)
+            .map(|(line0, _)| line0)
     }
 
     /// Maps a pointer position to a document byte offset (fold-aware).
     fn offset_at(&self, wb: &WorkbenchState, x: f64, y: f64) -> Option<usize> {
         let tab = wb.active_tab()?;
-        let alloc = self.canvas.allocation();
-        let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
-        let line0 = self.buffer_line_at_y(wb, y)?;
-        let (layout, text) = self.line_layout(wb, tab, line0);
-        let px = ((x - g.text_x + self.scroll_x.get()).max(0.0) * pango::SCALE as f64) as i32;
-        let (_inside, index, trailing) = layout.xy_to_index(px, 0);
-        let mut byte = (index.max(0) as usize).min(text.len());
-        if trailing > 0 {
-            if let Some(ch) = text[byte..].chars().next() {
-                byte += ch.len_utf8();
-            }
-        }
-        Some(tab.doc.buffer.line_to_byte(line0) + byte.min(text.len()))
+        let scroll = (tab.scroll_line, self.scroll_x.get());
+        self.offset_in(wb, tab, &self.canvas, scroll, (x, y))
     }
 
     fn gutter_line_at(&self, wb: &WorkbenchState, y: f64) -> Option<usize> {
@@ -2111,11 +2559,19 @@ impl EditorView {
             }
         }
         let Some(tab) = wb.active_tab() else { return };
+        if wb.settings.editor.word_wrap {
+            self.scroll_x.set(0.0);
+            let scroll = self.wrapped_scroll_for_caret(wb, tab, &self.canvas, tab.scroll_line);
+            if let (Some(line), Some(tab)) = (scroll, wb.active_tab_mut()) {
+                tab.scroll_line = line;
+            }
+            return;
+        }
         let g = self.geo(wb, Some(tab), alloc.width() as f64, alloc.height() as f64);
         let head = tab.doc.cursors.primary().head;
         let line = tab.doc.buffer.byte_to_line(head);
         let byte_in_line = head - tab.doc.buffer.line_to_byte(line);
-        let (layout, _) = self.line_layout(wb, tab, line);
+        let (layout, _) = self.line_layout(wb, tab, line, None);
         let caret_x = Self::x_of(&layout, byte_in_line);
 
         let text_w = (g.text_right - g.text_x).max(m.char_w * 8.0);
@@ -2232,10 +2688,14 @@ impl EditorView {
             self.split_scroll_line.get()
         };
         let start_vis = buffer_line_to_vis_row(&vis, scroll);
-        let target_vis = buffer_line_to_vis_row(&vis, hunk.start_line.saturating_sub(1) as usize);
-        let row = target_vis.saturating_sub(start_vis);
-        let y =
-            (row as f64 * m.line_h).clamp(4.0, (alloc.height() as f64 - m.line_h - 4.0).max(4.0));
+        let target = hunk.start_line.saturating_sub(1) as usize;
+        let top = if buffer_line_to_vis_row(&vis, target) < start_vis {
+            0.0
+        } else {
+            self.line_top(wb, (tab, &vis), canvas, scroll, target)
+                .unwrap_or(alloc.height() as f64)
+        };
+        let y = top.clamp(4.0, (alloc.height() as f64 - m.line_h - 4.0).max(4.0));
         Some(gdk::Rectangle::new(
             (g.diff_x + 4.0) as i32,
             y as i32,
@@ -2439,7 +2899,8 @@ pub(crate) fn connect(app: &Rc<App>) {
             let cur = ed.split_scroll_line.get() as f64;
             ed.split_scroll_line
                 .set((cur + whole).clamp(0.0, max as f64) as usize);
-            if dx != 0.0 {
+            // Soft wrap fits every row in the pane: there is nothing to scroll sideways.
+            if dx != 0.0 && !app.state.borrow().settings.editor.word_wrap {
                 ed.split_scroll_x
                     .set((ed.split_scroll_x.get() + dx * m.char_w * 6.0).max(0.0));
             }
@@ -2604,24 +3065,17 @@ pub(crate) fn connect(app: &Rc<App>) {
                             }
                         }
                         PointerZone::Text | PointerZone::Link => {
-                            let clicked_folded = ed.split_buffer_line_at_y(&wb, y).and_then(|l0| {
-                                let tab = wb.open_tabs.get(sec_idx)?;
-                                if tab.doc.folds.is_folded(l0) {
-                                    let alloc = ed.split_canvas.allocation();
-                                    let g = ed.geo(
-                                        &wb,
-                                        Some(tab),
-                                        alloc.width() as f64,
-                                        alloc.height() as f64,
-                                    );
-                                    let (layout, text) = ed.line_layout(&wb, tab, l0);
-                                    let end_x = g.text_x - ed.split_scroll_x.get()
-                                        + EditorView::x_of(&layout, text.len());
-                                    if x >= end_x + 4.0 {
-                                        return Some(l0);
-                                    }
-                                }
-                                None
+                            let clicked_folded = wb.open_tabs.get(sec_idx).and_then(|tab| {
+                                let canvas = &ed.split_canvas;
+                                let scroll = ed.split_scroll_line.get();
+                                ed.folded_line_end_hit(
+                                    &wb,
+                                    tab,
+                                    canvas,
+                                    scroll,
+                                    ed.split_scroll_x.get(),
+                                    (x, y),
+                                )
                             });
                             if let Some(l0) = clicked_folded {
                                 wb.open_tabs[sec_idx].doc.folds.toggle(l0);
@@ -2992,24 +3446,9 @@ pub(crate) fn connect(app: &Rc<App>) {
                     }
                     PointerZone::Text | PointerZone::Link => {
                         // Clicking past line end on a folded line unfolds it!
-                        let clicked_folded = ed.buffer_line_at_y(&wb, y).and_then(|l0| {
-                            let tab = wb.active_tab()?;
-                            if tab.doc.folds.is_folded(l0) {
-                                let alloc = ed.canvas.allocation();
-                                let g = ed.geo(
-                                    &wb,
-                                    Some(tab),
-                                    alloc.width() as f64,
-                                    alloc.height() as f64,
-                                );
-                                let (layout, text) = ed.line_layout(&wb, tab, l0);
-                                let end_x = g.text_x - ed.scroll_x.get()
-                                    + EditorView::x_of(&layout, text.len());
-                                if x >= end_x + 4.0 {
-                                    return Some(l0);
-                                }
-                            }
-                            None
+                        let clicked_folded = wb.active_tab().and_then(|tab| {
+                            let scroll = (tab.scroll_line, ed.scroll_x.get());
+                            ed.folded_line_end_hit(&wb, tab, &ed.canvas, scroll.0, scroll.1, (x, y))
                         });
                         if let Some(l0) = clicked_folded {
                             wb.toggle_fold_at_line(l0);
@@ -3277,7 +3716,8 @@ pub(crate) fn connect(app: &Rc<App>) {
                     tab.scroll_line = (tab.scroll_line as f64 + whole).clamp(0.0, max) as usize;
                 }
             }
-            if dx != 0.0 {
+            // Soft wrap fits every row in the pane: there is nothing to scroll sideways.
+            if dx != 0.0 && !app.state.borrow().settings.editor.word_wrap {
                 ed.scroll_x
                     .set((ed.scroll_x.get() + dx * m.char_w * 6.0).max(0.0));
             }
@@ -4001,7 +4441,13 @@ fn handle_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
             _ => MoveDirection::LineEnd,
         };
         let mut wb = app.state.borrow_mut();
-        wb.move_cursor(dir, shift);
+        let by_row = matches!(dir, MoveDirection::Up | MoveDirection::Down)
+            && app
+                .editor
+                .move_by_row(&mut wb, dir == MoveDirection::Up, shift);
+        if !by_row {
+            wb.move_cursor(dir, shift);
+        }
         if let Some(tab) = wb.active_tab_mut() {
             tab.doc.reset_selection_history();
         }
