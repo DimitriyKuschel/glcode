@@ -67,6 +67,11 @@ pub struct EditorSettings {
     /// `format_on_save`, which GLCode never applied but wrote as `true` into every settings
     /// file: reading that key would have turned formatting on for everyone.
     pub reformat_on_save: bool,
+    /// Strip spaces and tabs from line ends on Save and Save All, except on caret lines and
+    /// in Markdown.
+    pub trim_trailing_whitespace: bool,
+    /// End a non-empty file with a line break on Save and Save All.
+    pub insert_final_newline: bool,
     pub auto_save_ms: u64,
     pub word_wrap: bool,
 }
@@ -163,6 +168,8 @@ impl Default for EditorSettings {
             inlay_hints: true,
             inline_blame: true,
             reformat_on_save: false,
+            trim_trailing_whitespace: false,
+            insert_final_newline: false,
             auto_save_ms: 1500,
             word_wrap: false,
         }
@@ -442,6 +449,24 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             title: "Reformat Code on Save".into(),
             description:
                 "Reformat a file with its language server or formatter on Save and Save All".into(),
+            value_type: "boolean".into(),
+            default_value: "false".into(),
+        },
+        SettingDescriptor {
+            key: "editor.trim_trailing_whitespace".into(),
+            category: "Editor".into(),
+            title: "Remove Trailing Spaces on Save".into(),
+            description: "Strip spaces and tabs from line ends on Save and Save All, except on \
+                          caret lines and in Markdown"
+                .into(),
+            value_type: "boolean".into(),
+            default_value: "false".into(),
+        },
+        SettingDescriptor {
+            key: "editor.insert_final_newline".into(),
+            category: "Editor".into(),
+            title: "Add a Line Break at the End of the File on Save".into(),
+            description: "End a non-empty file with a line break on Save and Save All".into(),
             value_type: "boolean".into(),
             default_value: "false".into(),
         },

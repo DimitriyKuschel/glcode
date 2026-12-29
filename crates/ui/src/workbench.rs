@@ -1642,10 +1642,11 @@ impl WorkbenchState {
             .collect()
     }
 
-    /// Save: with `editor.reformat_on_save` the file is reformatted first.
+    /// Save: the file is first reformatted and cleaned up as the On Save settings ask
+    /// ([`Self::prepare_save`]).
     pub fn save_active_file(&mut self) -> Result<(), String> {
         let idx = self.active_tab;
-        let not_reformatted = self.reformat_before_save(idx);
+        let not_reformatted = self.prepare_save(idx);
         self.save_tab(idx)?;
         if let (Some(error), Some(tab)) = (not_reformatted, self.open_tabs.get(idx)) {
             self.status_message = self.l10n.t_args(
@@ -1656,15 +1657,16 @@ impl WorkbenchState {
         Ok(())
     }
 
-    /// Save All: with `editor.reformat_on_save` every modified file is reformatted first.
-    /// Auto-save calls [`Self::save_all_dirty_files`] and never reformats: it runs while you type.
+    /// Save All: every modified file is first reformatted and cleaned up as the On Save settings
+    /// ask ([`Self::prepare_save`]). Auto-save calls [`Self::save_all_dirty_files`] and changes
+    /// nothing: it runs while you type.
     pub fn save_all_files(&mut self) -> SaveAllReport {
         let mut not_reformatted = None;
         for idx in 0..self.open_tabs.len() {
             if !self.open_tabs[idx].doc.dirty {
                 continue;
             }
-            if let Some(error) = self.reformat_before_save(idx) {
+            if let Some(error) = self.prepare_save(idx) {
                 not_reformatted.get_or_insert((self.open_tabs[idx].rel_path.clone(), error));
             }
         }
@@ -4868,18 +4870,31 @@ impl WorkbenchState {
         Ok(())
     }
 
-    /// Reformats the tab at `idx` before Save or Save All when `editor.reformat_on_save` is on,
-    /// with its language server or external formatter only: the built-in formatter guesses, and
-    /// saving must not change code it cannot parse. Returns the reason when the file was not
-    /// reformatted (the formatter rejected it); it is saved as it is.
-    fn reformat_before_save(&mut self, idx: usize) -> Option<String> {
-        if !self.settings.editor.reformat_on_save {
-            return None;
+    /// Applies the On Save settings to the tab at `idx` before Save or Save All.
+    ///
+    /// `editor.reformat_on_save` reformats with the language server or external formatter only:
+    /// the built-in formatter guesses, and saving must not change code it cannot parse.
+    /// `editor.trim_trailing_whitespace` and `editor.insert_final_newline` then clean up line
+    /// ends. Returns the reason when the file was not reformatted (the formatter rejected it);
+    /// it is saved without that step.
+    fn prepare_save(&mut self, idx: usize) -> Option<String> {
+        let editor = &self.settings.editor;
+        let (trim, final_newline) = (editor.trim_trailing_whitespace, editor.insert_final_newline);
+        let not_reformatted = if editor.reformat_on_save {
+            match self.format_tab(idx, false) {
+                Ok(FormatOutcome::Rejected(error)) | Err(error) => Some(error),
+                Ok(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(tab) = self.open_tabs.get_mut(idx) {
+            if (trim || final_newline) && !tab.doc.is_large_file() && !tab.doc.read_only {
+                // The save sends the new text to the language server.
+                let _ = tab.doc.clean_up_whitespace(trim, final_newline, now_ms());
+            }
         }
-        match self.format_tab(idx, false) {
-            Ok(FormatOutcome::Rejected(error)) | Err(error) => Some(error),
-            Ok(_) => None,
-        }
+        not_reformatted
     }
 
     /// JetBrains `Ctrl+Alt+O` — Optimize Imports (remove unused, deduplicate, sort/group).

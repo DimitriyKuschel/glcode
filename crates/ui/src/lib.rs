@@ -320,6 +320,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `editor.trim_trailing_whitespace` and `editor.insert_final_newline`: off by default;
+    /// Save and Save All apply them, auto-save does not.
+    #[test]
+    fn whitespace_cleanup_runs_on_save_and_save_all_only() {
+        let dir = std::env::temp_dir().join(format!("glcode-trim-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = || std::fs::read_to_string(dir.join("notes.txt")).unwrap();
+        let mut wb = WorkbenchState::open_workspace(&dir).unwrap();
+        let reset = |wb: &mut WorkbenchState| {
+            std::fs::write(dir.join("notes.txt"), "a  \nb\t").unwrap();
+            while !wb.open_tabs.is_empty() {
+                wb.close_tab(0);
+            }
+            wb.open_file("notes.txt", Some(1)).unwrap();
+            // Edit line 2 and leave the caret there: line 1 is not the caret line.
+            let doc = &mut wb.active_tab_mut().unwrap().doc;
+            doc.cursors = glcode_editor::CursorSet::new(doc.buffer.len_bytes());
+            wb.type_text("c").unwrap();
+        };
+
+        let editor = &glcode_core::settings::Settings::default().editor;
+        assert!(!editor.trim_trailing_whitespace && !editor.insert_final_newline);
+        reset(&mut wb);
+        wb.save_active_file().unwrap();
+        assert_eq!(disk(), "a  \nb\tc", "off by default");
+
+        wb.settings.editor.trim_trailing_whitespace = true;
+        wb.settings.editor.insert_final_newline = true;
+        reset(&mut wb);
+        wb.save_active_file().unwrap();
+        assert_eq!(disk(), "a\nb\tc\n");
+        assert!(!wb.active_tab().unwrap().doc.dirty);
+
+        reset(&mut wb);
+        assert!(wb.save_all_dirty_files().failed.is_empty());
+        assert_eq!(disk(), "a  \nb\tc", "auto-save changes nothing");
+        wb.type_text("d").unwrap();
+        assert!(wb.save_all_files().failed.is_empty());
+        assert_eq!(disk(), "a\nb\tcd\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reformat_keeps_files_the_external_formatter_accepts() {
         use glcode_editor::EditorLanguage;

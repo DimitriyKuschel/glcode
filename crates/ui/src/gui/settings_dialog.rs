@@ -1,5 +1,5 @@
 //! Settings dialog for text in the interface, the editor and the terminal: font, size, line
-//! height, indentation, the editor's right margin, reformatting on save and the terminal's
+//! height, indentation, the editor's right margin, actions on save and the terminal's
 //! scrollback. A change applies to the window, the open editors and terminals at
 //! once and is saved to the user's `settings.toml`. An option that the project's
 //! `.glcode/settings.toml` sets is shown read-only, with a note: the project's value wins over
@@ -180,6 +180,14 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     reformat_on_save.set_active(s.editor.reformat_on_save);
     reformat_on_save.set_tooltip_text(Some(&app.t("settings-reformat-on-save-hint")));
     form.row("editor.reformat_on_save", "", &reformat_on_save);
+    let trim_whitespace = gtk::CheckButton::with_label(&app.t("settings-trim-whitespace"));
+    trim_whitespace.set_active(s.editor.trim_trailing_whitespace);
+    trim_whitespace.set_tooltip_text(Some(&app.t("settings-trim-whitespace-hint")));
+    form.row("editor.trim_trailing_whitespace", "", &trim_whitespace);
+    let final_newline = gtk::CheckButton::with_label(&app.t("settings-final-newline"));
+    final_newline.set_active(s.editor.insert_final_newline);
+    final_newline.set_tooltip_text(Some(&app.t("settings-final-newline-hint")));
+    form.row("editor.insert_final_newline", "", &final_newline);
 
     // The rows scroll when they would make the dialog taller than the screen; Reset to
     // Defaults and Close stay below them.
@@ -302,6 +310,18 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         });
     }
     {
+        let ed = writer.clone();
+        trim_whitespace.connect_toggled(move |chk| {
+            ed.change(|s| &mut s.editor.trim_trailing_whitespace, chk.is_active())
+        });
+    }
+    {
+        let ed = writer.clone();
+        final_newline.connect_toggled(move |chk| {
+            ed.change(|s| &mut s.editor.insert_final_newline, chk.is_active())
+        });
+    }
+    {
         let combos = [editor_family.clone(), terminal_family.clone()];
         all_fonts_check.connect_toggled(move |chk| {
             let fonts = if chk.is_active() {
@@ -350,6 +370,8 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         for (check, value) in [
             (&insert_spaces, e.insert_spaces),
             (&reformat_on_save, e.reformat_on_save),
+            (&trim_whitespace, e.trim_trailing_whitespace),
+            (&final_newline, e.insert_final_newline),
         ] {
             if check.is_sensitive() {
                 check.set_active(value);
