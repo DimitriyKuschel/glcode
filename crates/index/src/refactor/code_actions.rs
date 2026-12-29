@@ -25,6 +25,8 @@
 //!   Wrap/Unwrap Arguments, Generate Doc Comment.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -1387,6 +1389,28 @@ pub fn plan_rename_symbol(
         caret_qualifier,
         owner.as_deref(),
     ];
+    // Module paths that may lead to a top-level symbol: its file and directories (an index file
+    // re-exports them), or the module that the caret's file imports it from.
+    let caret_imports = imports(&content, &mask, lang);
+    let at_import = caret_imports
+        .iter()
+        .any(|i| i.statement.contains(&sym_start));
+    let own_paths: Vec<&str> = dir
+        .split('/')
+        .chain(file_name.split('.').next())
+        .chain(
+            caret_imports
+                .into_iter()
+                .filter(|import| {
+                    if at_import {
+                        import.statement.contains(&sym_start)
+                    } else {
+                        import.binds(&old_name)
+                    }
+                })
+                .filter_map(|import| import.module),
+        )
+        .collect();
     let target_files: Vec<&String> = snapshot
         .files
         .iter()
@@ -1414,6 +1438,20 @@ pub fn plan_rename_symbol(
             });
         }
         let imported = imported_module_names(&text, Language::from_path(file));
+        // A top-level name imported from another module is that module's symbol, and so is the
+        // name in an import from there (`import { load as other } from 'lib'`).
+        let file_imports = if owner.is_none() {
+            imports(&text, &members.mask, Language::from_path(file))
+        } else {
+            Vec::new()
+        };
+        let is_foreign = |import: &Import| import.module.is_some_and(|m| !own_paths.contains(&m));
+        let imported_elsewhere = file_imports
+            .iter()
+            .any(|i| i.binds(&old_name) && is_foreign(i))
+            && !file_imports
+                .iter()
+                .any(|i| i.binds(&old_name) && !is_foreign(i));
         // A Go type has methods in any file of its package.
         let same_module = file == rel_path
             || lang == Language::Go && file.rsplit_once('/').map_or("", |(d, _)| d) == dir;
@@ -1433,7 +1471,19 @@ pub fn plan_rename_symbol(
                         Some(ty) => {
                             same_module && [qualifier, found_owner].contains(&Some(ty.as_str()))
                         }
-                        None => found_owner.is_none() && !is_member,
+                        None => {
+                            let in_import = |foreign: bool| {
+                                file_imports
+                                    .iter()
+                                    .any(|i| is_foreign(i) == foreign && i.statement.contains(&s))
+                            };
+                            // An import from the symbol's module names it, also next to an
+                            // import of the same name from elsewhere (`{ load as a } from './a'`).
+                            found_owner.is_none()
+                                && !is_member
+                                && (!imported_elsewhere || in_import(false))
+                                && !in_import(true)
+                        }
                     };
             if !certain
                 && qualifier.is_some_and(|q| imported.contains(q) && !own_module.contains(&Some(q)))
@@ -1478,6 +1528,102 @@ fn php_property_name(content: &str, name: String, at: usize, lang: Language) -> 
     }
 }
 
+/// An import statement: the last part of its module path (`./lib/loader.js` and `app.loader`
+/// give `loader`, `./loader/index` and the alias `#loader` give `loader`; `None` for `'.'`), and
+/// the names it binds in the file (`import { a as b }` binds `b`).
+struct Import<'a> {
+    module: Option<&'a str>,
+    statement: Range<usize>,
+    names: Vec<String>,
+}
+
+impl Import<'_> {
+    fn binds(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+}
+
+/// The imports of names in `text`, for TypeScript/JavaScript and Python, where a module path
+/// names the module's file. Other languages re-export or use namespaces that do not.
+fn imports<'a>(text: &'a str, mask: &[bool], lang: Language) -> Vec<Import<'a>> {
+    static JS: OnceLock<regex::Regex> = OnceLock::new();
+    static PY: OnceLock<regex::Regex> = OnceLock::new();
+    let (re, names_group, module_group) = match lang {
+        Language::TypeScript | Language::JavaScript => (
+            JS.get_or_init(|| {
+                regex::Regex::new(
+                    r#"\b(?:import|export)\s+(?:type\s+)?((?:[\w$]+\s*,?\s*)?(?:\{[^{}]*\}|\*\s*as\s+[\w$]+)?)\s*from\s*['"]([^'"]+)['"]"#,
+                )
+                .expect("valid regex")
+            }),
+            1,
+            2,
+        ),
+        Language::Python => (
+            PY.get_or_init(|| {
+                regex::Regex::new(
+                    r"(?m)^[ \t]*from[ \t]+([.\w]+)[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)",
+                )
+                .expect("valid regex")
+            }),
+            2,
+            1,
+        ),
+        _ => return Vec::new(),
+    };
+    re.captures_iter(text)
+        .filter(|caps| is_code_at(mask, caps.get(0).map_or(0, |m| m.start())))
+        .map(|caps| {
+            let module = caps.get(module_group).map_or("", |m| m.as_str());
+            let module = if lang == Language::Python {
+                module.rsplit('.').next()
+            } else {
+                let mut parts = module
+                    .rsplit('/')
+                    .map(|part| part.split('.').next().unwrap_or(part));
+                match parts.next() {
+                    Some("index") => parts.next(),
+                    last => last,
+                }
+                .map(|part| part.trim_start_matches(['@', '~', '#']))
+            };
+            // The names clause without comments; each item binds its last word: `load`,
+            // `x as load`, `* as load`, `type load`. A re-export (`export { load } from`) binds
+            // nothing in the file.
+            let reexport = caps
+                .get(0)
+                .is_some_and(|m| m.as_str().starts_with("export"));
+            let clause: String =
+                caps.get(names_group)
+                    .filter(|_| !reexport)
+                    .map_or(String::new(), |m| {
+                        m.as_str()
+                            .char_indices()
+                            .map(|(i, c)| {
+                                if is_code_at(mask, m.start() + i) {
+                                    c
+                                } else {
+                                    ' '
+                                }
+                            })
+                            .collect()
+                    });
+            Import {
+                module: module.filter(|m| !m.is_empty()),
+                statement: caps.get(0).map_or(0..0, |m| m.range()),
+                names: clause
+                    .split(',')
+                    .filter_map(|item| {
+                        let item =
+                            item.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c));
+                        item.split_whitespace().last().map(str::to_string)
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
 /// Sorts the edits and warns about the optional ones.
 fn finish_rename_plan(
     plan: &mut RefactorPlan,
@@ -1492,8 +1638,9 @@ fn finish_rename_plan(
             rel_path: rel_path.to_string(),
             line: line_info_at(content, sym_start).0,
             message: format!(
-                "{} more reference(s) to '{old_name}' were matched by name only and may belong to \
-                 other types; check those to rename (a language server gives exact results)",
+                "{} more reference(s) to '{old_name}' were matched by name only and may be other \
+                 symbols of that name; check those to rename (a language server gives exact \
+                 results)",
                 plan.optional_edits.len()
             ),
         });
