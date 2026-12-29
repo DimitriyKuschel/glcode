@@ -41,6 +41,7 @@ pub struct Settings {
     pub lsp: LspSettings,
     pub ai: AiSettings,
     pub web_server: WebServerSettings,
+    pub tool_windows: ToolWindowSettings,
     pub telemetry_opt_in: bool,
     pub update_channel: String, // "stable" | "beta" | "nightly"
 }
@@ -155,6 +156,16 @@ pub struct AiSettings {
     pub excluded_file_globs: Vec<String>,
 }
 
+/// Where the tool windows of the bottom group are docked, by id (`terminal`, `git`), in the
+/// order of their stripe buttons: those in `right` sit in the right panel, the others in the
+/// bottom panel in the order of `bottom`, followed by the ones it leaves out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolWindowSettings {
+    pub bottom: Vec<String>,
+    pub right: Vec<String>,
+}
+
 /// The built-in web server behind Open In → Browser ([`crate::web_server`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,6 +198,7 @@ impl Default for Settings {
             lsp: LspSettings::default(),
             ai: AiSettings::default(),
             web_server: WebServerSettings::default(),
+            tool_windows: ToolWindowSettings::default(),
             telemetry_opt_in: false,
             update_channel: "stable".into(),
         }
