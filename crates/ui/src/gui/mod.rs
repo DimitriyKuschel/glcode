@@ -1274,10 +1274,11 @@ fn run_ide_window(
     let markdown_view = markdown_view::MarkdownView::new(&editor_view.root, &wb.theme, &wb.l10n);
     let code_sense_popups = completion::CodeSensePopups::new(&editor_view.canvas);
     let editor_find_bar = editor_find::EditorFindBar::new();
+    let (terminal_family, terminal_size) = wb.terminal_font();
     let terminal_view = terminal::TerminalView::new(
         &wb.workspace_root,
-        &wb.settings.terminal.font_family,
-        wb.terminal_font_size(),
+        terminal_family,
+        terminal_size,
         wb.settings.terminal.scrollback_lines,
         &wb.l10n.t("ui-terminal-local"),
     );
@@ -3716,9 +3717,10 @@ impl App {
         let (family, size, scrollback) = {
             let wb = self.state.borrow();
             self.editor.update_font(&wb);
+            let (family, size) = wb.terminal_font();
             (
-                wb.settings.terminal.font_family.clone(),
-                wb.terminal_font_size(),
+                family.to_string(),
+                size,
                 wb.settings.terminal.scrollback_lines,
             )
         };

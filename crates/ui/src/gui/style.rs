@@ -344,6 +344,7 @@ entry {{
     caret-color: @glc_accent;
 }}
 entry:focus {{ border-color: @glc_accent; box-shadow: 0 0 0 2px alpha(@glc_accent, 0.22); }}
+entry:disabled {{ color: alpha(@glc_muted, 0.6); }}
 entry selection {{ background-color: @glc_selection; color: @glc_fg; }}
 entry image {{ color: @glc_muted; }}
 textview, textview text {{ background-color: @glc_editor; color: @glc_fg; }}
@@ -360,6 +361,7 @@ combobox button, combobox button.combo {{
 }}
 combobox button:hover {{ background-color: @glc_hover; }}
 combobox arrow {{ color: @glc_muted; min-width: 12px; min-height: 12px; }}
+combobox arrow:disabled {{ color: alpha(@glc_muted, 0.4); }}
 combobox cellview {{ color: @glc_fg; }}
 .glc-run-combo button {{ font-weight: 600; }}
 

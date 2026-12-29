@@ -2548,6 +2548,19 @@ impl WorkbenchState {
         zoomed_font_size(self.settings.terminal.font_size, fallback, self.font_zoom)
     }
 
+    /// The terminal's font family and size with the zoom applied: the editor's with
+    /// `terminal.use_editor_font`.
+    pub fn terminal_font(&self) -> (&str, f32) {
+        if self.settings.terminal.use_editor_font {
+            (&self.settings.editor.font_family, self.editor_font_size())
+        } else {
+            (
+                &self.settings.terminal.font_family,
+                self.terminal_font_size(),
+            )
+        }
+    }
+
     /// Makes the editor and terminal text `steps` pixels larger, or smaller when `steps` is
     /// negative, until [`Self::reset_font_zoom`] or a restart.
     pub fn zoom_font(&mut self, steps: i32) {

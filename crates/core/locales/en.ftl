@@ -246,6 +246,7 @@ settings-open-hint = Fonts, line height, indentation, display, actions on save a
 settings-interface = Interface
 settings-editor-font = Editor Font
 settings-terminal-font = Terminal Font
+settings-terminal-editor-font = Use the editor font
 settings-indentation = Indentation
 settings-font = Font
 settings-all-fonts = Show all fonts, not only monospace

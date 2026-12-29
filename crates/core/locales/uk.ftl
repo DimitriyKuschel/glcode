@@ -246,6 +246,7 @@ settings-open-hint = Шрифти, міжрядковий інтервал, ві
 settings-interface = Інтерфейс
 settings-editor-font = Шрифт редактора
 settings-terminal-font = Шрифт термінала
+settings-terminal-editor-font = Використовувати шрифт редактора
 settings-indentation = Відступи
 settings-font = Шрифт
 settings-all-fonts = Показувати всі шрифти, а не лише моноширинні
