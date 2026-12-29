@@ -2462,8 +2462,7 @@ impl DockerPanel {
             glib::timeout_add_local(Duration::from_secs(5), move || {
                 let p = &app_rc.panels.docker_panel;
                 if p.auto_refresh_check.is_active()
-                    && app_rc.bottom_tool.get() == super::BottomTool::Docker
-                    && app_rc.chrome.bottom_panel.is_visible()
+                    && app_rc.is_tool_visible(super::BottomTool::Docker)
                 {
                     p.refresh_async(&app_rc);
                 }

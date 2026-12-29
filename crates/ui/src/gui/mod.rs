@@ -68,6 +68,7 @@ use glcode_common::startup;
 use glcode_core::keymaps::KeymapPreset;
 use glcode_core::l10n::{Locale, Localizer};
 use glcode_core::security::{current_process_memory, format_duration_ms, format_memory_kb};
+use glcode_core::settings::ToolWindowSettings;
 use glcode_core::state::ProjectTrustState;
 use glcode_core::themes::{builtin_themes, find_theme};
 use glcode_core::web_server::{self, StaticServer};
@@ -314,7 +315,7 @@ impl LeftTool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BottomTool {
     Terminal,
     Run,
@@ -328,7 +329,49 @@ pub(crate) enum BottomTool {
     Services,
 }
 
+/// Width the right panel opens with, in px; the user can drag its edge.
+const RIGHT_PANEL_WIDTH: i32 = 400;
+/// Drag-and-drop target of a tool window's stripe button; private, so no text widget takes it.
+const TOOL_WINDOW_DND: &str = "application/x-glcode-tool-window";
+
+thread_local! {
+    static ACTIVE_TOOL_MENU: RefCell<Option<gtk::Menu>> = const { RefCell::new(None) };
+}
+
+/// The bottom group's tools in stripe order, split into the bottom and the right panel by
+/// `tool_windows`: unknown and repeated ids are dropped, and tools it names nowhere follow in
+/// the bottom panel in their default order.
+fn tool_window_layout(tool_windows: &ToolWindowSettings) -> (Vec<BottomTool>, Vec<BottomTool>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut take = |ids: &[String]| -> Vec<BottomTool> {
+        ids.iter()
+            .filter_map(|id| BottomTool::from_id(id))
+            .filter(|tool| seen.insert(*tool))
+            .collect()
+    };
+    let right = take(&tool_windows.right);
+    let mut bottom = take(&tool_windows.bottom);
+    let rest: Vec<BottomTool> = BottomTool::ALL
+        .into_iter()
+        .filter(|tool| !right.contains(tool) && !bottom.contains(tool))
+        .collect();
+    bottom.extend(rest);
+    (bottom, right)
+}
+
 impl BottomTool {
+    /// Whether its panel's header has a refresh button ([`App::refresh_tool`]).
+    fn refreshable(self) -> bool {
+        matches!(
+            self,
+            Self::Git | Self::Docker | Self::Agents | Self::Integrations | Self::Services
+        )
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.id() == id)
+    }
+
     const ALL: [BottomTool; 10] = [
         Self::Terminal,
         Self::Run,
@@ -483,6 +526,15 @@ pub(crate) struct Chrome {
 
     stripe_left: Vec<(LeftTool, gtk::Button)>,
     stripe_bottom: Vec<(BottomTool, gtk::Button)>,
+    stripe_bottom_box: gtk::Box,
+    right_stripe: gtk::Box,
+    right_stripe_box: gtk::Box,
+    right_panel: gtk::Box,
+    right_stack: gtk::Stack,
+    right_title: gtk::Label,
+    right_hide: gtk::Button,
+    right_refresh: gtk::Button,
+    right_paned: gtk::Paned,
 
     center_paned: gtk::Paned,
     editor_split_paned: gtk::Paned,
@@ -503,6 +555,7 @@ pub(crate) struct Chrome {
 
     bottom_panel: gtk::Box,
     bottom_tabs: Vec<(BottomTool, gtk::Button, gtk::Label, gtk::Label)>,
+    bottom_tabs_box: gtk::Box,
     bottom_stack: gtk::Stack,
     bottom_refresh: gtk::Button,
     bottom_hide: gtk::Button,
@@ -774,6 +827,10 @@ pub(crate) struct App {
     icons: RefCell<Vec<(gtk::Image, IconId, Tint, i32)>>,
     left_tool: Cell<LeftTool>,
     bottom_tool: Cell<BottomTool>,
+    /// The tool the right panel shows.
+    right_tool: Cell<Option<BottomTool>>,
+    /// The bottom group's tools in stripe order: in the bottom panel, and in the right panel.
+    tool_layout: RefCell<(Vec<BottomTool>, Vec<BottomTool>)>,
     tabs_signature: RefCell<String>,
     structure_pending: Cell<bool>,
     banner_dismissed: Cell<bool>,
@@ -1258,15 +1315,34 @@ fn run_ide_window(
         stripe_inner.pack_start(&btn, false, false, 0);
         stripe_left.push((tool, btn));
     }
+    // The bottom group's buttons; a tool docked in the right panel has its button in the right
+    // stripe instead (`App::apply_tool_layout`).
+    let stripe_bottom_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let mut stripe_bottom = Vec::new();
-    for tool in BottomTool::ALL.iter().rev() {
+    for tool in BottomTool::ALL {
         let btn = icon_button(tool.icon(), 18, Tint::Muted, &mut reg);
-        stripe_inner.pack_end(&btn, false, false, 0);
-        stripe_bottom.push((*tool, btn));
+        stripe_bottom_box.pack_start(&btn, false, false, 0);
+        stripe_bottom.push((tool, btn));
     }
-    stripe_bottom.reverse();
+    // Room to drop a button back while every tool of the group is in the right panel.
+    stripe_bottom_box.set_size_request(24, 24);
+    stripe_inner.pack_end(&stripe_bottom_box, false, false, 0);
     let stripe_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
     stripe_inner.pack_end(&stripe_sep, false, false, 4);
+    // The right stripe: shown while the right panel has tools, and during a drag as a place to
+    // drop a button on.
+    let right_stripe = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    add_class(&right_stripe, "glc-stripe");
+    add_class(&right_stripe, "glc-stripe-right");
+    let right_stripe_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    right_stripe_box.set_margin_start(5);
+    right_stripe_box.set_margin_end(5);
+    right_stripe_box.set_margin_top(6);
+    right_stripe_box.set_margin_bottom(6);
+    right_stripe_box.set_size_request(24, -1);
+    right_stripe.pack_start(&right_stripe_box, true, true, 0);
+    right_stripe.set_no_show_all(true);
+    right_stripe_box.show();
 
     // ==================================================================================
     // Panels, editor, terminal, search
@@ -1442,9 +1518,42 @@ fn run_ide_window(
     center_paned.pack2(&bottom_panel, false, false);
     center_paned.set_position(560);
 
+    // Right dock: tools of the bottom group moved there; hidden while it has none on show.
+    let right_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    add_class(&right_panel, "glc-panel");
+    let right_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    add_class(&right_header, "glc-panel-header");
+    right_header.set_size_request(-1, 36);
+    let right_title = gtk::Label::new(None);
+    add_class(&right_title, "glc-panel-title");
+    right_title.set_margin_start(12);
+    let right_hide = icon_button(IconId::Minus, 14, Tint::Muted, &mut reg);
+    right_hide.set_margin_end(6);
+    let right_refresh = icon_button(IconId::Refresh, 14, Tint::Muted, &mut reg);
+    right_header.pack_start(&right_title, false, false, 0);
+    right_header.pack_end(&right_hide, false, false, 0);
+    right_header.pack_end(&right_refresh, false, false, 0);
+    let right_stack = gtk::Stack::new();
+    right_stack.set_hhomogeneous(false);
+    right_stack.set_vhomogeneous(false);
+    right_stack.set_transition_type(gtk::StackTransitionType::None);
+    // A tool laid out for the bottom panel can be wider than a side panel: it scrolls
+    // sideways instead of widening the window.
+    let right_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    right_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+    right_scroll.add(&right_stack);
+    right_panel.pack_start(&right_header, false, false, 0);
+    right_panel.pack_start(&right_scroll, true, true, 0);
+    right_panel.set_no_show_all(true);
+    right_header.show_all();
+    right_scroll.show_all();
+    let right_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+    right_paned.pack1(&center_paned, true, false);
+    right_paned.pack2(&right_panel, false, false);
+
     let main_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     main_paned.pack1(&left_panel, false, false);
-    main_paned.pack2(&center_paned, true, false);
+    main_paned.pack2(&right_paned, true, false);
     main_paned.set_position(290);
 
     // ==================================================================================
@@ -1569,6 +1678,7 @@ fn run_ide_window(
     let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     body.pack_start(&stripe, false, false, 0);
     body.pack_start(&main_paned, true, true, 0);
+    body.pack_start(&right_stripe, false, false, 0);
     let root_vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root_vbox.pack_start(&banner, false, false, 0);
     root_vbox.pack_start(&body, true, true, 0);
@@ -1650,6 +1760,15 @@ fn run_ide_window(
         banner_close,
         stripe_left,
         stripe_bottom,
+        stripe_bottom_box,
+        right_stripe,
+        right_stripe_box,
+        right_panel,
+        right_stack,
+        right_title,
+        right_hide,
+        right_refresh,
+        right_paned,
         center_paned,
         editor_split_paned,
         left_panel,
@@ -1667,6 +1786,7 @@ fn run_ide_window(
         breadcrumbs,
         bottom_panel,
         bottom_tabs,
+        bottom_tabs_box,
         bottom_stack,
         bottom_refresh,
         bottom_hide,
@@ -1727,6 +1847,8 @@ fn run_ide_window(
         icons: RefCell::new(reg),
         left_tool: Cell::new(LeftTool::Project),
         bottom_tool: Cell::new(BottomTool::Terminal),
+        right_tool: Cell::new(None),
+        tool_layout: RefCell::new((BottomTool::ALL.to_vec(), Vec::new())),
         tabs_signature: RefCell::new(String::new()),
         structure_pending: Cell::new(false),
         banner_dismissed: Cell::new(false),
@@ -1750,6 +1872,7 @@ fn run_ide_window(
     project_menu::connect(&app);
     project_dnd::connect(&app);
     connect_chrome(&app);
+    connect_tool_window_moves(&app);
 
     startup::mark("panels wired");
     app.apply_icons();
@@ -1757,6 +1880,8 @@ fn run_ide_window(
     startup::mark("icons + labels");
 
     window.show_all();
+    // After `show_all`, so that a panel left empty stays hidden.
+    app.reload_tool_layout();
     startup::mark("window shown");
     // Secondary split pane starts hidden without `no_show_all` so `split_box.show_all()` works on split!
     app.editor.split_box.hide();
@@ -1764,7 +1889,10 @@ fn run_ide_window(
     app.show_startup_load_summary();
     app.refresh_memory_indicator();
     app.show_left(LeftTool::Project);
-    app.show_bottom(BottomTool::Terminal, false);
+    // Panels start closed when the terminal is docked on the right.
+    if !app.on_right(BottomTool::Terminal) {
+        app.show_bottom(BottomTool::Terminal, false);
+    }
     app.chrome
         .center_paned
         .set_position(((window.allocated_height() as f64) * 0.64) as i32);
@@ -1807,6 +1935,7 @@ fn run_ide_window(
             let _ = app.run_proc.stop();
             editor_menu::cleanup_menus();
             terminal::cleanup_menus();
+            tab_groups::clear_active_menu(&ACTIVE_TOOL_MENU);
             app.fs_watch.stop();
             app.state.borrow().save_workspace_layout();
             icon_cache::persist_now();
@@ -2096,6 +2225,12 @@ impl App {
                 sc("glcode.foldCollapse"),
             )));
             c.bottom_hide.set_tooltip_text(Some(&t("ui-hide")));
+            c.right_hide.set_tooltip_text(Some(&t("ui-hide")));
+            c.right_refresh
+                .set_tooltip_text(Some(&with_sc(t("ui-refresh"), sc("glcode.reloadFromDisk"))));
+            if let Some(tool) = self.right_tool.get() {
+                c.right_title.set_text(&t(tool.label_key()));
+            }
             c.bottom_refresh
                 .set_tooltip_text(Some(&with_sc(t("ui-refresh"), sc("glcode.reloadFromDisk"))));
             c.project_recent_title
@@ -4565,6 +4700,7 @@ impl App {
     fn trust_project(self: &Rc<Self>) {
         let scale = style::ui_scale(&self.state.borrow().settings);
         self.state.borrow_mut().trust_current_project();
+        self.reload_tool_layout();
         // The project's settings may set the interface scale.
         if style::ui_scale(&self.state.borrow().settings) == scale {
             self.apply_css();
@@ -4755,6 +4891,7 @@ impl App {
                 assets::set_ui_scale(style::ui_scale(&self.state.borrow().settings));
                 self.apply_css();
                 self.apply_text_settings();
+                self.reload_tool_layout();
                 self.terminal.reset_for_workspace(self, &root);
                 self.panels.agents_panel.refresh_harnesses_strip(self);
                 self.panels.integrations_panel.reload_for_workspace(self);
@@ -4785,25 +4922,24 @@ impl App {
                 left_visible && *tool == self.left_tool.get(),
             );
         }
+        let right_visible = self.chrome.right_panel.is_visible();
         for (tool, btn) in &self.chrome.stripe_bottom {
-            set_class(
-                btn,
-                "glc-active",
-                bottom_visible && *tool == self.bottom_tool.get(),
-            );
+            let shown = if self.on_right(*tool) {
+                right_visible && self.right_tool.get() == Some(*tool)
+            } else {
+                bottom_visible && *tool == self.bottom_tool.get()
+            };
+            set_class(btn, "glc-active", shown);
         }
         for (tool, btn, _, _) in &self.chrome.bottom_tabs {
             set_class(btn, "glc-active", *tool == self.bottom_tool.get());
         }
-        let refreshable = matches!(
-            self.bottom_tool.get(),
-            BottomTool::Git
-                | BottomTool::Docker
-                | BottomTool::Agents
-                | BottomTool::Integrations
-                | BottomTool::Services
-        );
-        self.chrome.bottom_refresh.set_visible(refreshable);
+        let bottom_tool = self.bottom_tool.get();
+        self.chrome
+            .bottom_refresh
+            .set_visible(bottom_tool.refreshable() && !self.on_right(bottom_tool));
+        let right_refreshable = self.right_tool.get().is_some_and(BottomTool::refreshable);
+        self.chrome.right_refresh.set_visible(right_refreshable);
     }
 
     /// Restricted Mode gate for actions that run code from the repository (Compose up/build,
@@ -4837,6 +4973,191 @@ impl App {
         self.update_stripe();
     }
 
+    fn on_right(&self, tool: BottomTool) -> bool {
+        self.tool_layout.borrow().1.contains(&tool)
+    }
+
+    /// Whether `tool` is the one its panel shows, and the panel is open.
+    pub(crate) fn is_tool_visible(&self, tool: BottomTool) -> bool {
+        if self.on_right(tool) {
+            self.right_tool.get() == Some(tool) && self.chrome.right_panel.is_visible()
+        } else {
+            self.bottom_tool.get() == tool && self.chrome.bottom_panel.is_visible()
+        }
+    }
+
+    /// The refresh button of the panel that shows `tool`.
+    fn refresh_tool(self: &Rc<Self>, tool: BottomTool) {
+        match tool {
+            BottomTool::Docker => self.panels.docker_panel.refresh_async(self),
+            BottomTool::Agents => {
+                self.panels.agents_panel.refresh_harnesses_strip(self);
+                self.panels.agents_panel.refresh_diff_async(self);
+            }
+            BottomTool::Integrations => self.panels.integrations_panel.refresh_active(self),
+            _ => self.synchronize_from_disk(),
+        }
+    }
+
+    /// Takes the tool windows' placement from the settings (after they are loaded again).
+    fn reload_tool_layout(&self) {
+        let layout = tool_window_layout(&self.state.borrow().settings.tool_windows);
+        if *self.tool_layout.borrow() != layout {
+            self.tool_layout.replace(layout);
+            self.apply_tool_layout();
+        }
+    }
+
+    /// Puts each tool of the bottom group where `tool_layout` says: its page in the bottom or
+    /// the right panel's stack, its stripe button in the left or the right stripe and its tab
+    /// in the bottom panel's tab bar only while it is there, in stripe order.
+    fn apply_tool_layout(&self) {
+        let c = &self.chrome;
+        let (bottom, right) = self.tool_layout.borrow().clone();
+        let page = |tool: BottomTool| {
+            c.bottom_stack
+                .child_by_name(tool.id())
+                .or_else(|| c.right_stack.child_by_name(tool.id()))
+        };
+        let reparent = |widget: &gtk::Widget, to: &gtk::Box, index: usize| {
+            if widget.parent().as_ref() != Some(to.upcast_ref()) {
+                if let Some(from) = widget
+                    .parent()
+                    .and_then(|p| p.downcast::<gtk::Container>().ok())
+                {
+                    from.remove(widget);
+                }
+                to.pack_start(widget, false, false, 0);
+            }
+            to.reorder_child(widget, index as i32);
+            // A stripe hidden at startup never had its buttons' icons shown.
+            widget.show_all();
+        };
+        for (side, tools) in [(false, &bottom), (true, &right)] {
+            let (stack, stripe) = if side {
+                (&c.right_stack, &c.right_stripe_box)
+            } else {
+                (&c.bottom_stack, &c.stripe_bottom_box)
+            };
+            for (index, &tool) in tools.iter().enumerate() {
+                if let Some(page) =
+                    page(tool).filter(|p| p.parent().as_ref() != Some(stack.upcast_ref()))
+                {
+                    if let Some(from) = page.parent().and_then(|p| p.downcast::<gtk::Stack>().ok())
+                    {
+                        from.remove(&page);
+                    }
+                    stack.add_named(&page, tool.id());
+                    if !page.is_visible() {
+                        page.show_all();
+                    }
+                }
+                if let Some((_, btn)) = c.stripe_bottom.iter().find(|(t, _)| *t == tool) {
+                    reparent(btn.upcast_ref(), stripe, index);
+                }
+            }
+        }
+        for (tool, tab, _, _) in &c.bottom_tabs {
+            match bottom.iter().position(|t| t == tool) {
+                Some(index) => reparent(tab.upcast_ref(), &c.bottom_tabs_box, index),
+                None => {
+                    if let Some(from) = tab
+                        .parent()
+                        .and_then(|p| p.downcast::<gtk::Container>().ok())
+                    {
+                        from.remove(tab);
+                    }
+                }
+            }
+        }
+        c.right_stripe.set_visible(!right.is_empty());
+        if self.right_tool.get().is_some_and(|t| !right.contains(&t)) {
+            self.right_tool.set(None);
+            c.right_panel.hide();
+        }
+        if right.contains(&self.bottom_tool.get()) {
+            c.bottom_panel.hide();
+            if let Some(&first) = bottom.first() {
+                self.bottom_tool.set(first);
+                c.bottom_stack.set_visible_child_name(first.id());
+            }
+        }
+        self.update_stripe();
+    }
+
+    /// Docks `tool` in the right panel or the bottom one, at `index` among the tools there
+    /// (at the end without one), shows it there and saves the layout to the user's settings.
+    fn place_tool(self: &Rc<Self>, tool: BottomTool, right: bool, index: Option<usize>) {
+        {
+            let mut layout = self.tool_layout.borrow_mut();
+            let (bottom, right_tools) = &mut *layout;
+            let old = bottom
+                .iter()
+                .position(|t| *t == tool)
+                .map(|i| (false, i))
+                .or_else(|| {
+                    right_tools
+                        .iter()
+                        .position(|t| *t == tool)
+                        .map(|i| (true, i))
+                });
+            bottom.retain(|t| *t != tool);
+            right_tools.retain(|t| *t != tool);
+            let list = if right { right_tools } else { bottom };
+            // Moving down within the same panel: the tool's old place is gone from the list.
+            let index = match (old, index) {
+                (Some((side, i)), Some(index)) if side == right && i < index => index - 1,
+                (_, Some(index)) => index,
+                (_, None) => list.len(),
+            }
+            .min(list.len());
+            list.insert(index, tool);
+            if old == Some((right, index)) {
+                // Dropped where it was.
+                return;
+            }
+        }
+        self.apply_tool_layout();
+        let tool_windows = {
+            let layout = self.tool_layout.borrow();
+            let ids = |tools: &[BottomTool]| tools.iter().map(|t| t.id().to_string()).collect();
+            ToolWindowSettings {
+                bottom: ids(&layout.0),
+                right: ids(&layout.1),
+            }
+        };
+        let saved = self
+            .state
+            .borrow_mut()
+            .edit_user_settings(|s| s.tool_windows = tool_windows.clone());
+        if let Err(err) = saved {
+            let msg = self
+                .state
+                .borrow()
+                .l10n
+                .t_args("settings-save-failed", &[("error", &err.to_string())]);
+            self.set_status_notice(&msg);
+        }
+        self.show_bottom(tool, false);
+    }
+
+    /// The context menu of a bottom group tool's stripe button or tab: move it to the other
+    /// panel.
+    fn show_tool_menu(self: &Rc<Self>, tool: BottomTool, ev: &gdk::EventButton) {
+        let right = self.on_right(tool);
+        let menu = tab_groups::new_context_menu();
+        let label = if right {
+            "ui-move-to-bottom-panel"
+        } else {
+            "ui-move-to-right-panel"
+        };
+        let item = gtk::MenuItem::with_label(&self.t(label));
+        let app = Rc::clone(self);
+        tab_groups::on_menu_activate(&item, move || app.place_tool(tool, !right, None));
+        menu.append(&item);
+        tab_groups::popup_menu_at_pointer(menu, &self.window, ev, &ACTIVE_TOOL_MENU);
+    }
+
     fn toggle_left(&self, tool: LeftTool) {
         if self.chrome.left_panel.is_visible() && self.left_tool.get() == tool {
             self.chrome.left_panel.hide();
@@ -4847,10 +5168,25 @@ impl App {
         }
     }
 
+    /// Shows `tool` in its panel: the bottom one, or the right one when it is docked there.
     pub(crate) fn show_bottom(self: &Rc<Self>, tool: BottomTool, focus: bool) {
-        self.bottom_tool.set(tool);
-        self.chrome.bottom_stack.set_visible_child_name(tool.id());
-        self.chrome.bottom_panel.show();
+        if self.on_right(tool) {
+            self.right_tool.set(Some(tool));
+            self.chrome.right_stack.set_visible_child_name(tool.id());
+            self.chrome.right_title.set_text(&self.t(tool.label_key()));
+            let width = self.chrome.right_paned.allocated_width();
+            // Not before the window has a size: the position would stick at 0.
+            if !self.chrome.right_paned.is_position_set() && width > 1 {
+                self.chrome
+                    .right_paned
+                    .set_position((width - RIGHT_PANEL_WIDTH).max(width / 2));
+            }
+            self.chrome.right_panel.show();
+        } else {
+            self.bottom_tool.set(tool);
+            self.chrome.bottom_stack.set_visible_child_name(tool.id());
+            self.chrome.bottom_panel.show();
+        }
         self.update_stripe();
         match tool {
             BottomTool::Git => {
@@ -4875,8 +5211,16 @@ impl App {
     }
 
     fn toggle_bottom(self: &Rc<Self>, tool: BottomTool) {
-        if self.chrome.bottom_panel.is_visible() && self.bottom_tool.get() == tool {
-            self.chrome.bottom_panel.hide();
+        let (panel, shown) = if self.on_right(tool) {
+            (
+                &self.chrome.right_panel,
+                self.right_tool.get() == Some(tool),
+            )
+        } else {
+            (&self.chrome.bottom_panel, self.bottom_tool.get() == tool)
+        };
+        if panel.is_visible() && shown {
+            panel.hide();
             self.update_stripe();
             self.editor.canvas.grab_focus();
         } else {
@@ -4888,6 +5232,82 @@ impl App {
 // ----------------------------------------------------------------------------------------
 // Chrome signal wiring & global shortcuts
 // ----------------------------------------------------------------------------------------
+
+/// Moving the bottom group's tools between the bottom and the right panel: a context menu on
+/// their stripe buttons and tabs, and dragging a stripe button within a stripe or to the other.
+fn connect_tool_window_moves(app: &Rc<App>) {
+    let c = &app.chrome;
+    let menu_on = |widget: &gtk::Button, tool: BottomTool| {
+        let app = Rc::clone(app);
+        widget.connect_button_press_event(move |_, ev| {
+            if ev.button() == 3 && ev.event_type() == gdk::EventType::ButtonPress {
+                app.show_tool_menu(tool, ev);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    };
+    let target = gtk::TargetEntry::new(TOOL_WINDOW_DND, gtk::TargetFlags::SAME_APP, 0);
+    for (tool, btn) in &c.stripe_bottom {
+        let tool = *tool;
+        menu_on(btn, tool);
+        btn.drag_source_set(
+            gdk::ModifierType::BUTTON1_MASK,
+            std::slice::from_ref(&target),
+            gdk::DragAction::MOVE,
+        );
+        btn.connect_drag_data_get(move |_, _, data, _, _| {
+            data.set(&gdk::Atom::intern(TOOL_WINDOW_DND), 8, tool.id().as_bytes());
+        });
+        // The right stripe takes drops even while it is empty.
+        let app_begin = Rc::clone(app);
+        btn.connect_drag_begin(move |_, _| app_begin.chrome.right_stripe.show());
+        let app_end = Rc::clone(app);
+        btn.connect_drag_end(move |_, _| {
+            let empty = app_end.tool_layout.borrow().1.is_empty();
+            app_end.chrome.right_stripe.set_visible(!empty);
+        });
+    }
+    for (tool, tab, _, _) in &c.bottom_tabs {
+        menu_on(tab, *tool);
+    }
+    for (stripe, right) in [(&c.stripe_bottom_box, false), (&c.right_stripe_box, true)] {
+        stripe.drag_dest_set(
+            gtk::DestDefaults::ALL,
+            std::slice::from_ref(&target),
+            gdk::DragAction::MOVE,
+        );
+        let app = Rc::clone(app);
+        stripe.connect_drag_data_received(move |stripe, _, _, y, data, _, _| {
+            let id = String::from_utf8(data.data()).unwrap_or_default();
+            let Some(tool) = BottomTool::from_id(&id) else {
+                return;
+            };
+            // The drop goes before the first button whose middle is below the pointer.
+            let top = stripe.allocation().y();
+            let index = stripe
+                .children()
+                .iter()
+                .filter(|child| child.is_visible())
+                .take_while(|child| {
+                    let a = child.allocation();
+                    a.y() - top + a.height() / 2 < y
+                })
+                .count();
+            // The dragged button moves once the drag has finished with it.
+            let app = Rc::clone(&app);
+            glib::idle_add_local_once(move || app.place_tool(tool, right, Some(index)));
+        });
+    }
+    {
+        let app = Rc::clone(app);
+        c.right_hide.connect_clicked(move |_| {
+            app.chrome.right_panel.hide();
+            app.update_stripe();
+            app.editor.canvas.grab_focus();
+        });
+    }
+}
 
 fn connect_chrome(app: &Rc<App>) {
     let c = &app.chrome;
@@ -5242,15 +5662,15 @@ fn connect_chrome(app: &Rc<App>) {
     {
         let app = Rc::clone(app);
         c.bottom_refresh
-            .connect_clicked(move |_| match app.bottom_tool.get() {
-                BottomTool::Docker => app.panels.docker_panel.refresh_async(&app),
-                BottomTool::Agents => {
-                    app.panels.agents_panel.refresh_harnesses_strip(&app);
-                    app.panels.agents_panel.refresh_diff_async(&app);
-                }
-                BottomTool::Integrations => app.panels.integrations_panel.refresh_active(&app),
-                _ => app.synchronize_from_disk(),
-            });
+            .connect_clicked(move |_| app.refresh_tool(app.bottom_tool.get()));
+    }
+    {
+        let app = Rc::clone(app);
+        c.right_refresh.connect_clicked(move |_| {
+            if let Some(tool) = app.right_tool.get() {
+                app.refresh_tool(tool);
+            }
+        });
     }
 
     // Go to line popover
@@ -5550,6 +5970,29 @@ fn handle_global_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
 /// misleading "0.0 MB").
 fn fmt_mem(kb: Option<u64>) -> String {
     kb.map_or_else(|| "\u{2014}".to_string(), format_memory_kb)
+}
+
+#[cfg(test)]
+mod tool_window_layout_tests {
+    use super::*;
+
+    #[test]
+    fn saved_layout_splits_the_bottom_group_and_keeps_every_tool() {
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (bottom, right) = tool_window_layout(&ToolWindowSettings::default());
+        assert_eq!(bottom, BottomTool::ALL.to_vec());
+        assert!(right.is_empty());
+        let saved = ToolWindowSettings {
+            bottom: ids(&["git", "terminal", "nonsense", "git"]),
+            right: ids(&["agents", "git"]),
+        };
+        let (bottom, right) = tool_window_layout(&saved);
+        assert_eq!(right, [BottomTool::Agents, BottomTool::Git]);
+        // `git` is already on the right; the tools it leaves out follow in their default order.
+        assert_eq!(bottom[0], BottomTool::Terminal);
+        assert_eq!(bottom.len() + right.len(), BottomTool::ALL.len());
+        assert!(!bottom.contains(&BottomTool::Agents));
+    }
 }
 
 #[cfg(test)]

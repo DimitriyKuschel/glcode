@@ -1362,7 +1362,7 @@ fn insert_tagged(buf: &gtk::TextBuffer, text: &str, tag: Option<&str>) {
 // ----------------------------------------------------------------------------------------
 
 pub(crate) fn refresh_git(app: &Rc<App>) {
-    if app.bottom_tool.get() == super::BottomTool::Git && app.chrome.bottom_panel.is_visible() {
+    if app.is_tool_visible(super::BottomTool::Git) {
         app.panels.git_panel.refresh(app);
     } else {
         app.panels.git_panel.mark_dirty();

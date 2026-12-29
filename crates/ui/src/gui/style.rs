@@ -538,6 +538,7 @@ treeview.view.glc-grid {{ border-color: alpha(@glc_border, 0.8); }}
     background-color: @glc_window;
     border-right: 1px solid @glc_border;
 }}
+.glc-stripe.glc-stripe-right {{ border-right: none; border-left: 1px solid @glc_border; }}
 .glc-stripe button {{ padding: 6px; border-radius: 7px; color: @glc_muted; }}
 .glc-stripe button.glc-active {{ background-color: alpha(@glc_accent, 0.2); }}
 .glc-stripe separator {{ background-color: @glc_border; min-height: 1px; margin: 4px 6px; }}
