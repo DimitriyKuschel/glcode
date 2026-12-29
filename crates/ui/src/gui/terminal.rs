@@ -106,6 +106,8 @@ pub(crate) struct TerminalView {
     next_id: Cell<u64>,
     font: RefCell<pango::FontDescription>,
     cell: Cell<(f64, f64)>,
+    /// Whether every character of the font advances one cell (`i` as wide as `M`).
+    monospace: Cell<bool>,
     tabs_signature: RefCell<String>,
     pointer_cursor: Cell<&'static str>,
 }
@@ -200,6 +202,7 @@ impl TerminalView {
             next_id: Cell::new(1),
             font: RefCell::new(terminal_font(font_family, font_size_px)),
             cell: Cell::new((7.5, 17.0)),
+            monospace: Cell::new(true),
             tabs_signature: RefCell::new(String::new()),
             pointer_cursor: Cell::new(""),
         };
@@ -232,6 +235,9 @@ impl TerminalView {
         let cw = (w as f64 / pango::SCALE as f64 / 20.0).max(4.0);
         let ch = (h as f64 / pango::SCALE as f64 + 2.0).round();
         self.cell.set((cw, ch));
+        layout.set_text("iiiiiiiiiiiiiiiiiiii");
+        self.monospace
+            .set((layout.size().0 - w).abs() < pango::SCALE);
     }
 
     fn grid_size_for_alloc(&self) -> Option<(u16, u16)> {
@@ -1124,56 +1130,40 @@ impl TerminalView {
             // The row is drawn as text runs. A wide character (CJK, emoji) gets a run of its
             // own at its column: fallback fonts do not advance exactly two cells, and the text
             // after it must stay on the grid the program laid it out on.
-            let new_attrs = || {
-                let attrs = pango::AttrList::new();
-                let (r, g, b) = fg.to_pango();
-                attrs.insert(pango::AttrColor::new_foreground(r, g, b));
-                attrs
-            };
-            let mut runs: Vec<(usize, String, pango::AttrList)> = Vec::new();
-            let mut run_col = 0usize;
-            let mut text = String::with_capacity(grid.cols());
-            let mut attrs = new_attrs();
+            let mut runs: Vec<TextRun> = Vec::new();
+            let mut run = TextRun::at(0);
+            let mut blocks: Vec<(usize, char, Rgb)> = Vec::new();
             for col in 0..grid.cols() {
                 let cell = row_cells.get(col);
                 let ch_val = cell.map(|c| c.ch).unwrap_or(' ');
                 let st = cell.map(|c| c.style).unwrap_or_default();
                 let spacer = cell.is_some_and(|c| c.spacer);
                 let wide = cell.is_some_and(|c| c.is_wide());
-                if wide {
-                    // Close the run before it; the wide character starts its own.
-                    if !text.is_empty() {
-                        runs.push((run_col, std::mem::take(&mut text), attrs));
-                        attrs = new_attrs();
+                if wide || spacer {
+                    // A wide character starts a run of its own; the run after it starts after
+                    // its spacer.
+                    let next = if spacer { col + 1 } else { col };
+                    let done = std::mem::replace(&mut run, TextRun::at(next));
+                    if !done.cells.is_empty() {
+                        runs.push(done);
                     }
-                    run_col = col;
-                } else if spacer {
-                    // Close the wide character's run; the next run starts after the spacer.
-                    if !text.is_empty() {
-                        runs.push((run_col, std::mem::take(&mut text), attrs));
-                        attrs = new_attrs();
-                    }
-                    run_col = col + 1;
                 }
-                let start = text.len();
-                if !spacer {
-                    text.push(if ch_val == '\0' { ' ' } else { ch_val });
-                }
-                let end = text.len();
                 let (mut cfg, mut cbg) = (st.fg, st.bg);
                 if st.inverse {
                     std::mem::swap(&mut cfg, &mut cbg);
                 }
                 let fg_rgb = resolve(cfg, &palette, if st.inverse { bg } else { fg }, st.bold);
+                let text_rgb = if st.dim { fg_rgb.mix(bg, 0.4) } else { fg_rgb };
                 let bg_rgb = match cbg {
                     AnsiColor::Default if st.inverse => Some(fg),
                     AnsiColor::Default => None,
                     other => Some(resolve(other, &palette, bg, false)),
                 };
+                let x = PAD_X + col as f64 * cw;
                 let is_selected = sel_range.is_some_and(|(c0, c1)| col >= c0 && col <= c1);
                 if let Some(cb) = bg_rgb {
                     cb.set(cr);
-                    cr.rectangle(PAD_X + col as f64 * cw, y, cw + 0.5, ch);
+                    cr.rectangle(x, y, cw + 0.5, ch);
                     let _ = cr.fill();
                 }
                 if is_selected {
@@ -1182,48 +1172,82 @@ impl TerminalView {
                     } else {
                         sel_bg.set(cr);
                     }
-                    cr.rectangle(PAD_X + col as f64 * cw, y, cw + 0.5, ch);
+                    cr.rectangle(x, y, cw + 0.5, ch);
                     let _ = cr.fill();
                 }
-                if fg_rgb != fg || st.dim {
-                    let color = if st.dim { fg_rgb.mix(bg, 0.4) } else { fg_rgb };
-                    let (r, g, b) = color.to_pango();
-                    let mut a = pango::AttrColor::new_foreground(r, g, b);
-                    a.set_start_index(start as u32);
-                    a.set_end_index(end as u32);
-                    attrs.insert(a);
-                }
-                if st.bold {
-                    let mut a = pango::AttrInt::new_weight(pango::Weight::Bold);
-                    a.set_start_index(start as u32);
-                    a.set_end_index(end as u32);
-                    attrs.insert(a);
-                }
-                if st.italic {
-                    let mut a = pango::AttrInt::new_style(pango::Style::Italic);
-                    a.set_start_index(start as u32);
-                    a.set_end_index(end as u32);
-                    attrs.insert(a);
-                }
-                if st.underline {
-                    let mut a = pango::AttrInt::new_underline(pango::Underline::Single);
-                    a.set_start_index(start as u32);
-                    a.set_end_index(end as u32);
-                    attrs.insert(a);
-                }
-            }
-            if !text.is_empty() {
-                runs.push((run_col, text, attrs));
-            }
-            let font = self.font.borrow();
-            for (col, text, attrs) in runs {
-                if text.trim_end().is_empty() {
+                if spacer {
                     continue;
                 }
-                let layout = self.canvas.create_pango_layout(Some(&text));
-                layout.set_font_description(Some(&font));
-                layout.set_attributes(Some(&attrs));
-                gtk::render_layout(&sc, cr, PAD_X + col as f64 * cw, y + 1.0, &layout);
+                let block = block_element(ch_val).is_some();
+                if block {
+                    blocks.push((col, ch_val, text_rgb));
+                }
+                let look = TextLook {
+                    color: (text_rgb != fg).then_some(text_rgb),
+                    bold: st.bold,
+                    italic: st.italic,
+                    underline: st.underline,
+                };
+                let shown = if ch_val == '\0' || block { ' ' } else { ch_val };
+                run.cells.push((shown, look));
+            }
+            if !run.cells.is_empty() {
+                runs.push(run);
+            }
+            // Over the backgrounds of the whole row, which reach into the next cell.
+            for (col, c, color) in blocks {
+                let (left, right) = (PAD_X + col as f64 * cw, PAD_X + (col + 1) as f64 * cw);
+                draw_block_element(cr, c, color, (left, y, right, y + ch));
+            }
+            let font = self.font.borrow();
+            let monospace = self.monospace.get();
+            for run in runs {
+                if run.cells.iter().all(is_blank) {
+                    continue;
+                }
+                let x = PAD_X + run.col as f64 * cw;
+                if run.cells.len() == 1 {
+                    let layout = self.text_layout(&run.cells, fg, &font);
+                    gtk::render_layout(&sc, cr, x, y + 1.0, &layout);
+                    continue;
+                }
+                // A character the terminal font lacks comes from a fallback font that does not
+                // advance one cell, and in a proportional font hardly any character does. Drawn
+                // in one layout, the text after such a glyph would leave its cells and a
+                // selection would not cover what it shows. Pango gives a fallback glyph a run
+                // of its own, so runs that fill their cells are drawn as they are and the
+                // others character by character, each in its own cell.
+                let parts = if monospace {
+                    let layout = self.text_layout(&run.cells, fg, &font);
+                    let parts = grid_parts(&layout, &run.cells, cw);
+                    // Each run may be off by less than the tolerance; together they must not be.
+                    let width = layout.size().0 as f64 / pango::SCALE as f64;
+                    let whole = (width - run.cells.len() as f64 * cw).abs() < 0.5;
+                    if whole && parts.iter().all(|(_, fits)| *fits) {
+                        gtk::render_layout(&sc, cr, x, y + 1.0, &layout);
+                        continue;
+                    }
+                    parts
+                } else {
+                    vec![(0..run.cells.len(), false)]
+                };
+                for (part, fits) in parts {
+                    let cells = &run.cells[part.clone()];
+                    let part_x = x + part.start as f64 * cw;
+                    if fits {
+                        if !cells.iter().all(is_blank) {
+                            let layout = self.text_layout(cells, fg, &font);
+                            gtk::render_layout(&sc, cr, part_x, y + 1.0, &layout);
+                        }
+                        continue;
+                    }
+                    for (i, cell) in cells.iter().enumerate() {
+                        if !is_blank(cell) {
+                            let layout = self.text_layout(std::slice::from_ref(cell), fg, &font);
+                            gtk::render_layout(&sc, cr, part_x + i as f64 * cw, y + 1.0, &layout);
+                        }
+                    }
+                }
             }
         }
 
@@ -1269,6 +1293,182 @@ impl TerminalView {
         layout.set_attributes(Some(&attrs));
         layout
     }
+
+    /// A layout of `cells` in the terminal font: `fg` unless a cell has a colour of its own.
+    fn text_layout(
+        &self,
+        cells: &[(char, TextLook)],
+        fg: Rgb,
+        font: &pango::FontDescription,
+    ) -> pango::Layout {
+        let mut text = String::with_capacity(cells.len());
+        let attrs = pango::AttrList::new();
+        let (r, g, b) = fg.to_pango();
+        attrs.insert(pango::AttrColor::new_foreground(r, g, b));
+        for &(c, look) in cells {
+            let start = text.len() as u32;
+            text.push(c);
+            let end = text.len() as u32;
+            let add = |mut attr: pango::Attribute| {
+                attr.set_start_index(start);
+                attr.set_end_index(end);
+                attrs.insert(attr);
+            };
+            if let Some(color) = look.color {
+                let (r, g, b) = color.to_pango();
+                add(pango::AttrColor::new_foreground(r, g, b).upcast());
+            }
+            if look.bold {
+                add(pango::AttrInt::new_weight(pango::Weight::Bold).upcast());
+            }
+            if look.italic {
+                add(pango::AttrInt::new_style(pango::Style::Italic).upcast());
+            }
+            if look.underline {
+                add(pango::AttrInt::new_underline(pango::Underline::Single).upcast());
+            }
+        }
+        let layout = self.canvas.create_pango_layout(Some(&text));
+        layout.set_font_description(Some(font));
+        layout.set_attributes(Some(&attrs));
+        layout
+    }
+}
+
+/// How a cell's character is drawn where it differs from plain text.
+#[derive(Clone, Copy)]
+struct TextLook {
+    /// `None` for the default foreground.
+    color: Option<Rgb>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+/// Characters of consecutive cells drawn together, starting at column `col`. Spacers of wide
+/// characters are left out, so the `i`-th character sits in column `col + i`.
+struct TextRun {
+    col: usize,
+    cells: Vec<(char, TextLook)>,
+}
+
+/// A cell that draws nothing: a space without an underline.
+fn is_blank(&(c, look): &(char, TextLook)) -> bool {
+    c == ' ' && !look.underline
+}
+
+impl TextRun {
+    fn at(col: usize) -> Self {
+        Self {
+            col,
+            cells: Vec::new(),
+        }
+    }
+}
+
+/// Splits the cells of `layout` by its runs (Pango starts one where the font or the look
+/// changes): the cells of each run and whether the run advances exactly its cells.
+fn grid_parts(
+    layout: &pango::Layout,
+    cells: &[(char, TextLook)],
+    cw: f64,
+) -> Vec<(std::ops::Range<usize>, bool)> {
+    let starts: Vec<usize> = cells
+        .iter()
+        .scan(0, |byte, (c, _)| {
+            let start = *byte;
+            *byte += c.len_utf8();
+            Some(start)
+        })
+        .collect();
+    let cell_at = |byte: i32| starts.partition_point(|&s| s < byte as usize);
+    let mut parts = Vec::new();
+    let mut iter = layout.iter();
+    loop {
+        if let Some(run) = iter.run_readonly() {
+            let item = run.item();
+            let part = cell_at(item.offset())..cell_at(item.offset() + item.length());
+            let width = iter.run_extents().1.width() as f64 / pango::SCALE as f64;
+            let fits = (width - part.len() as f64 * cw).abs() < 0.5;
+            parts.push((part, fits));
+        }
+        if !iter.next_run() {
+            break;
+        }
+    }
+    parts
+}
+
+/// The rectangles of a block element (U+2580–U+259F) in eighths of its cell, `[x0, y0, x1, y1]`
+/// from the top left, and the opacity to fill them with (below 1 for the shades `░▒▓`).
+#[rustfmt::skip]
+fn block_element(c: char) -> Option<(&'static [[u8; 4]], f64)> {
+    const UPPER: [u8; 4] = [0, 0, 8, 4];
+    const LOWER: [u8; 4] = [0, 4, 8, 8];
+    const UL: [u8; 4] = [0, 0, 4, 4];
+    const UR: [u8; 4] = [4, 0, 8, 4];
+    const LL: [u8; 4] = [0, 4, 4, 8];
+    const LR: [u8; 4] = [4, 4, 8, 8];
+    const FULL: [u8; 4] = [0, 0, 8, 8];
+    let rects: &'static [[u8; 4]] = match c {
+        '▀' => &[UPPER],
+        '▁' => &[[0, 7, 8, 8]],
+        '▂' => &[[0, 6, 8, 8]],
+        '▃' => &[[0, 5, 8, 8]],
+        '▄' => &[LOWER],
+        '▅' => &[[0, 3, 8, 8]],
+        '▆' => &[[0, 2, 8, 8]],
+        '▇' => &[[0, 1, 8, 8]],
+        '█' => &[FULL],
+        '▉' => &[[0, 0, 7, 8]],
+        '▊' => &[[0, 0, 6, 8]],
+        '▋' => &[[0, 0, 5, 8]],
+        '▌' => &[[0, 0, 4, 8]],
+        '▍' => &[[0, 0, 3, 8]],
+        '▎' => &[[0, 0, 2, 8]],
+        '▏' => &[[0, 0, 1, 8]],
+        '▐' => &[[4, 0, 8, 8]],
+        '░' => return Some((&[FULL], 0.25)),
+        '▒' => return Some((&[FULL], 0.5)),
+        '▓' => return Some((&[FULL], 0.75)),
+        '▔' => &[[0, 0, 8, 1]],
+        '▕' => &[[7, 0, 8, 8]],
+        '▖' => &[LL],
+        '▗' => &[LR],
+        '▘' => &[UL],
+        '▙' => &[LOWER, UL],
+        '▚' => &[UL, LR],
+        '▛' => &[UPPER, LL],
+        '▜' => &[UPPER, LR],
+        '▝' => &[UR],
+        '▞' => &[UR, LL],
+        '▟' => &[LOWER, UR],
+        _ => return None,
+    };
+    Some((rects, 1.0))
+}
+
+/// Fills a block element's shape in its cell `(left, top, right, bottom)`. The font's glyphs
+/// leave gaps between rows (the cell is taller than the text) and may come from a fallback font
+/// that does not advance one cell, which breaks up QR codes and bars drawn with `█▀▄`.
+fn draw_block_element(cr: &cairo::Context, c: char, color: Rgb, cell: (f64, f64, f64, f64)) {
+    let Some((rects, alpha)) = block_element(c) else {
+        return;
+    };
+    // Edges on whole pixels, so neighbouring cells meet without seams.
+    let (left, top, right, bottom) = (
+        cell.0.round(),
+        cell.1.round(),
+        cell.2.round(),
+        cell.3.round(),
+    );
+    let at = |from: f64, to: f64, eighths: u8| from + ((to - from) * eighths as f64 / 8.0).round();
+    color.set_alpha(cr, alpha);
+    for &[x0, y0, x1, y1] in rects {
+        let (rx, ry) = (at(left, right, x0), at(top, bottom, y0));
+        cr.rectangle(rx, ry, at(left, right, x1) - rx, at(top, bottom, y1) - ry);
+    }
+    let _ = cr.fill();
 }
 
 fn rebuild_shell_menu(app: &Rc<App>) {
@@ -2949,5 +3149,27 @@ pub(crate) fn connect(app: &Rc<App>) {
             }
             glib::ControlFlow::Continue
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::block_element;
+
+    #[test]
+    fn block_elements_fill_their_part_of_the_cell() {
+        for c in '\u{2580}'..='\u{259F}' {
+            let (rects, alpha) = block_element(c).unwrap_or_else(|| panic!("{c} has no shape"));
+            assert!(alpha > 0.0 && alpha <= 1.0);
+            for &[x0, y0, x1, y1] in rects {
+                assert!(x0 < x1 && x1 <= 8 && y0 < y1 && y1 <= 8, "{c}: {:?}", rects);
+            }
+        }
+        assert_eq!(block_element('█'), Some((&[[0, 0, 8, 8]][..], 1.0)));
+        assert_eq!(block_element('▀'), Some((&[[0, 0, 8, 4]][..], 1.0)));
+        assert_eq!(block_element('▄'), Some((&[[0, 4, 8, 8]][..], 1.0)));
+        assert_eq!(block_element('▒').map(|(_, a)| a), Some(0.5));
+        assert_eq!(block_element('A'), None);
+        assert_eq!(block_element('─'), None);
     }
 }
