@@ -156,6 +156,25 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         &app.t("settings-size"),
         &terminal_size,
     );
+    let editor_font_check = gtk::CheckButton::with_label(&app.t("settings-terminal-editor-font"));
+    editor_font_check.set_active(s.terminal.use_editor_font);
+    form.row("terminal.use_editor_font", "", &editor_font_check);
+    // The terminal's own font and size, unless the project sets them: off while it uses the
+    // editor's.
+    let own_font: Vec<gtk::Widget> = [
+        (terminal_family.clone().upcast(), "terminal.font_family"),
+        (terminal_size.clone().upcast(), "terminal.font_size"),
+    ]
+    .into_iter()
+    .filter(|(_, key)| !form.project_keys.contains(*key))
+    .map(|(widget, _)| widget)
+    .collect();
+    let show_own_font = move |editor_font: bool| {
+        for widget in &own_font {
+            widget.set_sensitive(!editor_font);
+        }
+    };
+    show_own_font(s.terminal.use_editor_font);
     let scrollback = spin(
         0.0,
         SCROLLBACK_LINES_MAX as f32,
@@ -373,6 +392,13 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
     save_on_toggle(&ligatures, &writer, |s| &mut s.editor.font_ligatures);
     {
         let ed = writer.clone();
+        editor_font_check.connect_toggled(move |chk| {
+            ed.change(|s| &mut s.terminal.use_editor_font, chk.is_active());
+            show_own_font(chk.is_active());
+        });
+    }
+    {
+        let ed = writer.clone();
         terminal_size.connect_value_changed(move |sb| {
             ed.end_zoom();
             ed.change(|s| &mut s.terminal.font_size, sb.value() as f32)
@@ -482,6 +508,10 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             EditorSettings::default(),
             TerminalSettings::default(),
         );
+        // First, so that the terminal's font and size below are editable again.
+        if editor_font_check.is_sensitive() {
+            editor_font_check.set_active(t.use_editor_font);
+        }
         let set_family = |combo: &gtk::ComboBoxText, family: &str| {
             if let Some(entry) = combo_entry(combo).filter(|_| combo.is_sensitive()) {
                 entry.set_text(family);

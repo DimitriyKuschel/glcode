@@ -246,6 +246,7 @@ settings-open-hint = Polices, interligne, indentation, affichage, actions à l'e
 settings-interface = Interface
 settings-editor-font = Police de l'éditeur
 settings-terminal-font = Police du terminal
+settings-terminal-editor-font = Utiliser la police de l'éditeur
 settings-indentation = Indentation
 settings-font = Police
 settings-all-fonts = Afficher toutes les polices, pas seulement celles à chasse fixe

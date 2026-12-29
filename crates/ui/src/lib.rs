@@ -873,6 +873,12 @@ mod tests {
         wb.zoom_font(2);
         assert_eq!(wb.editor_font_size(), 15.0);
         assert_eq!(wb.terminal_font_size(), 14.5);
+        let terminal_family = wb.settings.terminal.font_family.clone();
+        assert_eq!(wb.terminal_font(), (terminal_family.as_str(), 14.5));
+        wb.settings.terminal.use_editor_font = true;
+        let editor_family = wb.settings.editor.font_family.clone();
+        assert_eq!(wb.terminal_font(), (editor_family.as_str(), 15.0));
+        wb.settings.terminal.use_editor_font = false;
         assert_eq!(wb.status_message, "Font size: 15");
         // Zooming past a limit does not pile up steps that the way back has to undo.
         wb.zoom_font(-100);

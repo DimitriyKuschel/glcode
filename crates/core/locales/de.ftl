@@ -246,6 +246,7 @@ settings-open-hint = Schriften, Zeilenhöhe, Einrückung, Anzeige, Aktionen beim
 settings-interface = Benutzeroberfläche
 settings-editor-font = Editor-Schrift
 settings-terminal-font = Terminal-Schrift
+settings-terminal-editor-font = Schrift des Editors verwenden
 settings-indentation = Einrückung
 settings-font = Schrift
 settings-all-fonts = Alle Schriften zeigen, nicht nur nichtproportionale

@@ -92,6 +92,9 @@ pub struct TerminalSettings {
     pub font_family: String,
     #[serde(serialize_with = "shortest_f32")]
     pub font_size: f32,
+    /// Draw the terminal in the editor's font family and size instead of `font_family` and
+    /// `font_size`.
+    pub use_editor_font: bool,
     pub default_shell: Option<String>,
     pub scrollback_lines: usize,
     pub auto_activate_venv: bool,
@@ -195,6 +198,7 @@ impl Default for TerminalSettings {
         Self {
             font_family: "Ubuntu Mono, monospace".into(),
             font_size: 12.5,
+            use_editor_font: false,
             default_shell: None,
             scrollback_lines: 10_000,
             auto_activate_venv: true,
