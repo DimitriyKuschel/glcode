@@ -32,6 +32,8 @@ pub(crate) struct SearchPopup {
     pub search_icon: gtk::Image,
     scope_btns: Vec<(SearchScope, gtk::Button, gtk::Label)>,
     scope: Cell<SearchScope>,
+    /// Opened from the split pane: an action runs in that pane.
+    in_split: Cell<bool>,
 }
 
 impl SearchPopup {
@@ -125,6 +127,7 @@ impl SearchPopup {
             search_icon,
             scope_btns,
             scope: Cell::new(SearchScope::All),
+            in_split: Cell::new(false),
         }
     }
 
@@ -287,6 +290,7 @@ fn populate(app: &App) {
 
 pub(crate) fn open(app: &Rc<App>, scope: SearchScope) {
     let sp = &app.search;
+    sp.in_split.set(app.editor.editing_split.get());
     sp.set_scope(scope);
     let muted = app.state.borrow().theme.ui.text_muted.clone();
     super::assets::set_icon(
@@ -308,7 +312,11 @@ pub(crate) fn close(app: &App) {
     app.search.popup.hide();
     app.search.scrim.hide();
     app.state.borrow_mut().search_modal.open = false;
-    app.editor.canvas.grab_focus();
+    if app.search.in_split.get() {
+        app.editor.split_canvas.grab_focus();
+    } else {
+        app.editor.canvas.grab_focus();
+    }
 }
 
 fn accept(app: &Rc<App>, idx: usize) {
@@ -319,7 +327,8 @@ fn accept(app: &Rc<App>, idx: usize) {
     };
     if let Some(act_id) = action_id {
         close(app);
-        app.dispatch_gui_action(&act_id);
+        let in_split = app.search.in_split.get();
+        super::editor::run_in_pane(app, in_split, || app.dispatch_gui_action(&act_id));
         return;
     }
     let result = app.state.borrow_mut().accept_search_hit();

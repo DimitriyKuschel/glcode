@@ -2500,6 +2500,8 @@ impl App {
         }
         let (sig, tabs, groups, active, close_tip, unpin_tip) = {
             let wb = self.state.borrow();
+            // The primary pane's tab, also while the split pane lends the active one.
+            let active = self.editor.primary_tab_index(&wb);
             let tabs: Vec<TabSnap> = wb
                 .open_tabs
                 .iter()
@@ -2538,9 +2540,9 @@ impl App {
                 .join(";");
             let sig = format!(
                 "{}|{}|{}|{}|{}|{}",
-                wb.active_tab, wb.theme.id, close_tip, unpin_tip, groups_sig, tabs_sig
+                active, wb.theme.id, close_tip, unpin_tip, groups_sig, tabs_sig
             );
-            (sig, tabs, groups, wb.active_tab, close_tip, unpin_tip)
+            (sig, tabs, groups, active, close_tip, unpin_tip)
         };
         if *self.tabs_signature.borrow() == sig {
             return;
@@ -2857,7 +2859,7 @@ impl App {
             bc.remove(&child);
         }
         let wb = self.state.borrow();
-        let Some(tab) = wb.active_tab() else {
+        let Some(tab) = wb.open_tabs.get(self.editor.primary_tab_index(&wb)) else {
             self.chrome.breadcrumbs_wrap.hide();
             return;
         };
@@ -2955,12 +2957,22 @@ impl App {
     }
 
     pub fn after_navigation(self: &Rc<Self>) {
-        {
+        // A jump within the split pane's file stays in that pane.
+        let in_split_file = {
             let mut wb = self.state.borrow_mut();
-            wb.refresh_in_file_matches_if_stale();
+            let shown = self.editor.shown_tabs(&wb);
+            wb.refresh_in_file_matches_if_stale(&shown);
             wb.ensure_active_blame();
+            let in_split_file =
+                self.editor.editing_split.get() && wb.secondary_tab == Some(wb.active_tab);
+            if in_split_file {
+                self.editor.reveal_split_caret(&wb);
+            }
+            in_split_file
+        };
+        if !in_split_file {
+            self.editor.reset_horizontal_scroll();
         }
-        self.editor.reset_horizontal_scroll();
         self.refresh_editor_chrome();
         panels::refresh_structure(self);
         if self.state.borrow().project_tree_mode == crate::workbench::ProjectTreeMode::OpenOnly {
@@ -2973,7 +2985,9 @@ impl App {
             wb.active_markdown_studio_enabled()
                 && wb.markdown_view_mode == MarkdownViewMode::Wysiwyg
         };
-        if focus_wysiwyg {
+        if in_split_file {
+            self.editor.split_canvas.grab_focus();
+        } else if focus_wysiwyg {
             self.markdown.focus_active_editor(MarkdownViewMode::Wysiwyg);
         } else {
             self.editor.canvas.grab_focus();
@@ -2984,7 +2998,8 @@ impl App {
         {
             let mut wb = self.state.borrow_mut();
             wb.recompute_active_gutter_diff();
-            wb.refresh_in_file_matches_if_stale();
+            let shown = self.editor.shown_tabs(&wb);
+            wb.refresh_in_file_matches_if_stale(&shown);
             if self.editor.editing_split.get() {
                 self.editor.reveal_split_caret(&wb);
             } else {
@@ -5454,7 +5469,19 @@ fn handle_global_key(app: &Rc<App>, ev: &gdk::EventKey) -> glib::Propagation {
                 | "glcode.newTerminalTab"
         );
         if is_global {
-            app.dispatch_gui_action(action);
+            // Actions on the file at the caret act on the split pane's file when it has the focus.
+            let per_file = matches!(
+                action,
+                "glcode.toggleBookmark"
+                    | "glcode.toggleBookmarkMnemonic"
+                    | "glcode.fileStructure"
+                    | "glcode.actionPalette"
+            );
+            if per_file && app.editor.split_canvas.has_focus() {
+                editor::run_in_split(app, || app.dispatch_gui_action(action));
+            } else {
+                app.dispatch_gui_action(action);
+            }
             return glib::Propagation::Stop;
         }
     }
