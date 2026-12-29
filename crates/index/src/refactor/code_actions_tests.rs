@@ -892,6 +892,47 @@ fn php_property_declarations_and_static_uses_are_told_from_variables() {
     );
 }
 
+/// A Python signature over several lines: the body starts after its `):` line (#88).
+#[test]
+fn python_body_starts_after_a_multi_line_signature() {
+    let src = "class Config:\n    pass\n\ndef f(\n    cfg: Config,\n):\n    x = 1\n    return x\n\ndef g():\n    x = 2\n    return x\n";
+    let files = map_of(&[("a.py", src)]);
+    let rename = |at: &str, new_name: &str| {
+        let off = src.find(at).unwrap() + 1;
+        let plan = with_snapshot(&files, |s| plan_rename_symbol(s, "a.py", off, new_name)).unwrap();
+        apply(&files, &plan).remove("a.py").unwrap()
+    };
+    assert_eq!(
+        rename("Config,", "Settings"),
+        src.replace("Config", "Settings")
+    );
+    // `x` is local to `f`, not `g`'s.
+    assert_eq!(
+        rename("x = 1", "y"),
+        src.replace("x = 1\n    return x", "y = 1\n    return y")
+    );
+
+    // A body on the `:` line, and a `:` in the return annotation's brackets.
+    let src = "def g(\n    x: int,\n): return x\n\ndef f(\n    a: int,\n) -> Annotated[\n    int,\n    {\"min\": 0},\n]:\n    y = a\n    return y\n\ndef h():\n    y = 1\n    return y\n";
+    let files = map_of(&[("a.py", src)]);
+    let rename = |at: &str, new_name: &str| {
+        let off = src.find(at).unwrap() + 1;
+        let plan = with_snapshot(&files, |s| plan_rename_symbol(s, "a.py", off, new_name)).unwrap();
+        apply(&files, &plan).remove("a.py").unwrap()
+    };
+    assert_eq!(
+        rename("x: int", "v"),
+        src.replace("x: int,\n): return x", "v: int,\n): return v")
+    );
+    assert_eq!(
+        rename("y = a", "z"),
+        src.replace("y = a\n    return y", "z = a\n    return z")
+    );
+    // Extract Method on a return type is not in the function, and does not panic.
+    let sel = src.find("Annotated").unwrap();
+    let _ = plan_extract_method(src, "a.py", sel, sel + "Annotated".len(), "m");
+}
+
 #[test]
 fn non_ascii_identifiers_are_renamed_whole() {
     let files = map_of(&[("a.py", "def naïve(x):\n    return x\n\nprint(naïve(1))\n")]);
