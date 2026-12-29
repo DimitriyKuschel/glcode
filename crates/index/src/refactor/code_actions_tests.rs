@@ -546,6 +546,84 @@ fn rename_takes_literal_keys_for_fields() {
     )]);
 }
 
+/// A name that a file imports from another module is that module's symbol: offered, not
+/// renamed, also in the import from there (#54).
+#[test]
+fn textual_rename_offers_names_imported_from_elsewhere() {
+    assert_renames(&[
+        ("src/utils/internal/loader.ts", "export function «load»() {}\n"),
+        ("src/b.ts", "import { ‹load› } from 'other-lib';\n‹load›();\n"),
+        // Through an index file of a directory above, multi-line.
+        ("src/c.ts", "import {\n  «load»,\n} from './utils';\n«load»();\n"),
+        // An alias of the same name from elsewhere does not bind `load`.
+        (
+            "src/d.ts",
+            "import { ‹load› as legacy } from 'other-lib';\nimport { «load» } from '@/utils/loader.js';\n«load»(legacy);\n",
+        ),
+        // `load` here is the other module's `x`.
+        ("src/f.ts", "import { x as ‹load› } from 'other-lib';\n‹load›();\n"),
+        ("src/g.ts", "import * as ‹load› from 'other-lib';\n‹load›.run();\n"),
+        // Comments in the clause bind nothing.
+        (
+            "src/h.ts",
+            "import {\n  ‹load› // from other-lib\n} from 'other-lib';\n‹load›();\n",
+        ),
+        ("src/i.ts", "import {\n  foo, // also, load\n} from 'other-lib';\n«load»();\n"),
+        // Our module under another name, next to `load` from elsewhere.
+        (
+            "src/j.ts",
+            "import { «load» as mine } from './utils';\nimport { ‹load› } from 'other-lib';\n‹load›(mine);\n",
+        ),
+        // A re-export from our module binds no `load` in the file.
+        (
+            "src/k.ts",
+            "import { ‹load› } from 'other-lib';\nexport { «load» } from './utils';\n‹load›();\n",
+        ),
+        // An export without `;` is no import of `load` from './other'.
+        ("src/e.ts", "export { «load» }\nexport { x } from './other';\n"),
+    ]);
+    // From a use, the module the caret's file imports from is the symbol's.
+    assert_renames(&[
+        ("src/b.ts", "import { «load» } from './a';\n«load»();\n"),
+        ("src/a.ts", "export function «load»() {}\n"),
+        ("src/c.ts", "import { «load» } from './a';\n«load»();\n"),
+    ]);
+    assert_renames(&[
+        (
+            "src/b.ts",
+            "import { «load» as legacy } from './a';\nlegacy();\n",
+        ),
+        ("src/a.ts", "export function «load»() {}\n"),
+        ("src/c.ts", "import { «load» } from './a';\n«load»();\n"),
+    ]);
+    // From an import, only its module is the symbol's, not another one binding `load`.
+    assert_renames(&[
+        (
+            "src/j.ts",
+            "import { «load» as mine } from './a';\nimport { ‹load› } from 'other-lib';\n‹load›(mine);\n",
+        ),
+        ("src/a.ts", "export function «load»() {}\n"),
+        ("src/b.ts", "import { ‹load› } from 'other-lib';\n‹load›();\n"),
+    ]);
+    // In the symbol's own file too, an import from elsewhere is another symbol.
+    assert_renames(&[
+        (
+            "src/a.ts",
+            "import { ‹load› as legacy } from 'other-lib';\nexport function «load»() {\n  return legacy();\n}\n",
+        ),
+        ("src/c.ts", "import { «load» } from './a';\n«load»();\n"),
+    ]);
+    assert_renames(&[
+        ("pkg/sub/loader.py", "def «load»():\n    pass\n"),
+        ("pkg/b.py", "from other import ‹load›\n\n‹load›()\n"),
+        ("pkg/c.py", "from .sub.loader import «load»\n«load»()\n"),
+        (
+            "pkg/d.py",
+            "from pkg import (\n    # load is re-exported\n    «load»,\n)\nfrom other import ‹load› as legacy\n«load»(legacy)\n",
+        ),
+    ]);
+}
+
 #[test]
 fn textual_rename_from_a_use() {
     // The field, not the parameter of the same name.
