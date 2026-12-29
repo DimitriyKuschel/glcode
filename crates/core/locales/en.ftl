@@ -251,6 +251,9 @@ settings-font = Font
 settings-all-fonts = Show all fonts, not only monospace
 settings-size = Size
 settings-line-height = Line height
+settings-letter-spacing = Letter spacing
+settings-ligatures = Ligatures
+settings-ligatures-hint = Draws character pairs such as => and != as one glyph in fonts that have ligatures, such as Fira Code and JetBrains Mono. Letter spacing turns them off.
 settings-scrollback = Scrollback lines
 settings-tab-size = Tab size
 settings-insert-spaces = Indent with spaces

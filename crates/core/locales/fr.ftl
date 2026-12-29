@@ -251,6 +251,9 @@ settings-font = Police
 settings-all-fonts = Afficher toutes les polices, pas seulement celles à chasse fixe
 settings-size = Taille
 settings-line-height = Interligne
+settings-letter-spacing = Espacement des lettres
+settings-ligatures = Ligatures
+settings-ligatures-hint = Dessine les paires de caractères comme => et != en un seul glyphe dans les polices à ligatures, comme Fira Code et JetBrains Mono. L'espacement des lettres les désactive.
 settings-scrollback = Lignes d'historique
 settings-tab-size = Largeur de tabulation
 settings-insert-spaces = Indenter avec des espaces

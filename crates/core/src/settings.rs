@@ -53,6 +53,10 @@ pub struct EditorSettings {
     pub font_size: f32,
     #[serde(serialize_with = "shortest_f32")]
     pub line_height: f32,
+    /// Extra space between characters in px; negative values tighten the text.
+    #[serde(serialize_with = "shortest_f32")]
+    pub letter_spacing: f32,
+    /// Programming ligatures such as `=>` and `!=` drawn as one glyph, in fonts that have them.
     pub font_ligatures: bool,
     pub tab_size: usize,
     pub insert_spaces: bool,
@@ -164,6 +168,7 @@ impl Default for EditorSettings {
             font_family: "JetBrains Mono, Fira Code, Ubuntu Mono, monospace".into(),
             font_size: 13.0,
             line_height: 1.45,
+            letter_spacing: 0.0,
             font_ligatures: true,
             tab_size: 4,
             insert_spaces: true,
@@ -443,6 +448,14 @@ pub fn setting_descriptors() -> Vec<SettingDescriptor> {
             description: "Enable programming font ligatures".into(),
             value_type: "boolean".into(),
             default_value: "true".into(),
+        },
+        SettingDescriptor {
+            key: "editor.letter_spacing".into(),
+            category: "Editor".into(),
+            title: "Letter Spacing".into(),
+            description: "Extra space between characters in pixels; negative values tighten".into(),
+            value_type: "number".into(),
+            default_value: "0".into(),
         },
         SettingDescriptor {
             key: "editor.minimap".into(),

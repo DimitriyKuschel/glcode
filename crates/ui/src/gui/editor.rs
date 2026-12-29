@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use glcode_core::linters::DiagnosticSeverity;
+use glcode_core::settings::EditorSettings;
 use glcode_core::themes::Theme;
 use glcode_editor::{find_matching_bracket, CursorSet, MoveDirection, Selection, TokenKind};
 use glcode_index::refactor::{identifier_at, RefactorActionId};
@@ -50,8 +51,26 @@ const HOVER_LEAVE_GRACE: Duration = Duration::from_millis(300);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Metrics {
     pub char_w: f64,
+    /// Cell width without letter spacing: line numbers in the gutter are drawn without it.
+    pub digit_w: f64,
     pub line_h: f64,
     pub text_dy: f64,
+}
+
+/// Letter spacing range in px. Below it the cells of small fonts would overlap; above it the
+/// text no longer reads as words.
+pub(crate) const LETTER_SPACING_MIN: f32 = -2.0;
+pub(crate) const LETTER_SPACING_MAX: f32 = 10.0;
+
+/// `editor.letter_spacing` within [`LETTER_SPACING_MIN`]..[`LETTER_SPACING_MAX`]; 0 if it is
+/// no number.
+pub(crate) fn letter_spacing(es: &EditorSettings) -> f32 {
+    let spacing = es.letter_spacing;
+    if spacing.is_finite() {
+        spacing.clamp(LETTER_SPACING_MIN, LETTER_SPACING_MAX)
+    } else {
+        0.0
+    }
 }
 
 /// The editor font: `family` at `size_px` pixels.
@@ -62,19 +81,42 @@ pub(crate) fn editor_font(family: &str, size_px: f64) -> pango::FontDescription 
     desc
 }
 
-/// Cell width and row height of `desc` with the `line_height` factor from the settings.
+/// Text attributes of the editor font from the settings: letter spacing, and ligatures off
+/// (`liga` and `calt`, as fonts like Fira Code and JetBrains Mono draw theirs with contextual
+/// alternates) when the settings say so or letter spacing is set, which would pull a ligature's
+/// parts apart.
+pub(crate) fn font_attrs(es: &EditorSettings) -> pango::AttrList {
+    let attrs = pango::AttrList::new();
+    let spacing = (letter_spacing(es) as f64 * pango::SCALE as f64).round() as i32;
+    if !es.font_ligatures || spacing != 0 {
+        attrs.insert(pango::AttrFontFeatures::new("liga 0, calt 0"));
+    }
+    if spacing != 0 {
+        attrs.insert(pango::AttrInt::new_letter_spacing(spacing));
+    }
+    attrs
+}
+
+/// Cell width and row height of `desc` with the line height and letter spacing from the
+/// settings.
 pub(crate) fn measure_font(
     ctx: &pango::Context,
     desc: &pango::FontDescription,
-    line_height: f32,
+    es: &EditorSettings,
 ) -> Metrics {
     let size_px = desc.size() as f64 / pango::SCALE as f64;
     let layout = pango::Layout::new(ctx);
     layout.set_font_description(Some(desc));
-    layout.set_text("MMMMMMMMMMMMMMMMMMMM");
-    let (w, h) = layout.size();
-    let char_w = (w as f64 / pango::SCALE as f64 / 20.0).max(4.0);
-    let natural_h = h as f64 / pango::SCALE as f64;
+    let width = |cells: usize| {
+        layout.set_text(&"M".repeat(cells));
+        layout.size().0 as f64 / pango::SCALE as f64
+    };
+    let digit_w = (width(20) / 20.0).max(1.0);
+    let natural_h = layout.size().1 as f64 / pango::SCALE as f64;
+    layout.set_attributes(Some(&font_attrs(es)));
+    // The difference of two runs leaves out the spacing Pango adds at a run's ends.
+    let char_w = ((width(40) - width(20)) / 20.0).max(1.0);
+    let line_height = es.line_height;
     let factor = if line_height > 0.9 {
         line_height as f64
     } else {
@@ -84,6 +126,7 @@ pub(crate) fn measure_font(
     let text_dy = ((line_h - natural_h) / 2.0).floor();
     Metrics {
         char_w,
+        digit_w,
         line_h,
         text_dy,
     }
@@ -364,6 +407,7 @@ impl EditorView {
             adj,
             metrics: Cell::new(Metrics {
                 char_w: 8.0,
+                digit_w: 8.0,
                 line_h: 20.0,
                 text_dy: 2.0,
             }),
@@ -420,11 +464,8 @@ impl EditorView {
     pub fn update_font(&self, wb: &WorkbenchState) {
         let es = &wb.settings.editor;
         let desc = editor_font(&es.font_family, wb.editor_font_size() as f64);
-        self.metrics.set(measure_font(
-            &self.canvas.pango_context(),
-            &desc,
-            es.line_height,
-        ));
+        self.metrics
+            .set(measure_font(&self.canvas.pango_context(), &desc, es));
         *self.font.borrow_mut() = desc;
 
         let mut ui =
@@ -465,7 +506,7 @@ impl EditorView {
         let total = tab.map(|t| t.doc.buffer.line_count()).unwrap_or(1);
         let digits = total.to_string().len().max(3) as f64;
         let num_left = 10.0;
-        let num_right = num_left + digits * m.char_w;
+        let num_right = num_left + digits * m.digit_w;
         let icon_x = num_right + 6.0;
         let fold_x = icon_x + 19.0;
         let diff_x = fold_x + 14.0;
@@ -528,7 +569,7 @@ impl EditorView {
         let m = self.metrics.get();
         set_tab_stops(&layout, m.char_w, wb.settings.editor.tab_size);
 
-        let attrs = pango::AttrList::new();
+        let attrs = font_attrs(&wb.settings.editor);
         let (r, g, b) = Rgb::hex(&wb.theme.ui.text_primary).to_pango();
         attrs.insert(pango::AttrColor::new_foreground(r, g, b));
         for sp in tab.doc.highlight_line(line0) {
@@ -1183,7 +1224,7 @@ impl EditorView {
         } else {
             self.split_hover_gutter_line.get()
         };
-        let bp_cx = (g.num_left + g.num_right) / 2.0 + m.char_w * 0.3;
+        let bp_cx = (g.num_left + g.num_right) / 2.0 + m.digit_w * 0.3;
 
         for (row, &line0) in visible_slice.iter().enumerate() {
             let y = row as f64 * m.line_h;

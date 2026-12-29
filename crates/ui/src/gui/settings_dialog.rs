@@ -13,7 +13,10 @@ use std::time::Duration;
 use glcode_core::settings::{EditorSettings, Settings, TerminalSettings};
 use gtk::prelude::*;
 
-use super::editor::{editor_font, measure_font, set_tab_stops};
+use super::editor::{
+    editor_font, font_attrs, letter_spacing as letter_spacing_px, measure_font, set_tab_stops,
+    LETTER_SPACING_MAX, LETTER_SPACING_MIN,
+};
 use super::style::{add_class, ui_font_size, Rgb, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN};
 use super::App;
 use crate::workbench::{zoomed_font_size, FONT_SIZE_MAX, FONT_SIZE_MIN};
@@ -106,6 +109,22 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         &app.t("settings-line-height"),
         &line_height,
     );
+    let letter_spacing = spin(
+        LETTER_SPACING_MIN,
+        LETTER_SPACING_MAX,
+        0.1,
+        1,
+        letter_spacing_px(&s.editor),
+    );
+    form.row(
+        "editor.letter_spacing",
+        &app.t("settings-letter-spacing"),
+        &letter_spacing,
+    );
+    let ligatures = gtk::CheckButton::with_label(&app.t("settings-ligatures"));
+    ligatures.set_active(s.editor.font_ligatures);
+    ligatures.set_tooltip_text(Some(&app.t("settings-ligatures-hint")));
+    form.row("editor.font_ligatures", "", &ligatures);
     let preview = gtk::DrawingArea::new();
     preview.set_size_request(-1, 150);
     let preview_frame = gtk::Frame::new(None);
@@ -278,6 +297,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
         &ui_size,
         &editor_size,
         &line_height,
+        &letter_spacing,
         &terminal_size,
         &scrollback,
         &tab_size,
@@ -344,6 +364,13 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             ed.change(|s| &mut s.editor.line_height, sb.value() as f32)
         });
     }
+    {
+        let ed = writer.clone();
+        letter_spacing.connect_value_changed(move |sb| {
+            ed.change(|s| &mut s.editor.letter_spacing, sb.value() as f32)
+        });
+    }
+    save_on_toggle(&ligatures, &writer, |s| &mut s.editor.font_ligatures);
     {
         let ed = writer.clone();
         terminal_size.connect_value_changed(move |sb| {
@@ -467,6 +494,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             (&ui_size, d.ui_font_size),
             (&editor_size, e.font_size),
             (&line_height, e.line_height),
+            (&letter_spacing, e.letter_spacing),
             (&terminal_size, t.font_size),
             (&scrollback, t.scrollback_lines as f32),
             (&tab_size, e.tab_size as f32),
@@ -481,6 +509,7 @@ pub(crate) fn show_settings_dialog(app: &Rc<App>) {
             (&reformat_on_save, e.reformat_on_save),
             (&trim_whitespace, e.trim_trailing_whitespace),
             (&final_newline, e.insert_final_newline),
+            (&ligatures, e.font_ligatures),
             (&caret_blink, e.caret_blink),
             (&indent_guides, e.indent_guides),
             (&sticky_scroll, e.sticky_scroll),
@@ -720,7 +749,8 @@ fn spin(min: f32, max: f32, step: f64, digits: u32, value: f32) -> gtk::SpinButt
     spin
 }
 
-/// Sample code in the editor's font, line height, tab size and colors, at the dialog's size
+/// Sample code in the editor's font, line height, letter spacing, ligatures, tab size and
+/// colors, at the dialog's size
 /// (without the Ctrl+wheel zoom).
 fn draw_preview(app: &App, area: &gtk::DrawingArea, cr: &cairo::Context, size_px: f64) {
     let wb = app.state.borrow();
@@ -729,10 +759,10 @@ fn draw_preview(app: &App, area: &gtk::DrawingArea, cr: &cairo::Context, size_px
     let _ = cr.paint();
     let ctx = area.pango_context();
     let desc = editor_font(&es.font_family, size_px);
-    let m = measure_font(&ctx, &desc, es.line_height);
+    let m = measure_font(&ctx, &desc, es);
     let sc = area.style_context();
     let (r, g, b) = Rgb::hex(&wb.theme.ui.text_primary).to_pango();
-    let attrs = pango::AttrList::new();
+    let attrs = font_attrs(es);
     attrs.insert(pango::AttrColor::new_foreground(r, g, b));
     for (i, line) in PREVIEW_TEXT.lines().enumerate() {
         let layout = pango::Layout::new(&ctx);
