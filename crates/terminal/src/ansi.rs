@@ -894,8 +894,24 @@ impl TerminalGrid {
         }
     }
 
+    /// Keeps at most `max` lines of scrollback from now on, dropping the oldest lines above
+    /// that at once. Stable line numbers ([`GridPoint`]s of selections) stay valid.
+    pub fn set_max_scrollback(&mut self, max: usize) {
+        self.max_scrollback = max;
+        let excess = self.scrollback.len().saturating_sub(max);
+        self.scrollback.drain(..excess);
+        self.scrollback_wrapped
+            .drain(..excess.min(self.scrollback_wrapped.len()));
+        self.total_scrollback_evicted = self.total_scrollback_evicted.saturating_add(excess as u64);
+    }
+
     fn push_scrollback(&mut self, line: Vec<Cell>, wrapped: bool) {
-        if self.max_scrollback == 0 || self.alt_active {
+        if self.alt_active {
+            return;
+        }
+        if self.max_scrollback == 0 {
+            // The line leaves the grid at once; stable line numbers still move past it.
+            self.total_scrollback_evicted = self.total_scrollback_evicted.saturating_add(1);
             return;
         }
         if self.scrollback.len() >= self.max_scrollback {
@@ -2312,6 +2328,49 @@ mod tests {
             grid.encode_key(TerminalKey::Up, KeyModifiers::default()),
             Some(b"\x1b[A".to_vec())
         );
+    }
+
+    #[test]
+    fn lowering_the_scrollback_limit_drops_the_oldest_lines() {
+        let mut grid = TerminalGrid::with_scrollback(10, 2, 100);
+        for i in 0..6 {
+            grid.feed(format!("line-{i}\r\n").as_bytes());
+        }
+        assert_eq!(grid.scrollback_len(), 5);
+        let evicted = grid.total_scrollback_pushed() - grid.scrollback_len() as u64;
+        grid.set_max_scrollback(2);
+        assert_eq!(grid.scrollback_lines(), vec!["line-3", "line-4"]);
+        assert_eq!(
+            grid.total_scrollback_pushed() - grid.scrollback_len() as u64,
+            evicted + 3
+        );
+        // New lines keep to the new limit.
+        grid.feed(b"line-6\r\n");
+        assert_eq!(grid.scrollback_lines(), vec!["line-4", "line-5"]);
+
+        // A selection keeps its text while lines leave the grid, also with no scrollback.
+        let line = grid.viewport_top_line(0);
+        let sel = TerminalSelection {
+            anchor: GridPoint { line, col: 0 },
+            head: GridPoint { line, col: 5 },
+            mode: SelectionMode::Char,
+            alt_screen: false,
+        };
+        assert_eq!(grid.extract_selection(&sel), "line-6");
+        grid.set_max_scrollback(0);
+        assert_eq!(grid.scrollback_len(), 0);
+        assert_eq!(grid.extract_selection(&sel), "line-6");
+        grid.feed(b"line-7\r\n");
+        assert_eq!(grid.extract_selection(&sel), "");
+        let line = grid.viewport_top_line(0);
+        let sel = TerminalSelection {
+            anchor: GridPoint { line, col: 0 },
+            head: GridPoint { line, col: 5 },
+            ..sel
+        };
+        assert_eq!(grid.extract_selection(&sel), "line-7");
+        grid.feed(b"line-8\r\n");
+        assert_eq!(grid.extract_selection(&sel), "");
     }
 
     #[test]

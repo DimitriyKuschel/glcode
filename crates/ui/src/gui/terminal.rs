@@ -105,6 +105,8 @@ pub(crate) struct TerminalView {
     active_id: Cell<u64>,
     next_id: Cell<u64>,
     font: RefCell<pango::FontDescription>,
+    /// Lines of scrollback each session keeps (`terminal.scrollback_lines`).
+    scrollback: Cell<usize>,
     cell: Cell<(f64, f64)>,
     /// Whether every character of the font advances one cell (`i` as wide as `M`).
     monospace: Cell<bool>,
@@ -116,7 +118,13 @@ const PAD_X: f64 = 10.0;
 const PAD_Y: f64 = 6.0;
 
 impl TerminalView {
-    pub fn new(cwd: &Path, font_family: &str, font_size_px: f32, default_label: &str) -> Self {
+    pub fn new(
+        cwd: &Path,
+        font_family: &str,
+        font_size_px: f32,
+        scrollback: usize,
+        default_label: &str,
+    ) -> Self {
         // ---- Terminal tab bar ----
         let tab_strip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         let tab_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -201,6 +209,7 @@ impl TerminalView {
             active_id: Cell::new(0),
             next_id: Cell::new(1),
             font: RefCell::new(terminal_font(font_family, font_size_px)),
+            scrollback: Cell::new(scrollback),
             cell: Cell::new((7.5, 17.0)),
             monospace: Cell::new(true),
             tabs_signature: RefCell::new(String::new()),
@@ -221,6 +230,32 @@ impl TerminalView {
         *self.font.borrow_mut() = terminal_font(family, size_px);
         self.measure();
         self.canvas.queue_draw();
+    }
+
+    /// Keeps `lines` of scrollback in every terminal tab, open and new.
+    pub fn set_scrollback(&self, lines: usize) {
+        if self.scrollback.replace(lines) == lines {
+            return;
+        }
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            if let Some(sess) = tab.session.as_mut() {
+                sess.grid_mut().set_max_scrollback(lines);
+                tab.scroll_offset = tab.scroll_offset.min(sess.grid().scrollback_len());
+            }
+        }
+        self.canvas.queue_draw();
+    }
+
+    fn spawn_session(
+        &self,
+        profile: &ShellProfile,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Option<PtySession> {
+        let mut session = PtySession::spawn(profile, cwd, cols, rows).ok()?;
+        session.grid_mut().set_max_scrollback(self.scrollback.get());
+        Some(session)
     }
 
     pub fn focus(&self) {
@@ -431,7 +466,7 @@ impl TerminalView {
         let chosen = profile.or_else(|| detect_shell_profiles().into_iter().next());
         let session = chosen
             .as_ref()
-            .and_then(|prof| PtySession::spawn(prof, cwd, cols, rows).ok());
+            .and_then(|prof| self.spawn_session(prof, cwd, cols, rows));
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         {
@@ -971,7 +1006,7 @@ impl TerminalView {
                     .or_else(|| detect_shell_profiles().into_iter().next());
                 tab.session = prof
                     .as_ref()
-                    .and_then(|p| PtySession::spawn(p, &tab.cwd, cols, rows).ok());
+                    .and_then(|p| self.spawn_session(p, &tab.cwd, cols, rows));
                 tab.profile = prof;
                 tab.exited = false;
                 tab.scroll_offset = 0;
