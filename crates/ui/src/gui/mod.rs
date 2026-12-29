@@ -1265,6 +1265,7 @@ fn run_ide_window(
         &wb.workspace_root,
         &wb.settings.terminal.font_family,
         wb.terminal_font_size(),
+        wb.settings.terminal.scrollback_lines,
         &wb.l10n.t("ui-terminal-local"),
     );
     let search_popup = search::SearchPopup::new();
@@ -3693,17 +3694,19 @@ impl App {
     }
 
     /// Redraws the editors and terminals with the font, line height and tab size from the
-    /// settings and the font zoom.
+    /// settings and the font zoom, and gives the terminals the scrollback size.
     pub fn apply_text_settings(self: &Rc<Self>) {
-        let (family, size) = {
+        let (family, size, scrollback) = {
             let wb = self.state.borrow();
             self.editor.update_font(&wb);
             (
                 wb.settings.terminal.font_family.clone(),
                 wb.terminal_font_size(),
+                wb.settings.terminal.scrollback_lines,
             )
         };
         self.terminal.set_font(&family, size);
+        self.terminal.set_scrollback(scrollback);
         self.editor.canvas.queue_draw();
         if self.editor.split_box.is_visible() {
             self.editor.split_canvas.queue_draw();
