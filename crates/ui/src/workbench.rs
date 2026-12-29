@@ -4697,10 +4697,22 @@ impl WorkbenchState {
             }
         }
 
-        // 2. External system formatter (`gofmt`, `rustfmt`, `ruff format`) or built-in structural formatter.
-        let formatted = try_external_formatter(&self.workspace_root, lang, &content)
-            .or_else(|| format_code_builtin(&content, &rel, tab_size, insert_spaces))
-            .unwrap_or_else(|| content.clone());
+        // 2. External system formatter (`gofmt`, `rustfmt`, `ruff format`), or the built-in
+        // structural formatter when there is none. A file the formatter rejects (a syntax
+        // error) stays as it is: the built-in one would indent everything after an unbalanced
+        // bracket one level deeper.
+        let formatted =
+            match try_external_formatter(&self.workspace_root.join(&rel), lang, &content) {
+                Some(Ok(formatted)) => formatted,
+                Some(Err(error)) => {
+                    self.status_message = self
+                        .l10n
+                        .t_args("status-format-rejected", &[("error", &error)]);
+                    return Ok(false);
+                }
+                None => format_code_builtin(&content, &rel, tab_size, insert_spaces)
+                    .unwrap_or_else(|| content.clone()),
+            };
 
         if formatted == content {
             self.status_message = self.l10n.t("status-already-formatted");

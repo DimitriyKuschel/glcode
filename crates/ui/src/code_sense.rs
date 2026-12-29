@@ -1827,44 +1827,204 @@ pub fn line_col_1based_to_byte(text: &str, line1: u32, col1: u32) -> usize {
 }
 
 /// Formats `content` using a system formatter (`gofmt`, `rustfmt`, etc.) when LSP formatting is unavailable.
-/// Already formatted content is returned as it is; `None` means there is no formatter or it failed.
+/// Already formatted content is returned as it is.
+///
+/// `file` is the formatted file's path: the formatter runs in its directory, so it finds the
+/// configuration next to the file (`rustfmt.toml`, `pyproject.toml`), and `rustfmt` gets the
+/// edition of the file's crate, as `cargo fmt` passes it. `None`: no formatter for the
+/// language, or it is not installed. `Err`: the formatter rejected the file (usually a syntax
+/// error), with its first message; the file is then left as it is.
 pub fn try_external_formatter(
-    workspace_root: &Path,
+    file: &Path,
     lang: EditorLanguage,
     content: &str,
-) -> Option<String> {
+) -> Option<Result<String, String>> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let (bin, args): (&str, &[&str]) = match lang {
-        EditorLanguage::Go => ("gofmt", &[]),
-        EditorLanguage::Rust => ("rustfmt", &["--edition", "2021"]),
-        EditorLanguage::Python => ("ruff", &["format", "-"]),
+    let edition;
+    let (bin, args): (&str, Vec<&str>) = match lang {
+        EditorLanguage::Go => ("gofmt", Vec::new()),
+        EditorLanguage::Rust => {
+            edition = rust_edition(file);
+            ("rustfmt", vec!["--edition", edition.as_str()])
+        }
+        EditorLanguage::Python => ("ruff", vec!["format", "-"]),
         _ => return None,
     };
     let exe = glcode_lsp::resolve_server_binary(bin)?;
-    let mut child = Command::new(exe)
-        .args(args)
-        .current_dir(workspace_root)
+    let mut cmd = Command::new(exe);
+    cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(content.as_bytes());
+        .stderr(Stdio::piped());
+    // The nearest existing directory, without the `\\?\` prefix that `cmd.exe` wrappers
+    // reject as a working directory.
+    if let Some(dir) = file.ancestors().skip(1).find(|d| d.is_dir()) {
+        cmd.current_dir(glcode_common::paths::strip_verbatim_prefix(
+            dir.to_path_buf(),
+        ));
     }
-    let out = child.wait_with_output().ok()?;
+    let mut child = cmd.spawn().ok()?;
+    let stdin = child.stdin.take();
+    // The input goes in on its own thread: a formatter that writes before it has read
+    // everything would otherwise wait for us while we wait for it.
+    let out = std::thread::scope(|scope| {
+        if let Some(mut stdin) = stdin {
+            scope.spawn(move || {
+                let _ = stdin.write_all(content.as_bytes());
+            });
+        }
+        child.wait_with_output()
+    })
+    .ok()?;
     if !out.status.success() {
-        return None;
+        return Some(Err(formatter_error(bin, &out)));
     }
-    String::from_utf8(out.stdout).ok()
+    Some(String::from_utf8(out.stdout).map_err(|_| format!("{bin} wrote invalid UTF-8")))
+}
+
+/// The line of a failed formatter's stderr that says what is wrong: the first error, else the
+/// first line that is not a warning (`rustfmt` warns about nightly options first, `gofmt`
+/// prints `<standard input>:3:5: ...`), else the exit status.
+fn formatter_error(bin: &str, out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let starts = |line: &str, word: &str| {
+        line.get(..word.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(word))
+    };
+    lines
+        .iter()
+        .find(|l| starts(l, "error"))
+        .or_else(|| lines.iter().find(|l| !starts(l, "warning")))
+        .map(|l| l.to_string())
+        .unwrap_or_else(|| format!("{bin} exited with {}", out.status))
+}
+
+/// The Rust edition of the crate `file` belongs to: `package.edition` of the nearest
+/// `Cargo.toml` above it, or for `edition.workspace = true` the `workspace.package.edition`
+/// of the workspace manifest. A package without an edition is 2015, as in Cargo; a file
+/// outside any crate gets 2021.
+fn rust_edition(file: &Path) -> String {
+    let mut inherited = false;
+    for dir in file.ancestors().skip(1) {
+        let manifest = match std::fs::read_to_string(dir.join("Cargo.toml")) {
+            Ok(text) => text.parse::<toml::Table>(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // An unreadable manifest belongs to this crate: don't take an outer one's.
+            Err(_) => break,
+        };
+        // A manifest being edited may not parse.
+        let Ok(manifest) = manifest else {
+            break;
+        };
+        if !inherited {
+            let Some(package) = manifest.get("package") else {
+                // A virtual workspace above the file: no package of it holds the file.
+                if manifest.contains_key("workspace") {
+                    break;
+                }
+                continue;
+            };
+            match package.get("edition") {
+                Some(toml::Value::String(edition)) => return edition.clone(),
+                // The workspace manifest has it; that may be this very file.
+                Some(edition)
+                    if edition.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+                {
+                    inherited = true;
+                }
+                _ => return "2015".to_string(),
+            }
+        }
+        if let Some(workspace) = manifest.get("workspace") {
+            let edition = workspace
+                .get("package")
+                .and_then(|p| p.get("edition"))
+                .and_then(toml::Value::as_str);
+            // The workspace the crate inherits from: an outer manifest is not it.
+            return edition.unwrap_or("2021").to_string();
+        }
+    }
+    "2021".to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glcode_editor::{CursorSet, EditorDocument};
+
+    #[cfg(unix)]
+    #[test]
+    fn formatter_error_names_the_error_not_a_warning() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = |stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(256),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let rustfmt = "Warning: can't set `imports_granularity = Crate`, unstable features are \
+                       only available in nightly channel.\n\
+                       error: this file contains an unclosed delimiter\n --> <stdin>:3:12\n";
+        assert_eq!(
+            formatter_error("rustfmt", &failed(rustfmt)),
+            "error: this file contains an unclosed delimiter"
+        );
+        let gofmt = "<standard input>:6:2: expected '}', found 'EOF'\n";
+        assert_eq!(
+            formatter_error("gofmt", &failed(gofmt)),
+            "<standard input>:6:2: expected '}', found 'EOF'"
+        );
+        assert_eq!(
+            formatter_error("ruff", &failed("")),
+            "ruff exited with exit status: 1"
+        );
+    }
+
+    #[test]
+    fn rust_edition_comes_from_the_crate_or_its_workspace() {
+        let root = std::env::temp_dir().join(format!("glcode-edition-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\nedition.workspace = true\n\n\
+             [workspace]\nmembers = [\"own\", \"inherits\"]\n\n\
+             [workspace.package]\nedition = \"2024\"\n",
+        );
+        write(
+            "own/Cargo.toml",
+            "[package]\nname = \"own\"\nedition = \"2018\"\n",
+        );
+        write(
+            "inherits/Cargo.toml",
+            "[package]\nname = \"i\"\nedition = { workspace = true }\n",
+        );
+        write("old/Cargo.toml", "[package]\nname = \"old\"\n");
+        let edition = |rel: &str| rust_edition(&root.join(rel));
+        assert_eq!(edition("own/src/lib.rs"), "2018");
+        assert_eq!(edition("inherits/src/deep/mod.rs"), "2024");
+        // The root package inherits from the workspace table of its own manifest.
+        assert_eq!(edition("src/main.rs"), "2024");
+        assert_eq!(edition("old/src/lib.rs"), "2015");
+        // Neither a manifest that does not parse nor a virtual workspace hands the file to
+        // the enclosing crate.
+        write("broken/Cargo.toml", "[package\nname = \"broken\"\n");
+        write("virtual/Cargo.toml", "[workspace]\nmembers = []\n");
+        assert_eq!(edition("broken/src/lib.rs"), "2021");
+        assert_eq!(edition("virtual/tools/gen.rs"), "2021");
+        assert_eq!(rust_edition(Path::new("/nonexistent/glcode/x.rs")), "2021");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn php_completion_at_end_of_line_does_not_panic() {

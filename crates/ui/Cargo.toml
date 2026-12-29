@@ -26,6 +26,7 @@ glcode-docker.workspace = true
 glcode-k8s.workspace = true
 glcode-plugin-api.workspace = true
 glcode-plugin-host.workspace = true
+toml.workspace = true
 
 gtk = { workspace = true, optional = true }
 gdk = { workspace = true, optional = true }

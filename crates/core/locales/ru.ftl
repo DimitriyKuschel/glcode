@@ -441,6 +441,7 @@ status-no-quick-doc = Документация для символа не най
 status-no-refactorings = Нет доступных рефакторингов в этой позиции
 status-refactor-no-changes = Рефакторинг не внёс изменений
 status-reformatted = Код отформатирован
+status-format-rejected = Код не отформатирован, форматтер сообщил: { $error }
 tab-close-all = Закрыть все вкладки
 tab-close-others = Закрыть остальные вкладки
 tab-close-unpinned = Закрыть незакреплённые вкладки
