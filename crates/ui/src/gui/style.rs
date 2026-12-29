@@ -96,6 +96,9 @@ pub(crate) fn file_type_color(name: &str) -> &'static str {
 const BASE_UI_FONT_PX: f64 = 13.0;
 pub(crate) const UI_FONT_SIZE_MIN: f32 = 8.0;
 pub(crate) const UI_FONT_SIZE_MAX: f32 = 32.0;
+/// Interface scale range: text, icons and spacing of menus, panels, tabs and dialogs.
+pub(crate) const UI_SCALE_MIN: f64 = 0.8;
+pub(crate) const UI_SCALE_MAX: f64 = 2.0;
 
 /// Loads a stylesheet from [`theme_css`] and picks the light/dark GTK variant that matches the
 /// theme's `appearance` (for dialogs we don't style).
@@ -110,7 +113,19 @@ pub(crate) fn load_theme_css(provider: &gtk::CssProvider, appearance: ThemeAppea
 /// with `ui_font_size`; the editor and the terminal canvases have their own fonts.
 pub(crate) fn theme_css(theme: &Theme, settings: &Settings) -> String {
     let css = build_css(theme, &css_font_family(&settings.ui_font));
-    scale_font_sizes(&css, f64::from(ui_font_size(settings)) / BASE_UI_FONT_PX)
+    let scale = ui_scale(settings);
+    let font = f64::from(ui_font_size(settings)) / BASE_UI_FONT_PX * scale;
+    scale_lengths(&css, scale, font)
+}
+
+/// `ui_scale` within the range the Settings dialog offers; 1 if it is no number.
+pub(crate) fn ui_scale(settings: &Settings) -> f64 {
+    let scale = f64::from(settings.ui_scale);
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+    } else {
+        1.0
+    }
 }
 
 /// `ui_font_size` within the range the Settings dialog offers; the default if it is no size.
@@ -147,28 +162,44 @@ fn css_font_family(list: &str) -> String {
     families.join(", ")
 }
 
-/// Multiplies every `font-size: <n>px` in `css` by `factor`.
-fn scale_font_sizes(css: &str, factor: f64) -> String {
-    const KEY: &str = "font-size:";
+/// Multiplies the pixel lengths of `css`: font sizes by `font` (to 1/100 px), other lengths
+/// (padding, margins, minimum sizes, borders) by `length`, rounded to whole pixels and at least
+/// 1 px when they were not 0.
+fn scale_lengths(css: &str, length: f64, font: f64) -> String {
     let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(at) = rest.find(KEY) {
-        let (head, tail) = rest.split_at(at + KEY.len());
-        out.push_str(head);
-        let value = tail.trim_start();
-        let digits = value
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(value.len());
-        rest = match value[..digits].parse::<f64>() {
-            Ok(px) if value[digits..].starts_with("px") => {
-                let scaled = (px * factor * 100.0).round() / 100.0;
-                out.push_str(&format!(" {scaled}"));
-                &value[digits..]
-            }
-            _ => tail,
+    let (mut from, mut copied) = (0, 0);
+    while let Some(found) = css[from..].find("px") {
+        let px = from + found;
+        from = px + 2;
+        let start = css[..px]
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+            .len();
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if css[..start].ends_with(word) || css[px + 2..].starts_with(word) {
+            continue;
+        }
+        let Ok(value) = css[start..px].parse::<f64>() else {
+            continue;
         };
+        let declaration = css[..start].rfind([';', '{']).map_or(0, |i| i + 1);
+        let property = css[declaration..start]
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let scaled = if property == "font-size" {
+            (value * font * 100.0).round() / 100.0
+        } else if length == 1.0 || value == 0.0 || property == "font-family" {
+            // A font may be named like `Pixel 8px`.
+            continue;
+        } else {
+            (value * length).round().max(1.0)
+        };
+        out.push_str(&css[copied..start]);
+        out.push_str(&scaled.to_string());
+        copied = px;
     }
-    out.push_str(rest);
+    out.push_str(&css[copied..]);
     out
 }
 
@@ -1413,12 +1444,24 @@ mod tests {
     }
 
     #[test]
-    fn scales_only_pixel_font_sizes() {
+    fn scales_pixel_lengths_and_font_sizes() {
         assert_eq!(
-            scale_font_sizes("a { font-size: 13px; } b { font-size:11.5px }", 2.0),
-            "a { font-size: 26px; } b { font-size: 23px }"
+            scale_lengths("a { font-size: 13px; } b { font-size:11.5px }", 1.0, 2.0),
+            "a { font-size: 26px; } b { font-size:23px }"
         );
-        let other = "a { font-size: 1.2em; min-height: 13px; }";
-        assert_eq!(scale_font_sizes(other, 2.0), other);
+        // At scale 1 other lengths stay as they are; em sizes and names never change.
+        let other = "a { font-size: 1.2em; min-height: 13px; padding: 0 0.5px; } .x2px { }";
+        assert_eq!(scale_lengths(other, 1.0, 2.0), other);
+        // Font names keep their numbers, and other characters may come before `px`.
+        let fonts = "a { font-family: \"Pixel 8px\", \"Шрифт12px\"; }";
+        assert_eq!(scale_lengths(fonts, 2.0, 2.0), fonts);
+        assert_eq!(
+            scale_lengths(
+                "a { padding: 4px 6px; border: 1px solid; margin: -3px 0px; box-shadow: 0 0 0 2px x; }",
+                1.25,
+                1.0
+            ),
+            "a { padding: 5px 8px; border: 1px solid; margin: -4px 0px; box-shadow: 0 0 0 3px x; }"
+        );
     }
 }
