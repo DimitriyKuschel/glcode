@@ -564,6 +564,10 @@ struct FsWatchWorker {
     /// Number of tree scans run so far (regression guard against rescan loops).
     #[cfg_attr(not(test), allow(dead_code))]
     scans: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Whether the worker got native notifications; without them (no inotify instance left) it
+    /// scans every 750 ms.
+    #[cfg_attr(not(test), allow(dead_code))]
+    native: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 const FS_EVENT_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -590,6 +594,8 @@ impl FsWatchWorker {
         let event_tx = cmd_tx.clone();
         let scans = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let scans_worker = std::sync::Arc::clone(&scans);
+        let native = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let native_worker = std::sync::Arc::clone(&native);
         let _ = thread::Builder::new()
             .name("glcode-fs-watcher".into())
             .spawn(move || {
@@ -601,6 +607,7 @@ impl FsWatchWorker {
                         }
                     })
                     .ok();
+                native_worker.store(notifier.is_some(), std::sync::atomic::Ordering::Relaxed);
                 let mut watched: std::collections::HashSet<PathBuf> = Default::default();
                 let mut sync_watches =
                     |notifier: &mut Option<notify::RecommendedWatcher>, w: &WorkspaceWatcher| {
@@ -689,12 +696,18 @@ impl FsWatchWorker {
             cmd_tx,
             delta_rx,
             scans,
+            native,
         }
     }
 
     #[cfg(test)]
     fn scan_count(&self) -> u64 {
         self.scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn has_native_notifications(&self) -> bool {
+        self.native.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn poll_now(&self) {
@@ -5602,11 +5615,16 @@ mod fs_watch_worker_tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let after_reads = worker.scan_count();
-        assert_eq!(
-            after_reads, before,
-            "reading files and listing directories must not schedule scans"
-        );
+        // Without native notifications (no inotify instance left) the worker polls every
+        // 750 ms, and the polls scan whatever happens; a change is still detected.
+        let native = worker.has_native_notifications();
+        if native {
+            assert_eq!(
+                worker.scan_count(),
+                before,
+                "reading files and listing directories must not schedule scans"
+            );
+        }
 
         std::fs::write(dir.join("a/b/new.go"), "package main\n").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -5618,9 +5636,11 @@ mod fs_watch_worker_tests {
         let delta = seen.expect("a created file is detected");
         assert!(format!("{delta:?}").contains("new.go"));
         // Settles: the scan that found the change does not start a loop.
-        let settled = worker.scan_count();
-        std::thread::sleep(Duration::from_millis(800));
-        assert!(worker.scan_count() <= settled + 1);
+        if native {
+            let settled = worker.scan_count();
+            std::thread::sleep(Duration::from_millis(800));
+            assert!(worker.scan_count() <= settled + 1);
+        }
         worker.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
