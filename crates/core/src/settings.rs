@@ -158,10 +158,12 @@ pub struct AiSettings {
 
 /// Where the tool windows of the bottom group are docked, by id (`terminal`, `git`), in the
 /// order of their stripe buttons: those in `right` sit in the right panel, the others in the
-/// bottom panel in the order of `bottom`, followed by the ones it leaves out.
+/// bottom panel in the order of `bottom`, followed by the ones it leaves out. `left` orders the
+/// left group's buttons (`project`, `todo`) the same way.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolWindowSettings {
+    pub left: Vec<String>,
     pub bottom: Vec<String>,
     pub right: Vec<String>,
 }
