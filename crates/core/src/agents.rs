@@ -1,4 +1,4 @@
-//! AI Agents via installed CLI harnesses (Claude Code, Codex CLI, Antigravity CLI),
+//! AI Agents via installed CLI harnesses (Claude Code, Codex CLI, Antigravity CLI, OpenCode),
 //! multi-session manager, git worktree isolation spec, and GLCode MCP Server.
 
 use std::fs;
@@ -12,22 +12,34 @@ use glcode_index::search::{IndexState, SearchScope};
 use glcode_index::trigram::FindOptions;
 use glcode_index::WorkspaceIndex;
 
-use crate::project::which_binary;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HarnessKind {
     ClaudeCode,
     CodexCli,
     AntigravityCli,
+    OpenCode,
 }
 
 impl HarnessKind {
+    pub const ALL: [HarnessKind; 4] = [
+        Self::ClaudeCode,
+        Self::CodexCli,
+        Self::AntigravityCli,
+        Self::OpenCode,
+    ];
+
     pub fn binary_name(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude",
             Self::CodexCli => "codex",
             Self::AntigravityCli => "agy",
+            Self::OpenCode => "opencode",
         }
+    }
+
+    /// The harness whose [`binary_name`](Self::binary_name) is `name`.
+    pub fn from_binary_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.binary_name() == name)
     }
 
     pub fn display_name(self) -> &'static str {
@@ -35,6 +47,7 @@ impl HarnessKind {
             Self::ClaudeCode => "Claude Code",
             Self::CodexCli => "Codex CLI",
             Self::AntigravityCli => "Antigravity CLI",
+            Self::OpenCode => "OpenCode",
         }
     }
 
@@ -52,6 +65,8 @@ impl HarnessKind {
             Self::AntigravityCli => {
                 vec![format!("--prompt-interactive={prompt}")]
             }
+            // The OpenCode TUI starts with `--prompt` submitted.
+            Self::OpenCode => vec![format!("--prompt={prompt}")],
             // Claude Code and Codex CLI take the initial interactive prompt positionally.
             Self::ClaudeCode | Self::CodexCli => positional(prompt),
         }
@@ -81,6 +96,11 @@ impl HarnessKind {
                 v.extend(positional(prompt));
                 v
             }
+            Self::OpenCode => {
+                let mut v = vec!["run".to_string()];
+                v.extend(positional(prompt));
+                v
+            }
         }
     }
 }
@@ -104,44 +124,35 @@ pub struct DetectedHarness {
     pub supports_acp: bool,
 }
 
-/// Fast PATH-only detection of Claude Code, Codex CLI, and Antigravity CLI (< 0.5 ms,
-/// zero subprocess spawns) used during project startup so slow CLI `--version` probes
-/// never stall workspace loading.
+/// Fast detection of the agent CLIs (`PATH` plus the installers' usual directories, zero
+/// subprocess spawns) used during project startup so slow CLI `--version` probes never stall
+/// workspace loading.
 pub fn detect_ai_harnesses_fast() -> Vec<DetectedHarness> {
-    [
-        (HarnessKind::ClaudeCode, true),
-        (HarnessKind::CodexCli, true),
-        (HarnessKind::AntigravityCli, true),
-    ]
-    .into_iter()
-    .map(|(kind, supports_acp)| {
-        let bin = kind.binary_name();
-        let installed_path = which_binary(bin);
-        DetectedHarness {
+    HarnessKind::ALL
+        .into_iter()
+        .map(|kind| DetectedHarness {
             kind,
-            binary: bin.to_string(),
-            installed_path,
+            binary: kind.binary_name().to_string(),
+            installed_path: installed_path(kind),
             version: None,
-            supports_acp,
-        }
-    })
-    .collect()
+            supports_acp: true,
+        })
+        .collect()
 }
 
-/// Detects Claude Code, Codex CLI, and Antigravity CLI in PATH and probes versions in parallel.
+fn installed_path(kind: HarnessKind) -> Option<String> {
+    crate::agent_run::find_harness(kind).map(|p| p.display().to_string())
+}
+
+/// Detects the agent CLIs and probes their versions in parallel.
 pub fn detect_ai_harnesses() -> Vec<DetectedHarness> {
-    let specs = [
-        (HarnessKind::ClaudeCode, true),
-        (HarnessKind::CodexCli, true),
-        (HarnessKind::AntigravityCli, true),
-    ];
     std::thread::scope(|s| {
-        let handles: Vec<_> = specs
+        let handles: Vec<_> = HarnessKind::ALL
             .into_iter()
-            .map(|(kind, supports_acp)| {
+            .map(|kind| {
                 s.spawn(move || {
                     let bin = kind.binary_name();
-                    let installed_path = which_binary(bin);
+                    let installed_path = installed_path(kind);
                     let version = installed_path.as_ref().and_then(|p| {
                         Command::new(p)
                             .arg("--version")
@@ -162,7 +173,7 @@ pub fn detect_ai_harnesses() -> Vec<DetectedHarness> {
                         binary: bin.to_string(),
                         installed_path,
                         version,
-                        supports_acp,
+                        supports_acp: true,
                     }
                 })
             })
@@ -543,6 +554,20 @@ mod tests {
             HarnessKind::CodexCli.print_review_args("Review diff"),
             vec!["exec", "Review diff"]
         );
+        assert_eq!(
+            HarnessKind::OpenCode.interactive_launch_args("-x"),
+            vec!["--prompt=-x"]
+        );
+        assert_eq!(
+            HarnessKind::OpenCode.print_review_args("-x"),
+            vec!["run", "--", "-x"]
+        );
+        for kind in HarnessKind::ALL {
+            assert_eq!(
+                HarnessKind::from_binary_name(kind.binary_name()),
+                Some(kind)
+            );
+        }
     }
 
     #[test]

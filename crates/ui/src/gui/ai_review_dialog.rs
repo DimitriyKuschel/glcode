@@ -208,6 +208,7 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
     harness_combo.append(Some("agy"), "Antigravity CLI (agy)");
     harness_combo.append(Some("claude"), "Claude Code (claude)");
     harness_combo.append(Some("codex"), "Codex CLI (codex)");
+    harness_combo.append(Some("opencode"), "OpenCode (opencode)");
     {
         let wb = app.state.borrow();
         let first = wb
@@ -718,11 +719,10 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
             if !app_rc.require_trust("AI review") {
                 return;
             }
-            let harness = match harness_combo.active_id().as_deref() {
-                Some("claude") => HarnessKind::ClaudeCode,
-                Some("codex") => HarnessKind::CodexCli,
-                _ => HarnessKind::AntigravityCli,
-            };
+            let harness = harness_combo
+                .active_id()
+                .and_then(|id| HarnessKind::from_binary_name(&id))
+                .unwrap_or(HarnessKind::AntigravityCli);
             let (offline, bin_path, cwd) = {
                 let wb = app_rc.state.borrow();
                 let bin = wb
@@ -862,11 +862,10 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
         let extra_entry = extra_entry.clone();
         let status_lbl_c = status_lbl.clone();
         interactive_btn.connect_clicked(move |_| {
-            let harness = match harness_combo.active_id().as_deref() {
-                Some("claude") => HarnessKind::ClaudeCode,
-                Some("codex") => HarnessKind::CodexCli,
-                _ => HarnessKind::AntigravityCli,
-            };
+            let harness = harness_combo
+                .active_id()
+                .and_then(|id| HarnessKind::from_binary_name(&id))
+                .unwrap_or(HarnessKind::AntigravityCli);
             let (offline, bin_path, cwd) = {
                 let wb = app_rc.state.borrow();
                 let bin = wb

@@ -283,7 +283,12 @@ impl Default for LspSettings {
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
-            enabled_harnesses: vec!["claude".into(), "codex".into(), "agy".into()],
+            enabled_harnesses: vec![
+                "claude".into(),
+                "codex".into(),
+                "agy".into(),
+                "opencode".into(),
+            ],
             offline_mode: false,
             use_git_worktree_isolation: true,
             excluded_file_globs: vec![
