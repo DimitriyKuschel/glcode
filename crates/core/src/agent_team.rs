@@ -51,8 +51,8 @@ impl Role {
         match self {
             Role::Lead => {
                 "You are the team lead. You turn a goal into small, independently verifiable \
-                 tasks with clear acceptance criteria, ordered so that each builds on finished \
-                 work. You respect the existing codebase and its conventions."
+                 tasks with clear acceptance criteria that several developers can work on at \
+                 the same time. You respect the existing codebase and its conventions."
             }
             Role::Developer => {
                 "You are a software developer on a team. You implement the task you are given, \
@@ -440,6 +440,15 @@ pub fn plan_prompt(lead: &TeamAgent, goal: &str, team: &[TeamAgent], board: &Boa
         "developer"
     };
     p.push_str(&format!("\nTasks can go to these roles: {roles}.\n"));
+    let takers = team.iter().filter(|a| a.role != Role::Reviewer).count();
+    p.push_str(&format!(
+        "GLCode runs up to {takers} tasks at a time, each in its own git worktree and branch \
+         made from the team branch; it commits the work and, after review, merges it into the \
+         team branch: plan no branch, worktree, commit or merge steps. A task starts only when \
+         all its deps are done, and everything that depends on it waits, so add a dep only \
+         where a task cannot start without another's result, and keep tasks that others wait \
+         for small.\n"
+    ));
     let open: Vec<&Task> = board
         .tasks
         .iter()
@@ -846,6 +855,7 @@ mod tests {
         board.add_task("Old", "", Role::Developer, TaskStatus::Done);
         let p = plan_prompt(&lead, "Ship it", &team, &board);
         assert!(p.contains("Tasks can go to these roles: developer."));
+        assert!(p.contains("GLCode runs up to 2 tasks at a time"));
         assert!(p.contains("- T-1 [done] Old"));
         assert!(p.contains("\"deps\": []"));
 
