@@ -21,6 +21,15 @@ use super::App;
 
 type SessionRef = Rc<RefCell<ChatSession>>;
 
+/// Where [`AgentChat::send_prompt`] sends a message.
+#[derive(Clone)]
+pub(crate) enum ChatTarget {
+    /// A new chat with this CLI and the page's other settings.
+    New(HarnessKind),
+    /// The chat with this id.
+    Existing(String),
+}
+
 /// Most characters of a tool's input or output shown in its row; the transcript keeps more.
 const TOOL_TEXT_CHARS: usize = 4000;
 /// Most events handled per main-loop tick, so a burst of output cannot freeze the window.
@@ -438,6 +447,52 @@ impl AgentChat {
                 chat.show_session(app);
             },
         );
+    }
+
+    /// The loaded chats that can take a message now (not running), newest first, as
+    /// `(id, label)`.
+    pub fn idle_chats(&self) -> Vec<(String, String)> {
+        let running = self.running.borrow();
+        self.sessions
+            .borrow()
+            .iter()
+            .map(|s| s.borrow())
+            .filter(|s| !running.contains_key(&s.id))
+            .map(|s| {
+                let title = if s.title.is_empty() { &s.id } else { &s.title };
+                (
+                    s.id.clone(),
+                    format!("{title} · {}", s.harness.display_name()),
+                )
+            })
+            .collect()
+    }
+
+    /// Sends `prompt` to `target` as if typed: a new chat needs at least the Edits access,
+    /// since the message asks for changes.
+    pub fn send_prompt(&self, app: &Rc<App>, target: ChatTarget, prompt: &str) {
+        match target {
+            ChatTarget::New(harness) => {
+                *self.selected.borrow_mut() = None;
+                self.show_session(app);
+                self.harness_combo
+                    .set_active_id(Some(harness.binary_name()));
+                if self.access() == Access::ReadOnly {
+                    self.access_combo.set_active_id(Some(Access::Edits.id()));
+                }
+            }
+            ChatTarget::Existing(id) => {
+                if !self.sessions.borrow().iter().any(|s| s.borrow().id == id) {
+                    return;
+                }
+                *self.selected.borrow_mut() = Some(id);
+                self.show_session(app);
+            }
+        }
+        if let Some(buf) = self.input.buffer() {
+            buf.set_text(prompt);
+        }
+        self.send(app);
     }
 
     /// The window switched to another project: its conversations replace the previous ones
