@@ -1096,13 +1096,9 @@ impl AgentChat {
         let on_done = move |app: &Rc<App>, removed: bool| {
             let chat = &app.panels.agents_panel.chat;
             chat.worktree_busy.set(false);
-            // Only a conversation still listed is updated: not one deleted meanwhile.
-            let listed = chat
-                .sessions
-                .borrow()
-                .iter()
-                .any(|s| Rc::ptr_eq(s, &session));
-            if removed && listed {
+            // Deleting the chat is locked meanwhile; after a project switch it is still saved to
+            // the project it belongs to.
+            if removed {
                 {
                     let mut s = session.borrow_mut();
                     s.cwd = root;
