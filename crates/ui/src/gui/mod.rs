@@ -1566,8 +1566,13 @@ fn run_ide_window(
         BottomTool::Integrations.id(),
     );
     bottom_stack.add_named(&panels.services_page, BottomTool::Services.id());
+    // A tool wider than the editor column (the Git window's toolbars) scrolls sideways:
+    // otherwise its minimum width is taken from the right panel.
+    let bottom_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    bottom_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+    bottom_scroll.add(&bottom_stack);
     bottom_panel.pack_start(&bottom_header, false, false, 0);
-    bottom_panel.pack_start(&bottom_stack, true, true, 0);
+    bottom_panel.pack_start(&bottom_scroll, true, true, 0);
 
     let center_paned = gtk::Paned::new(gtk::Orientation::Vertical);
     center_paned.pack1(&editor_box, true, false);
