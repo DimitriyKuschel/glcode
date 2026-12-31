@@ -1264,7 +1264,7 @@ impl AgentChat {
     }
 }
 
-fn verb_id(verb: ToolVerb) -> &'static str {
+pub(super) fn verb_id(verb: ToolVerb) -> &'static str {
     match verb {
         ToolVerb::Run => "run",
         ToolVerb::Read => "read",

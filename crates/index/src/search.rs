@@ -613,6 +613,7 @@ pub fn default_ide_actions() -> Vec<IdeAction> {
             "Tool Windows",
             "",
         ),
+        act("glcode.agentTeam", "Agent Team Board", "Tool Windows", ""),
         act(
             "glcode.toggleGitLab",
             "Toggle GitLab & Asana Tool Window",

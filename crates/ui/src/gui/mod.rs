@@ -53,6 +53,7 @@ mod search;
 mod settings_dialog;
 mod style;
 mod tab_groups;
+mod team_window;
 mod terminal;
 mod welcome;
 
@@ -1990,6 +1991,7 @@ fn run_ide_window(
             }
             let _ = app.run_proc.stop();
             app.panels.agents_panel.chat.stop_all_now();
+            team_window::shutdown();
             editor_menu::cleanup_menus();
             terminal::cleanup_menus();
             tab_groups::clear_active_menu(&ACTIVE_TOOL_MENU);
@@ -4478,6 +4480,7 @@ impl App {
             "glcode.toggleDatabase" => self.toggle_bottom(BottomTool::Database),
             "glcode.toggleDocker" => self.toggle_bottom(BottomTool::Docker),
             "glcode.toggleAgents" => self.toggle_bottom(BottomTool::Agents),
+            "glcode.agentTeam" => team_window::open(self),
             "glcode.toggleGitLab" => self.toggle_bottom(BottomTool::Integrations),
             "glcode.toggleServices" => self.toggle_bottom(BottomTool::Services),
             "glcode.buildProject" => self.build_project(),
@@ -4949,6 +4952,8 @@ impl App {
                 self.terminal.reset_for_workspace(self, &root);
                 self.panels.agents_panel.refresh_harnesses_strip(self);
                 self.panels.agents_panel.chat.project_changed(self);
+                // The team works on the project the window was opened for.
+                team_window::shutdown();
                 self.panels.integrations_panel.reload_for_workspace(self);
                 self.banner_dismissed.set(false);
                 self.apply_icons();

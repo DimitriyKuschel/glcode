@@ -1011,6 +1011,7 @@ fn jetbrains_catalog() -> Vec<KeyBinding> {
             "glcode.toggleAgents",
             "Toggle AI Agents Tool Window",
         ),
+        kb("Tool Windows", "", "glcode.agentTeam", "Agent Team Board"),
         kb(
             "Tool Windows",
             "",

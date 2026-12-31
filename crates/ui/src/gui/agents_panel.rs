@@ -84,6 +84,7 @@ pub(crate) struct AgentsPanel {
     pages: gtk::Stack,
     chat_page_btn: gtk::Button,
     terminal_page_btn: gtk::Button,
+    team_btn: gtk::Button,
 
     // Top bar
     harnesses_box: gtk::Box,
@@ -175,6 +176,10 @@ impl AgentsPanel {
         }
         add_class(&chat_page_btn, "glc-active");
         top_bar.pack_start(&page_group, false, false, 2);
+        let team_btn = gtk::Button::with_label("Team Board");
+        add_class(&team_btn, "glc-btn-sm");
+        team_btn.set_can_focus(false);
+        top_bar.pack_start(&team_btn, false, false, 2);
 
         let harnesses_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let detect_btn = gtk::Button::with_label("Detect Versions");
@@ -417,6 +422,7 @@ impl AgentsPanel {
             pages,
             chat_page_btn,
             terminal_page_btn,
+            team_btn,
             harnesses_box,
             detect_btn,
             mcp_btn,
@@ -454,6 +460,9 @@ impl AgentsPanel {
     pub fn apply_labels(&self, app: &App) {
         self.chat_page_btn.set_label(&app.t("ai-page-chat"));
         self.terminal_page_btn.set_label(&app.t("ai-page-terminal"));
+        self.team_btn.set_label(&app.t("team-open"));
+        self.team_btn
+            .set_tooltip_text(Some(&app.t("team-open-tip")));
         self.chat.apply_labels(app);
         self.detect_btn.set_label(&app.t("ai-detect-versions"));
         self.mcp_btn.set_label(&app.t("ai-mcp-config"));
@@ -1185,6 +1194,11 @@ impl AgentsPanel {
 
     pub fn connect(&self, app: &Rc<App>) {
         self.chat.connect(app);
+        {
+            let app_rc = Rc::clone(app);
+            self.team_btn
+                .connect_clicked(move |_| super::team_window::open(&app_rc));
+        }
         {
             let app_rc = Rc::clone(app);
             self.chat_page_btn
