@@ -1264,7 +1264,8 @@ impl AgentRun {
     }
 
     /// Kills the agent and every process it started at once, without a grace period, and
-    /// waits for that: for when GLCode exits.
+    /// waits for that: for when GLCode exits. If a [`stop`](Self::stop) is already waiting
+    /// for the processes to exit, this waits for it (two seconds at most).
     pub fn terminate(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
         terminate(&self.child, &self.stopped, Duration::ZERO);
@@ -1273,10 +1274,11 @@ impl AgentRun {
 
 fn terminate(child: &Mutex<Option<Child>>, stopped: &AtomicBool, grace: Duration) {
     if let Ok(mut guard) = child.lock() {
-        if let Some(c) = guard.as_mut() {
-            // Set under the lock: the run's thread reads it after it took the exited child.
+        // Taken out: `terminate_tree` reaps the child, so its id must not be signalled again.
+        if let Some(mut c) = guard.take() {
+            // Set under the lock: the run's thread reads it after it found the child gone.
             stopped.store(true, Ordering::SeqCst);
-            glcode_common::process::terminate_tree(c, grace);
+            glcode_common::process::terminate_tree(&mut c, grace);
         }
     }
 }
@@ -1385,7 +1387,8 @@ fn spawn_run(
 }
 
 /// Waits for the CLI to exit without holding the lock, so [`AgentRun::stop`] can still reach
-/// it (a CLI may close stdout before it exits), then takes the reaped child out.
+/// it (a CLI may close stdout before it exits), then takes the reaped child out. The exit code
+/// is unknown when a stop took the child first.
 fn wait_for_exit(child: &Mutex<Option<Child>>) -> Option<i32> {
     loop {
         let Ok(mut guard) = child.lock() else {
@@ -1916,6 +1919,9 @@ mod tests {
             AgentEvent::Session { id: "x".into() }
         );
         run.stop();
+        // Racing the stop's thread, or after it: never signals the reaped child again.
+        run.terminate();
+        run.terminate();
         match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             AgentEvent::Finished(o) => {
                 assert!(o.stopped);
