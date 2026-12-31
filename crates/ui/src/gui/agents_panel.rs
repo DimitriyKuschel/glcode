@@ -1,7 +1,7 @@
 //! Dedicated AI Agents tool window:
 //!
-//! - Auto-detects installed CLI agent harnesses (`Claude Code`, `Codex CLI`, `Antigravity CLI`)
-//!   with on-demand parallel `--version` probe.
+//! - Auto-detects installed CLI agent harnesses (`Claude Code`, `Codex CLI`, `Antigravity CLI`,
+//!   `OpenCode`) with on-demand parallel `--version` probe.
 //! - Multi-session launcher supporting optional Git Worktree isolation (`.glcode/worktrees/<slug>`
 //!   on branch `agent/<slug>`), spawning each agent inside a dedicated live PTY tab in Terminal.
 //! - 1-click IDE Context Push (`Send Active File`, `Send Selection`, `Send Problems`) enforcing
@@ -195,6 +195,7 @@ impl AgentsPanel {
         harness_combo.append(Some("claude"), "Claude Code (claude)");
         harness_combo.append(Some("codex"), "Codex CLI (codex)");
         harness_combo.append(Some("agy"), "Antigravity CLI (agy)");
+        harness_combo.append(Some("opencode"), "OpenCode (opencode)");
         harness_combo.set_active_id(Some("claude"));
         disable_combo_scroll(&harness_combo);
 
@@ -496,11 +497,10 @@ impl AgentsPanel {
     }
 
     fn selected_harness(&self) -> HarnessKind {
-        match self.harness_combo.active_id().as_deref() {
-            Some("codex") => HarnessKind::CodexCli,
-            Some("agy") => HarnessKind::AntigravityCli,
-            _ => HarnessKind::ClaudeCode,
-        }
+        self.harness_combo
+            .active_id()
+            .and_then(|id| HarnessKind::from_binary_name(&id))
+            .unwrap_or(HarnessKind::ClaudeCode)
     }
 
     fn selected_session(&self) -> Option<GuiAgentSession> {
