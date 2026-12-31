@@ -41,6 +41,17 @@ struct LiveView {
     tools: HashMap<String, ToolRow>,
 }
 
+/// A turn whose CLI is running.
+struct RunningTurn {
+    run: AgentRun,
+    /// The conversation the turn records into, and where it is saved: kept by the turn, so a
+    /// project switch or a reload of the list does not lose it.
+    session: SessionRef,
+    store: Option<ChatStore>,
+    /// What the agent is doing now, for the activity line.
+    activity: String,
+}
+
 pub(crate) struct AgentChat {
     pub root: gtk::Box,
     chats_combo: gtk::ComboBoxText,
@@ -68,13 +79,17 @@ pub(crate) struct AgentChat {
     sessions: RefCell<Vec<SessionRef>>,
     /// The shown conversation; `None` is a new one, created by its first message.
     selected: RefCell<Option<String>>,
-    running: RefCell<HashMap<String, AgentRun>>,
+    /// Running turns by conversation id.
+    running: RefCell<HashMap<String, RunningTurn>>,
     /// Conversations deleted while a turn ran: its end must not save them again.
     deleted: RefCell<HashSet<String>>,
+    /// A worktree is being created or removed: no message may be sent meanwhile.
+    worktree_busy: Cell<bool>,
     live: RefCell<LiveView>,
     /// Set while the widgets are filled from code, so their signals change nothing.
     syncing: Cell<bool>,
     models: RefCell<HashMap<HarnessKind, Vec<String>>>,
+    models_loading: RefCell<HashSet<HarnessKind>>,
 }
 
 fn label(text: &str, class: &str) -> gtk::Label {
@@ -280,9 +295,11 @@ impl AgentChat {
             selected: RefCell::new(None),
             running: RefCell::new(HashMap::new()),
             deleted: RefCell::new(HashSet::new()),
+            worktree_busy: Cell::new(false),
             live: RefCell::new(LiveView::default()),
             syncing: Cell::new(false),
             models: RefCell::new(HashMap::new()),
+            models_loading: RefCell::new(HashSet::new()),
         }
     }
 
@@ -373,8 +390,9 @@ impl AgentChat {
         if self.loaded_root.borrow().as_deref() == Some(root.as_path()) {
             return;
         }
-        for run in self.running.borrow().values() {
-            run.stop();
+        // Turns of the previous project end as stopped; each saves itself to its own store.
+        for turn in self.running.borrow().values() {
+            turn.run.stop();
         }
         *self.loaded_root.borrow_mut() = Some(root.clone());
         self.sessions.borrow_mut().clear();
@@ -395,9 +413,23 @@ impl AgentChat {
                 if chat.loaded_root.borrow().as_deref() != Some(root.as_path()) {
                     return;
                 }
-                chat.sessions
-                    .borrow_mut()
-                    .extend(sessions.into_iter().map(|s| Rc::new(RefCell::new(s))));
+                // A chat started while the list loaded is already there.
+                let known: HashSet<String> = chat
+                    .sessions
+                    .borrow()
+                    .iter()
+                    .map(|s| s.borrow().id.clone())
+                    .collect();
+                chat.sessions.borrow_mut().extend(
+                    sessions
+                        .into_iter()
+                        .filter(|s| !known.contains(&s.id))
+                        .map(|s| Rc::new(RefCell::new(s))),
+                );
+                if chat.selected.borrow().is_some() || !chat.input_text().is_empty() {
+                    chat.fill_chats_combo(app);
+                    return;
+                }
                 *chat.selected.borrow_mut() = chat
                     .sessions
                     .borrow()
@@ -476,22 +508,32 @@ impl AgentChat {
         // from one turn to the next.
         self.harness_combo.set_sensitive(is_new);
         self.worktree_check.set_sensitive(is_new);
-        self.delete_btn.set_sensitive(!is_new);
         self.remove_wt_btn.set_visible(
             session
                 .as_ref()
                 .is_some_and(|s| s.borrow().branch.is_some()),
         );
-        self.remove_wt_btn.set_sensitive(!running);
-        self.send_btn.set_sensitive(!running);
+        let busy = self.worktree_busy.get();
+        self.remove_wt_btn.set_sensitive(!running && !busy);
+        self.delete_btn.set_sensitive(!is_new && !busy);
+        self.send_btn.set_sensitive(!running && !busy);
+        self.input.set_sensitive(!busy);
         self.stop_btn.set_visible(running);
-        self.activity_spinner.set_visible(running);
-        self.activity_lbl.set_visible(running);
-        if running {
+        self.activity_spinner.set_visible(running || busy);
+        self.activity_lbl.set_visible(running || busy);
+        if running || busy {
             self.activity_spinner.start();
         } else {
             self.activity_spinner.stop();
         }
+        let activity = session
+            .as_ref()
+            .and_then(|s| {
+                let id = s.borrow().id.clone();
+                self.running.borrow().get(&id).map(|t| t.activity.clone())
+            })
+            .unwrap_or_else(|| app.state.borrow().l10n.t("ai-chat-working"));
+        self.activity_lbl.set_text(&activity);
         let meta = match &session {
             Some(s) => {
                 let s = s.borrow();
@@ -522,12 +564,15 @@ impl AgentChat {
         }
     }
 
-    /// Asks the CLI for its models once per harness (it may take a few seconds).
+    /// Asks the CLI for its models (it may take a few seconds), once per harness until it
+    /// answers; not in AI Offline Mode, since some CLIs fetch the list.
     fn load_models_async(&self, app: &Rc<App>, harness: HarnessKind) {
-        if self.models.borrow().contains_key(&harness) {
+        if self.models.borrow().contains_key(&harness)
+            || app.state.borrow().ai_sessions.offline_mode
+            || !self.models_loading.borrow_mut().insert(harness)
+        {
             return;
         }
-        self.models.borrow_mut().insert(harness, Vec::new());
         super::bg::run(
             app,
             move || {
@@ -536,6 +581,10 @@ impl AgentChat {
             },
             move |app, models| {
                 let chat = &app.panels.agents_panel.chat;
+                chat.models_loading.borrow_mut().remove(&harness);
+                if models.is_empty() {
+                    return;
+                }
                 chat.models.borrow_mut().insert(harness, models);
                 if chat.harness() == harness {
                     chat.syncing.set(true);
@@ -544,6 +593,12 @@ impl AgentChat {
                 }
             },
         );
+    }
+
+    /// Forgets the CLIs' model lists and asks the shown CLI again (the tool window's refresh).
+    pub fn refresh_models(&self, app: &Rc<App>) {
+        self.models.borrow_mut().clear();
+        self.load_models_async(app, self.harness());
     }
 
     /// Writes a change of model, effort or access into the shown conversation.
@@ -702,6 +757,8 @@ impl AgentChat {
                         row.status.set_text("–");
                     }
                 }
+                // Ids repeat across turns (Codex numbers its items from 0 in every turn).
+                live.tools.clear();
                 self.append(&self.outcome_label(app, outcome));
             }
         }
@@ -742,7 +799,8 @@ impl AgentChat {
         adj.value() + adj.page_size() >= adj.upper() - 40.0
     }
 
-    fn set_activity(&self, app: &App, event: &AgentEvent) {
+    /// What `event` says the agent is doing, for the activity line.
+    fn activity_of(app: &App, event: &AgentEvent) -> Option<String> {
         let text = match event {
             AgentEvent::ToolStart { verb, target, .. } => {
                 format!(
@@ -757,9 +815,9 @@ impl AgentChat {
             AgentEvent::TextDelta { .. } | AgentEvent::Text { .. } => {
                 app.state.borrow().l10n.t("ai-chat-writing")
             }
-            _ => return,
+            _ => return None,
         };
-        self.activity_lbl.set_text(&text);
+        Some(text)
     }
 
     // ---- Turns -----------------------------------------------------------------------
@@ -778,7 +836,7 @@ impl AgentChat {
     /// settings (in a new worktree when asked).
     fn send(&self, app: &Rc<App>) {
         let text = self.input_text();
-        if text.is_empty() {
+        if text.is_empty() || self.worktree_busy.get() {
             return;
         }
         // Agent CLIs read repository-defined hooks and config and run tools in the project.
@@ -811,15 +869,23 @@ impl AgentChat {
             self.add_session(app, session, &text);
             return;
         }
-        // `git worktree add` checks out the whole tree: off the UI thread.
-        self.send_btn.set_sensitive(false);
+        // `git worktree add` checks out the whole tree: off the UI thread, with sending and
+        // the input locked meanwhile.
+        self.worktree_busy.set(true);
+        self.sync_controls(app);
         let title = text.lines().next().unwrap_or_default().to_string();
+        let wt_root = root.clone();
         super::bg::run(
             app,
-            move || create_agent_worktree(&root, &title),
+            move || create_agent_worktree(&wt_root, &title),
             move |app, res| {
                 let chat = &app.panels.agents_panel.chat;
-                chat.send_btn.set_sensitive(true);
+                chat.worktree_busy.set(false);
+                chat.sync_controls(app);
+                // The window moved to another project meanwhile: this chat belongs to none.
+                if chat.loaded_root.borrow().as_deref() != Some(root.as_path()) {
+                    return;
+                }
                 match res {
                     Ok((dir, branch)) => {
                         session.cwd = dir;
@@ -875,7 +941,15 @@ impl AgentChat {
         }
         let rx = match agent_run::start(&spec, &program) {
             Ok((run, rx)) => {
-                self.running.borrow_mut().insert(id.clone(), run);
+                self.running.borrow_mut().insert(
+                    id.clone(),
+                    RunningTurn {
+                        run,
+                        session: Rc::clone(&session),
+                        store: store.clone(),
+                        activity: app.t("ai-chat-working"),
+                    },
+                );
                 rx
             }
             Err(e) => {
@@ -887,11 +961,11 @@ impl AgentChat {
                 session.borrow_mut().record(&ev);
                 self.add_event(app, &ev, &spec.cwd);
                 save(&session.borrow());
+                self.fill_chats_combo(app);
                 return;
             }
         };
         save(&session.borrow());
-        self.activity_lbl.set_text(&app.t("ai-chat-working"));
         self.fill_chats_combo(app);
         self.sync_controls(app);
         pump(app, session, store, rx);
@@ -899,55 +973,72 @@ impl AgentChat {
 
     /// Handles an event of a running turn of `session`.
     fn on_event(&self, app: &Rc<App>, session: &SessionRef, event: &AgentEvent) {
-        let shown = self.selected.borrow().as_deref() == Some(session.borrow().id.as_str());
+        let activity = Self::activity_of(app, event);
+        if let Some(text) = &activity {
+            if let Some(turn) = self.running.borrow_mut().get_mut(&session.borrow().id) {
+                turn.activity = text.clone();
+            }
+        }
+        // The very conversation must be shown, not a copy reloaded after a project switch.
+        let shown = self
+            .selected_session()
+            .is_some_and(|s| Rc::ptr_eq(&s, session));
         if !shown {
             return;
         }
         let follow = self.following();
         let cwd = session.borrow().cwd.clone();
         self.add_event(app, event, &cwd);
-        self.set_activity(app, event);
+        if let Some(text) = activity {
+            self.activity_lbl.set_text(&text);
+        }
         if follow {
             self.scroll_to_end();
         }
     }
 
     fn turn_ended(&self, app: &Rc<App>, session: &SessionRef) {
-        self.running.borrow_mut().remove(&session.borrow().id);
+        let id = session.borrow().id.clone();
+        self.running.borrow_mut().remove(&id);
+        // A copy loaded from disk while the turn ran (the window left the project and came
+        // back) is older than what the turn recorded: the turn's conversation replaces it.
+        let mut replaced = false;
+        for s in self.sessions.borrow_mut().iter_mut() {
+            let same_id = s.borrow().id == id;
+            if same_id && !Rc::ptr_eq(s, session) {
+                *s = Rc::clone(session);
+                replaced = true;
+            }
+        }
+        if replaced && self.selected.borrow().as_deref() == Some(id.as_str()) {
+            self.show_session(app);
+            return;
+        }
         self.fill_chats_combo(app);
         self.sync_controls(app);
     }
 
     fn stop(&self) {
         if let Some(s) = self.selected_session() {
-            if let Some(run) = self.running.borrow().get(&s.borrow().id) {
-                run.stop();
+            if let Some(turn) = self.running.borrow().get(&s.borrow().id) {
+                turn.run.stop();
             }
         }
     }
 
     /// Ends every running turn at once and saves its conversation, for when GLCode exits.
     pub fn stop_all_now(&self) {
-        let running: Vec<(String, AgentRun)> = self.running.borrow_mut().drain().collect();
-        for (id, run) in running {
-            run.terminate();
-            let Some(session) = self
-                .sessions
-                .borrow()
-                .iter()
-                .find(|s| s.borrow().id == id)
-                .cloned()
-            else {
-                continue;
-            };
-            session
+        let running: Vec<RunningTurn> = self.running.borrow_mut().drain().map(|(_, t)| t).collect();
+        for turn in running {
+            turn.run.terminate();
+            turn.session
                 .borrow_mut()
                 .record(&AgentEvent::Finished(RunOutcome {
                     stopped: true,
                     ..Default::default()
                 }));
-            if let Some(store) = self.store.borrow().as_ref() {
-                let _ = store.save(&session.borrow());
+            if let Some(store) = &turn.store {
+                let _ = store.save(&turn.session.borrow());
             }
         }
     }
@@ -957,8 +1048,22 @@ impl AgentChat {
             return;
         };
         let id = session.borrow().id.clone();
-        if let Some(run) = self.running.borrow_mut().remove(&id) {
-            run.stop();
+        let running = self.running.borrow().contains_key(&id);
+        if running || !session.borrow().entries.is_empty() {
+            let title = session.borrow().title.clone();
+            let detail = app.t_args("ai-chat-delete-detail", &[("title", &title)]);
+            if !super::git_dialogs::confirm_git(
+                app,
+                &app.t("ai-chat-delete-title"),
+                &detail,
+                &app.t("ai-chat-delete"),
+                true,
+            ) {
+                return;
+            }
+        }
+        if let Some(turn) = self.running.borrow_mut().remove(&id) {
+            turn.run.stop();
             self.deleted.borrow_mut().insert(id.clone());
         }
         if let Some(store) = self.store.borrow().as_ref() {
@@ -984,20 +1089,34 @@ impl AgentChat {
         }
         let wt = session.borrow().cwd.clone();
         let root = app.state.borrow().workspace_root.clone();
-        super::agents_panel::remove_worktree_after_confirm(app, root.clone(), wt, move |app| {
-            {
-                let mut s = session.borrow_mut();
-                s.cwd = root;
-                s.branch = None;
-                // The CLI's session belongs to the removed directory.
-                s.cli_session = None;
-            }
+        let store = self.store.borrow().clone();
+        self.worktree_busy.set(true);
+        self.sync_controls(app);
+        let project_root = root.clone();
+        let on_done = move |app: &Rc<App>, removed: bool| {
             let chat = &app.panels.agents_panel.chat;
-            if let Some(store) = chat.store.borrow().as_ref() {
-                let _ = store.save(&session.borrow());
+            chat.worktree_busy.set(false);
+            // Only a conversation still listed is updated: not one deleted meanwhile.
+            let listed = chat
+                .sessions
+                .borrow()
+                .iter()
+                .any(|s| Rc::ptr_eq(s, &session));
+            if removed && listed {
+                {
+                    let mut s = session.borrow_mut();
+                    s.cwd = root;
+                    s.branch = None;
+                    // The CLI's session belongs to the removed directory.
+                    s.cli_session = None;
+                }
+                if let Some(store) = &store {
+                    let _ = store.save(&session.borrow());
+                }
             }
             chat.sync_controls(app);
-        });
+        };
+        super::agents_panel::remove_worktree_after_confirm(app, project_root, wt, on_done);
     }
 
     pub fn connect(&self, app: &Rc<App>) {
@@ -1013,18 +1132,17 @@ impl AgentChat {
         {
             let app = Rc::clone(app);
             self.input.connect_key_press_event(move |view, ev| {
-                // An input method composing text gets the key first (Enter may confirm it).
-                if view.im_context_filter_keypress(ev) {
-                    return glib::Propagation::Stop;
-                }
                 let key = ev.keyval();
                 let enter =
                     key == gdk::keys::constants::Return || key == gdk::keys::constants::KP_Enter;
-                if enter && !ev.state().contains(gdk::ModifierType::SHIFT_MASK) {
-                    chat(&app).send(&app);
-                    return glib::Propagation::Stop;
+                if !enter || ev.state().contains(gdk::ModifierType::SHIFT_MASK) {
+                    return glib::Propagation::Proceed;
                 }
-                glib::Propagation::Proceed
+                // An input method composing text takes Enter to confirm it.
+                if !view.im_context_filter_keypress(ev) {
+                    chat(&app).send(&app);
+                }
+                glib::Propagation::Stop
             });
         }
         {

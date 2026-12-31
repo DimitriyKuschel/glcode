@@ -538,8 +538,9 @@ impl AgentsPanel {
     pub fn prefill_task(&self, app: &Rc<App>, title: &str, prompt: &str) {
         self.task_entry.set_text(title);
         self.set_prompt_text(prompt);
-        app.show_bottom(super::BottomTool::Agents, false);
+        // The Terminal page first, so showing the tool window does not load the chats.
         self.show_page(app, false);
+        app.show_bottom(super::BottomTool::Agents, false);
         app.set_status_notice(&format!(
             "Task «{title}» loaded into AI Agents — click Launch Agent or Send to Active Session"
         ));
@@ -1294,7 +1295,10 @@ impl AgentsPanel {
                 let Some(wt) = s.worktree_path else { return };
                 let root = app_rc.state.borrow().workspace_root.clone();
                 let session_id = s.id;
-                remove_worktree_after_confirm(&app_rc, root.clone(), wt, move |app| {
+                remove_worktree_after_confirm(&app_rc, root.clone(), wt, move |app, removed| {
+                    if !removed {
+                        return;
+                    }
                     let panel = &app.panels.agents_panel;
                     for item in panel.sessions.borrow_mut().iter_mut() {
                         if item.id == session_id {
@@ -1361,14 +1365,14 @@ impl AgentsPanel {
 }
 
 /// Removes the agent worktree `wt` of the project at `root` after asking, then calls
-/// `on_removed`. Never silently: uncommitted agent work in the worktree would be destroyed, so
-/// the question counts local changes (off the UI thread: `git status` walks the whole
-/// checkout).
+/// `on_done` with whether it was removed (not when cancelled or failed). Never silently:
+/// uncommitted agent work in the worktree would be destroyed, so the question counts local
+/// changes (off the UI thread: `git status` walks the whole checkout).
 pub(super) fn remove_worktree_after_confirm(
     app: &Rc<App>,
     root: PathBuf,
     wt: PathBuf,
-    on_removed: impl FnOnce(&Rc<App>) + 'static,
+    on_done: impl FnOnce(&Rc<App>, bool) + 'static,
 ) {
     let wt_status = wt.clone();
     super::bg::run(
@@ -1379,7 +1383,7 @@ pub(super) fn remove_worktree_after_confirm(
                 .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count())
                 .unwrap_or(0)
         },
-        move |app, dirty| confirm_and_remove_worktree(app, root, wt, dirty, on_removed),
+        move |app, dirty| confirm_and_remove_worktree(app, root, wt, dirty, on_done),
     );
 }
 
@@ -1390,7 +1394,7 @@ fn confirm_and_remove_worktree(
     root: PathBuf,
     wt: PathBuf,
     dirty: usize,
-    on_removed: impl FnOnce(&Rc<App>) + 'static,
+    on_done: impl FnOnce(&Rc<App>, bool) + 'static,
 ) {
     let detail = if dirty > 0 {
         app.state.borrow().l10n.t_args(
@@ -1410,6 +1414,7 @@ fn confirm_and_remove_worktree(
         &app.t("agent-wt-remove-btn"),
         true,
     ) {
+        on_done(app, false);
         return;
     }
     super::bg::run(
@@ -1418,7 +1423,7 @@ fn confirm_and_remove_worktree(
         move |app, res| match res {
             Ok(()) => {
                 app.set_status_notice(&app.t("agent-wt-removed"));
-                on_removed(app);
+                on_done(app, true);
             }
             Err(e) => {
                 let msg = app
@@ -1427,6 +1432,7 @@ fn confirm_and_remove_worktree(
                     .l10n
                     .t_args("agent-wt-remove-failed", &[("error", &e.to_string())]);
                 app.set_status_notice(&msg);
+                on_done(app, false);
             }
         },
     );

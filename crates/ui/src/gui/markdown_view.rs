@@ -972,6 +972,7 @@ impl MarkdownView {
                 workspace_root: &workspace_root,
                 doc_dir: &doc_dir,
                 scale: self.preview_content.scale_factor(),
+                edits_document: true,
             };
             for block in &doc.blocks {
                 let w = build_preview_block(block, &ctx);
@@ -2385,10 +2386,12 @@ struct PreviewCtx<'a> {
     workspace_root: &'a Path,
     doc_dir: &'a Path,
     scale: i32,
+    /// Task checkboxes edit the active document: only in its own preview.
+    edits_document: bool,
 }
 
-/// `text` rendered like the Markdown preview, for chat messages; relative links and images
-/// resolve against `base`.
+/// `text` rendered like the Markdown preview, for chat messages (read-only: task checkboxes
+/// do not edit anything); relative image paths resolve against `base`.
 pub(crate) fn markdown_widget(app: &Rc<App>, text: &str, base: &Path) -> gtk::Box {
     let (theme, l10n) = {
         let wb = app.state.borrow();
@@ -2402,6 +2405,7 @@ pub(crate) fn markdown_widget(app: &Rc<App>, text: &str, base: &Path) -> gtk::Bo
         workspace_root: base,
         doc_dir: base,
         scale: root.scale_factor(),
+        edits_document: false,
     };
     for block in &parse_markdown(&keep_line_breaks(text)).blocks {
         root.pack_start(&build_preview_block(block, &ctx), false, false, 0);
@@ -2604,9 +2608,14 @@ fn build_preview_block(block: &MdBlock, ctx: &PreviewCtx<'_>) -> gtk::Widget {
                     let chk = gtk::CheckButton::new();
                     chk.set_active(checked);
                     chk.set_valign(gtk::Align::Start);
+                    chk.set_sensitive(ctx.edits_document);
                     let app_c = Rc::clone(ctx.app);
                     let src_line = item.source_line;
+                    let edits_document = ctx.edits_document;
                     chk.connect_toggled(move |_| {
+                        if !edits_document {
+                            return;
+                        }
                         let app_inner = Rc::clone(&app_c);
                         glib::idle_add_local_once(move || {
                             if app_inner

@@ -1499,15 +1499,7 @@ pub fn find_harness(harness: HarnessKind) -> Option<PathBuf> {
 pub fn list_models(harness: HarnessKind, program: Option<&Path>) -> Vec<String> {
     let run = |args: &[&str]| -> String {
         program
-            .and_then(|p| {
-                Command::new(p)
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .output()
-                    .ok()
-            })
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .and_then(|p| output_within(p, args, MODEL_LIST_TIMEOUT))
             .unwrap_or_default()
     };
     match harness {
@@ -1521,6 +1513,44 @@ pub fn list_models(harness: HarnessKind, program: Option<&Path>) -> Vec<String> 
         HarnessKind::AntigravityCli => agy_models(&run(&["models"])),
         HarnessKind::OpenCode => opencode_models(&run(&["models"])),
     }
+}
+
+/// How long a CLI may take to list its models.
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Standard output of `program args` if it succeeds within `limit`; it is killed (with
+/// whatever it started) otherwise.
+fn output_within(program: &Path, args: &[&str], limit: Duration) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = glcode_common::process::spawn_in_new_group(&mut cmd)
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            _ => break None,
+        }
+    };
+    // Also ends what it left running, which would keep the pipe open.
+    glcode_common::process::terminate_tree(&mut child, Duration::ZERO);
+    let out = reader.join().ok()?;
+    status
+        .filter(|s| s.success())
+        .map(|_| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Listed models of Codex's `models_cache.json` (`{"models": [{"slug", "visibility"}]}`).
@@ -1998,6 +2028,26 @@ mod tests {
         );
         assert_eq!(list_models(HarnessKind::ClaudeCode, None)[0], "opus");
         assert!(list_models(HarnessKind::OpenCode, None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_listing_gives_up_on_a_hanging_cli() {
+        let sh = Path::new("/bin/sh");
+        assert_eq!(
+            output_within(sh, &["-c", "echo a/b"], Duration::from_secs(5)).as_deref(),
+            Some("a/b\n")
+        );
+        assert_eq!(
+            output_within(sh, &["-c", "exit 3"], Duration::from_secs(5)),
+            None
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            output_within(sh, &["-c", "sleep 30"], Duration::from_millis(200)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

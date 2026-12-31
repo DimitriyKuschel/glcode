@@ -5048,6 +5048,7 @@ impl App {
             BottomTool::Agents => {
                 self.panels.agents_panel.refresh_harnesses_strip(self);
                 self.panels.agents_panel.refresh_diff_async(self);
+                self.panels.agents_panel.chat.refresh_models(self);
             }
             BottomTool::Integrations => self.panels.integrations_panel.refresh_active(self),
             _ => self.synchronize_from_disk(),
