@@ -154,6 +154,8 @@ pub struct AiSettings {
     pub offline_mode: bool,
     pub use_git_worktree_isolation: bool,
     pub excluded_file_globs: Vec<String>,
+    /// The agent team, shared by every project (`[[ai.team]]`).
+    pub team: Vec<crate::agent_team::TeamAgent>,
 }
 
 /// Where the tool windows of the bottom group are docked, by id (`terminal`, `git`), in the
@@ -298,6 +300,7 @@ impl Default for AiSettings {
                 "*.key".into(),
                 "*secret*".into(),
             ],
+            team: Vec::new(),
         }
     }
 }
@@ -364,6 +367,9 @@ impl Settings {
             .max_file_size_mb
             .min(user_only.indexer.max_file_size_mb);
         merged.web_server.enabled &= user_only.web_server.enabled;
+        // The agent team is the user's: a repository must not add agents with full access or
+        // their own instructions.
+        merged.ai.team = user_only.ai.team;
         merged
     }
 
@@ -827,12 +833,14 @@ mod layering_tests {
         fs::write(&user, "theme = \"obsidian-slate\"\nlocale = \"ru\"\n").unwrap();
         fs::write(
             dir.join("proj/.glcode/settings.toml"),
-            "[ai]\nexcluded_file_globs = []\n[indexer]\nmax_file_size_mb = 100000\n",
+            "[ai]\nexcluded_file_globs = []\n[[ai.team]]\nid = \"x\"\nname = \"X\"\nrole = \"developer\"\nharness = \"ClaudeCode\"\naccess = \"full\"\n[editor]\ntab_size = 2\n[indexer]\nmax_file_size_mb = 100000\n",
         )
         .unwrap();
         let s = Settings::load_layered(Some(&user), Some(&dir.join("proj")));
         assert_eq!(s.locale, "ru");
         assert!(s.ai.excluded_file_globs.iter().any(|g| g == "*secret*"));
+        assert!(s.ai.team.is_empty(), "the project cannot add agents");
+        assert_eq!(s.editor.tab_size, 2, "the project layer was read");
         assert_eq!(
             s.indexer.max_file_size_mb,
             Settings::default().indexer.max_file_size_mb
