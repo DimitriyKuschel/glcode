@@ -1098,11 +1098,11 @@ fn one_line(s: &str) -> String {
     }
 }
 
-/// `path` relative to `cwd` when it lies inside it.
+/// `path` relative to `cwd` when it lies inside it. Compared by components, so a path that
+/// has no drive letter on Windows (as CLIs running in WSL or Git Bash print them) still works.
 fn rel_path(path: &str, cwd: &Path) -> String {
-    let p = Path::new(path);
-    if p.is_absolute() && !cwd.as_os_str().is_empty() {
-        if let Ok(rel) = p.strip_prefix(cwd) {
+    if !cwd.as_os_str().is_empty() {
+        if let Ok(rel) = Path::new(path).strip_prefix(cwd) {
             let s = rel.to_string_lossy();
             return if s.is_empty() { ".".into() } else { s.into() };
         }
