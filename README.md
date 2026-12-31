@@ -8,7 +8,7 @@
 
 GLCode is developed by Greenline Software LLC and released under `Apache-2.0 OR MIT`.
 
-> **Project status: early development (`0.1.x`).** The desktop app is usable for day-to-day editing, navigation, Git and database work. Several subsystems exist as tested library code but are **not wired into the desktop app yet**; they are listed separately below so you know exactly what to expect.
+> **Project status: early development (`0.2.x`).** The desktop app is usable for day-to-day editing, navigation, Git and database work. Several subsystems exist as tested library code but are **not wired into the desktop app yet**; they are listed separately below so you know exactly what to expect.
 
 > **Clean-room commitment:** GLCode is an independent implementation. It contains no branding, icons, themes, or proprietary code from JetBrains or any other vendor. Compatibility is functional only (workflows, keymaps, and `.idea` project import).
 

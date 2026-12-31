@@ -140,7 +140,7 @@ GLCode follows **Semantic Versioning** (`MAJOR.MINOR.PATCH`) and supports three 
    ./target/release/glcode bench --files 300 --check-budgets
    ```
 2. **Bump Version:**
-   - Update `[workspace.package] version` in root `Cargo.toml`.
+   - Update `[workspace.package] version` in root `Cargo.toml`, and for a minor or major bump also the `version` of the internal crates in `[workspace.dependencies]` (`0.1.0` does not match `0.2.0`).
    - Update `Cargo.lock` via `cargo check --workspace`.
    - Move `[Unreleased]` entries in `CHANGELOG.md` under `## [X.Y.Z] - YYYY-MM-DD`.
 3. **Tag & Push:**
