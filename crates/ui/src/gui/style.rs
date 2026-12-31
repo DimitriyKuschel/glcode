@@ -1168,9 +1168,15 @@ textview.glc-md-wysiwyg, textview.glc-md-wysiwyg text {{
     border: 1px solid @glc_border;
     border-radius: 7px;
     padding: 7px 9px;
+    transition: background-color 800ms ease-out, border-color 800ms ease-out;
 }}
 .glc-team-card-running {{ border-color: @glc_accent; }}
+.glc-team-card-moved {{
+    background-color: alpha(@glc_accent, 0.18);
+    border-color: @glc_accent;
+}}
 .glc-team-activity {{ color: @glc_accent; font-size: 12px; }}
+.glc-team-feed row {{ padding: 1px 0; }}
 .glc-chat-user {{
     background-color: alpha(@glc_accent, 0.10);
     border-left: 3px solid @glc_accent;

@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glcode_core::agent_run::{self, Access, AgentEvent, AgentRun, Effort, RunOutcome, RunSpec};
 use glcode_core::agent_team::{
@@ -40,6 +40,10 @@ const MAX_ATTEMPTS: u32 = 2;
 const MAX_REVIEW_ROUNDS: u32 = 3;
 /// Lines of a run's activity kept for the task's details.
 const MAX_LOG_LINES: usize = 300;
+/// Rows of the activity feed.
+const MAX_FEED_ROWS: usize = 400;
+/// How long a card that changed column stays highlighted.
+const MOVED_HIGHLIGHT: Duration = Duration::from_millis(2500);
 /// Author of GLCode's own notes on a task.
 const GLCODE: &str = "GLCode";
 
@@ -91,8 +95,26 @@ impl Phase {
 struct ActiveRun {
     run: AgentRun,
     job: Job,
+    /// The agent's name, for the activity feed.
+    name: String,
     /// What the agent is doing now.
     activity: String,
+    started: Instant,
+}
+
+impl ActiveRun {
+    /// For how long the agent runs and what it is doing, e.g. `1:05 · Edit src/main.rs`; the
+    /// clock comes first, so a long command does not cut it off.
+    fn line(&self) -> String {
+        let secs = self.started.elapsed().as_secs();
+        let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+        let took = if h > 0 {
+            format!("{h}:{m:02}:{s:02}")
+        } else {
+            format!("{m}:{s:02}")
+        };
+        format!("{took} · {}", self.activity)
+    }
 }
 
 pub(crate) struct TeamWindow {
@@ -109,9 +131,17 @@ pub(crate) struct TeamWindow {
     status_lbl: gtk::Label,
     roster: gtk::ListBox,
     columns: Vec<(TaskStatus, gtk::Label, gtk::Box)>,
-    /// Activity labels of the shown cards and roster rows, updated by events.
+    /// Activity labels of the shown cards and roster rows, updated by events and every second.
     card_activity: RefCell<HashMap<String, gtk::Label>>,
     agent_activity: RefCell<HashMap<String, gtk::Label>>,
+    /// The activity label of the card shown while the lead plans.
+    plan_label: RefCell<Option<gtk::Label>>,
+    /// What happens, newest last.
+    feed: gtk::ListBox,
+    /// The column each card was last drawn in (None before the first drawing), and when cards
+    /// that appeared or changed column did so: they stay highlighted for a moment.
+    drawn: RefCell<Option<HashMap<String, TaskStatus>>>,
+    moved: RefCell<HashMap<String, Instant>>,
     /// The team takes new tasks (Start) or only finishes running ones (Pause).
     active: Cell<bool>,
     /// Running agents by agent id.
@@ -152,6 +182,7 @@ pub(crate) fn open(app: &Rc<App>) {
     let w = Rc::new(TeamWindow::new(app, root));
     WINDOW.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&w)));
     w.connect(app);
+    w.start_ticker(app);
     w.refresh(app);
     w.window.show_all();
 }
@@ -218,6 +249,7 @@ impl TeamWindow {
         let plan_btn = gtk::Button::with_label(&app.t("team-plan"));
         let add_task_btn = gtk::Button::with_label(&app.t("team-add-task"));
         let run_btn = gtk::Button::with_label(&app.t("team-start"));
+        run_btn.set_tooltip_text(Some(&app.t("team-start-tip")));
         add_class(&run_btn, "glc-primary");
         let stop_btn = gtk::Button::with_label(&app.t("team-stop-all"));
         let merge_btn = gtk::Button::with_label(&app.t("team-merge"));
@@ -298,9 +330,43 @@ impl TeamWindow {
         board_sw.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
         board_sw.add(&board_box);
 
+        // Activity feed under the board.
+        let feed_hdr = gtk::Label::new(Some(&app.t("team-activity").to_uppercase()));
+        feed_hdr.set_xalign(0.0);
+        feed_hdr.set_margin_start(10);
+        add_class(&feed_hdr, "glc-section-title");
+        let feed = gtk::ListBox::new();
+        feed.set_selection_mode(gtk::SelectionMode::None);
+        add_class(&feed, "glc-team-feed");
+        let feed_sw = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        feed_sw.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        feed_sw.set_size_request(-1, 150);
+        feed_sw.add(&feed);
+        // The feed follows new lines while it is scrolled to the end.
+        {
+            let adj = feed_sw.vadjustment();
+            let follow = Rc::new(Cell::new(true));
+            let f = Rc::clone(&follow);
+            adj.connect_value_changed(move |a| {
+                f.set(a.value() + a.page_size() >= a.upper() - 4.0);
+            });
+            adj.connect_changed(move |a| {
+                if follow.get() {
+                    a.set_value(a.upper() - a.page_size());
+                }
+            });
+        }
+        let feed_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        feed_box.set_margin_bottom(6);
+        feed_box.pack_start(&feed_hdr, false, false, 0);
+        feed_box.pack_start(&feed_sw, true, true, 0);
+        let board_paned = gtk::Paned::new(gtk::Orientation::Vertical);
+        board_paned.pack1(&board_sw, true, false);
+        board_paned.pack2(&feed_box, false, false);
+
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.pack1(&left, false, false);
-        paned.pack2(&board_sw, true, false);
+        paned.pack2(&board_paned, true, false);
         paned.set_position(270);
 
         let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -338,6 +404,10 @@ impl TeamWindow {
             columns,
             card_activity: RefCell::new(HashMap::new()),
             agent_activity: RefCell::new(HashMap::new()),
+            plan_label: RefCell::new(None),
+            feed,
+            drawn: RefCell::new(None),
+            moved: RefCell::new(HashMap::new()),
             active: Cell::new(false),
             runs: RefCell::new(HashMap::new()),
             reserved: RefCell::new(HashSet::new()),
@@ -379,10 +449,10 @@ impl TeamWindow {
                 let Some(w) = current() else { return };
                 if w.active.get() {
                     w.active.set(false);
+                    w.set_status(&app.t("team-paused"));
                     w.refresh(&app);
-                } else if w.may_run(&app) {
-                    w.active.set(true);
-                    w.schedule(&app);
+                } else {
+                    w.start(&app);
                 }
             });
         }
@@ -409,6 +479,80 @@ impl TeamWindow {
     /// must not touch the next project's board.
     fn is_current(self: &Rc<Self>) -> bool {
         current().is_some_and(|c| Rc::ptr_eq(&c, self))
+    }
+
+    /// Every second, the running agents' clocks move on.
+    fn start_ticker(self: &Rc<Self>, app: &Rc<App>) {
+        let w = Rc::clone(self);
+        let app = Rc::clone(app);
+        glib::timeout_add_seconds_local(1, move || {
+            if !w.is_current() {
+                return glib::ControlFlow::Break;
+            }
+            for (id, r) in w.runs.borrow().iter() {
+                w.show_run(&app, id, r);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    /// Shows what the agent `agent_id` is doing in its roster row and on its card.
+    fn show_run(&self, app: &App, agent_id: &str, r: &ActiveRun) {
+        let line = r.line();
+        if let Some(l) = self.agent_activity.borrow().get(agent_id) {
+            let what = r
+                .job
+                .task()
+                .map_or_else(|| now_label(app, "team-job-plan"), str::to_string);
+            l.set_text(&format!("{what}: {line}"));
+        }
+        let card = match r.job.task() {
+            Some(key) => self.card_activity.borrow().get(key).cloned(),
+            None => self.plan_label.borrow().clone(),
+        };
+        if let Some(l) = card {
+            l.set_text(&line);
+        }
+    }
+
+    /// Adds a line to the activity feed.
+    fn feed(&self, who: &str, key: Option<&str>, text: &str) {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        line.set_margin_start(10);
+        line.set_margin_end(10);
+        let time = glib::DateTime::now_local()
+            .and_then(|d| d.format("%H:%M:%S"))
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let time = gtk::Label::new(Some(&time));
+        add_class(&time, "glc-dim");
+        let who = gtk::Label::new(Some(who));
+        add_class(&who, "glc-bold");
+        line.pack_start(&time, false, false, 0);
+        line.pack_start(&who, false, false, 0);
+        if let Some(key) = key {
+            let key = gtk::Label::new(Some(key));
+            add_class(&key, "glc-dim");
+            line.pack_start(&key, false, false, 0);
+        }
+        let what = gtk::Label::new(Some(text));
+        what.set_xalign(0.0);
+        what.set_ellipsize(pango::EllipsizeMode::End);
+        what.set_single_line_mode(true);
+        what.set_tooltip_text(Some(text));
+        line.pack_start(&what, true, true, 0);
+        let row = gtk::ListBoxRow::new();
+        row.set_activatable(false);
+        row.add(&line);
+        row.show_all();
+        self.feed.add(&row);
+        if let Some(oldest) = self
+            .feed
+            .row_at_index(MAX_FEED_ROWS as i32)
+            .and(self.feed.row_at_index(0))
+        {
+            self.feed.remove(&oldest);
+        }
     }
 
     fn save(&self) {
@@ -524,28 +668,33 @@ impl TeamWindow {
             meta_lbl.set_xalign(0.0);
             meta_lbl.set_ellipsize(pango::EllipsizeMode::End);
             add_class(&meta_lbl, "glc-dim");
-            let activity = gtk::Label::new(None);
-            activity.set_xalign(0.0);
-            activity.set_ellipsize(pango::EllipsizeMode::End);
-            add_class(&activity, "glc-team-activity");
-            match runs.get(&agent.id) {
+            let busy = match runs.get(&agent.id) {
                 Some(r) => {
                     let what = r
                         .job
                         .task()
                         .map_or_else(|| t("team-job-plan"), str::to_string);
-                    activity.set_text(&format!("● {what}: {}", r.activity));
+                    Some(format!("{what}: {}", r.line()))
                 }
-                None if self.reserved.borrow().contains(&agent.id) => {
-                    activity.set_text(&format!("● {}", t("team-preparing")));
-                }
-                None => activity.set_text(&t("team-idle")),
-            }
+                None if self.reserved.borrow().contains(&agent.id) => Some(t("team-preparing")),
+                None => None,
+            };
             row.pack_start(&head, false, false, 0);
             row.pack_start(&meta_lbl, false, false, 0);
-            row.pack_start(&activity, false, false, 0);
+            match busy {
+                Some(text) => {
+                    let (live, label) = live_row(&text);
+                    row.pack_start(&live, false, false, 0);
+                    agent_labels.insert(agent.id.clone(), label);
+                }
+                None => {
+                    let idle = gtk::Label::new(Some(&t("team-idle")));
+                    idle.set_xalign(0.0);
+                    add_class(&idle, "glc-dim");
+                    row.pack_start(&idle, false, false, 0);
+                }
+            }
             self.roster.add(&row);
-            agent_labels.insert(agent.id.clone(), activity);
         }
         self.roster.show_all();
         *self.agent_activity.borrow_mut() = agent_labels;
@@ -556,10 +705,42 @@ impl TeamWindow {
             .iter()
             .map(|a| (a.id.as_str(), a.name.as_str()))
             .collect();
+        // Cards that appeared or changed column since the last drawing light up for a moment.
+        let now = Instant::now();
+        {
+            let mut drawn = self.drawn.borrow_mut();
+            let mut moved = self.moved.borrow_mut();
+            if let Some(prev) = drawn.as_ref() {
+                for task in &board.tasks {
+                    if prev.get(&task.key) != Some(&task.status) {
+                        moved.insert(task.key.clone(), now);
+                    }
+                }
+            }
+            moved.retain(|_, at| now.duration_since(*at) < MOVED_HIGHLIGHT);
+            *drawn = Some(
+                board
+                    .tasks
+                    .iter()
+                    .map(|t| (t.key.clone(), t.status))
+                    .collect(),
+            );
+        }
+        let planning = runs.values().find(|r| r.job == Job::Plan);
+        let mut plan_label = None;
         let mut card_labels = HashMap::new();
         for (status, hdr, cards) in &self.columns {
             for child in cards.children() {
                 cards.remove(&child);
+            }
+            // While the lead plans, its card stands where the tasks will appear.
+            if let (TaskStatus::Todo, Some(r)) = (status, planning) {
+                let (card, label) = plan_card(
+                    &app.t_args("team-planning", &[("lead", &r.name)]),
+                    &r.line(),
+                );
+                cards.pack_start(&card, false, false, 0);
+                plan_label = Some(label);
             }
             let tasks: Vec<&Task> = board.tasks.iter().filter(|t| t.status == *status).collect();
             hdr.set_text(&format!(
@@ -571,7 +752,7 @@ impl TeamWindow {
                 let activity = runs
                     .values()
                     .find(|r| r.job.task() == Some(task.key.as_str()))
-                    .map(|r| r.activity.clone())
+                    .map(ActiveRun::line)
                     .or_else(|| {
                         self.phases
                             .borrow()
@@ -584,13 +765,21 @@ impl TeamWindow {
                     .filter(|d| board.task(d).is_some_and(|t| t.status != TaskStatus::Done))
                     .map(String::as_str)
                     .collect();
-                let (card, label) = self.card(app, task, &names, activity, &waiting);
+                let highlight = self
+                    .moved
+                    .borrow()
+                    .get(&task.key)
+                    .map(|at| MOVED_HIGHLIGHT.saturating_sub(now.duration_since(*at)));
+                let (card, label) = self.card(app, task, &names, activity, &waiting, highlight);
                 cards.pack_start(&card, false, false, 0);
-                card_labels.insert(task.key.clone(), label);
+                if let Some(label) = label {
+                    card_labels.insert(task.key.clone(), label);
+                }
             }
             cards.show_all();
         }
         *self.card_activity.borrow_mut() = card_labels;
+        *self.plan_label.borrow_mut() = plan_label;
     }
 
     fn card(
@@ -600,11 +789,21 @@ impl TeamWindow {
         names: &HashMap<&str, &str>,
         activity: Option<String>,
         waiting: &[&str],
-    ) -> (gtk::EventBox, gtk::Label) {
+        highlight: Option<Duration>,
+    ) -> (gtk::EventBox, Option<gtk::Label>) {
         let t = |k: &str| now_label(app, k);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 3);
         add_class(&body, "glc-team-card");
         set_class(&body, "glc-team-card-running", activity.is_some());
+        if let Some(left) = highlight {
+            add_class(&body, "glc-team-card-moved");
+            let card = body.downgrade();
+            glib::timeout_add_local_once(left, move || {
+                if let Some(card) = card.upgrade() {
+                    set_class(&card, "glc-team-card-moved", false);
+                }
+            });
+        }
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let key = gtk::Label::new(Some(&task.key));
         add_class(&key, "glc-dim");
@@ -635,11 +834,11 @@ impl TeamWindow {
             add_class(&waits, "glc-dim");
             body.pack_start(&waits, false, false, 0);
         }
-        let activity_lbl = gtk::Label::new(activity.as_deref());
-        activity_lbl.set_xalign(0.0);
-        activity_lbl.set_ellipsize(pango::EllipsizeMode::End);
-        add_class(&activity_lbl, "glc-team-activity");
-        body.pack_start(&activity_lbl, false, false, 0);
+        let activity_lbl = activity.map(|text| {
+            let (live, label) = live_row(&text);
+            body.pack_start(&live, false, false, 0);
+            label
+        });
         let ev = gtk::EventBox::new();
         ev.add(&body);
         {
@@ -688,7 +887,9 @@ impl TeamWindow {
                     ActiveRun {
                         run,
                         job: job.clone(),
+                        name: agent.name.clone(),
                         activity: now_label(app, "ai-chat-working"),
+                        started: Instant::now(),
                     },
                 );
                 pump(app, Rc::clone(self), agent.id.clone(), job, rx);
@@ -701,12 +902,12 @@ impl TeamWindow {
         }
     }
 
-    /// The lead splits the goal into tasks (read-only, in the project).
-    fn plan(self: &Rc<Self>, app: &Rc<App>) {
+    /// The lead splits the goal into tasks (read-only, in the project); true if it started.
+    fn plan(self: &Rc<Self>, app: &Rc<App>) -> bool {
         let goal = self.goal_entry.text().trim().to_string();
         let planning = self.runs.borrow().values().any(|r| r.job == Job::Plan);
         if goal.is_empty() || planning || !self.may_run(app) {
-            return;
+            return false;
         }
         let team = team(app);
         let busy = self.busy_agents();
@@ -715,16 +916,97 @@ impl TeamWindow {
             .find(|a| a.role == Role::Lead && !busy.contains(&a.id))
         else {
             self.set_status(&app.t("team-no-lead"));
-            return;
+            return false;
         };
         self.board.borrow_mut().goal = goal.clone();
         self.save();
         let prompt = plan_prompt(lead, &goal, &team, &self.board.borrow());
         let spec = Self::spec(lead, prompt, &self.root, Access::ReadOnly);
-        if self.launch(app, lead, Job::Plan, &spec) {
+        let started = self.launch(app, lead, Job::Plan, &spec);
+        if started {
             self.set_status(&app.t_args("team-planning", &[("lead", &lead.name)]));
+            self.feed(&lead.name, None, &app.t("team-feed-plan-start"));
         }
         self.refresh(app);
+        started
+    }
+
+    /// Start: the team works through the board. A board without open tasks first gets them
+    /// from the lead, out of the goal; the team takes them as soon as the plan lands.
+    fn start(self: &Rc<Self>, app: &Rc<App>) {
+        if !self.may_run(app) {
+            return;
+        }
+        let planning = self.runs.borrow().values().any(|r| r.job == Job::Plan);
+        if !self.has_open_tasks() && !planning {
+            if self.goal_entry.text().trim().is_empty() {
+                self.set_status(&app.t("team-needs-goal"));
+                self.goal_entry.grab_focus();
+                return;
+            }
+            if !self.plan(app) {
+                return;
+            }
+        }
+        self.active.set(true);
+        self.schedule(app);
+    }
+
+    /// Tasks the team still has to take or finish.
+    fn has_open_tasks(&self) -> bool {
+        self.board.borrow().tasks.iter().any(|t| {
+            matches!(
+                t.status,
+                TaskStatus::Todo | TaskStatus::InProgress | TaskStatus::Review
+            )
+        })
+    }
+
+    /// Nothing runs and nothing more can start: Start comes back, with a summary (none for a
+    /// board without tasks).
+    fn finish_if_idle(&self, app: &App) {
+        if !self.runs.borrow().is_empty()
+            || !self.reserved.borrow().is_empty()
+            || !self.phases.borrow().is_empty()
+        {
+            return;
+        }
+        self.active.set(false);
+        let msg = {
+            let board = self.board.borrow();
+            if board.tasks.is_empty() {
+                return;
+            }
+            let count = |s: TaskStatus| {
+                board
+                    .tasks
+                    .iter()
+                    .filter(|t| t.status == s)
+                    .count()
+                    .to_string()
+            };
+            let todo: Vec<&Task> = board
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Todo)
+                .collect();
+            let ready = todo.iter().filter(|t| board.is_ready(t)).count();
+            if ready > 0 {
+                app.t_args("team-no-taker", &[("count", &ready.to_string())])
+            } else if !todo.is_empty() {
+                app.t_args("team-stuck", &[("count", &todo.len().to_string())])
+            } else {
+                app.t_args(
+                    "team-finished",
+                    &[
+                        ("done", &count(TaskStatus::Done)),
+                        ("failed", &count(TaskStatus::Failed)),
+                    ],
+                )
+            }
+        };
+        self.set_status(&msg);
+        self.feed(GLCODE, None, &msg);
     }
 
     /// Hands ready tasks to idle agents and finished work to idle reviewers.
@@ -740,12 +1022,7 @@ impl TeamWindow {
             return;
         }
         let team = team(app);
-        let assignments = next_assignments(&self.board.borrow(), &team, &self.busy_agents());
-        for (key, agent_id) in assignments {
-            if let Some(agent) = team.iter().find(|a| a.id == agent_id) {
-                self.start_work(app, agent.clone(), key);
-            }
-        }
+        self.assign(app, &team);
         let in_review: Vec<(String, String)> = self
             .board
             .borrow()
@@ -763,7 +1040,20 @@ impl TeamWindow {
                 self.start_review(app, reviewer.clone(), key);
             }
         }
+        // A review that could not start sent its task back to To do.
+        self.assign(app, &team);
+        self.finish_if_idle(app);
         self.refresh(app);
+    }
+
+    /// Hands ready tasks to idle agents.
+    fn assign(self: &Rc<Self>, app: &Rc<App>, team: &[TeamAgent]) {
+        let assignments = next_assignments(&self.board.borrow(), team, &self.busy_agents());
+        for (key, agent_id) in assignments {
+            if let Some(agent) = team.iter().find(|a| a.id == agent_id) {
+                self.start_work(app, agent.clone(), key);
+            }
+        }
     }
 
     /// Moves the task to In progress at once (so no other agent takes it), prepares its
@@ -781,6 +1071,9 @@ impl TeamWindow {
             task.status = TaskStatus::InProgress;
             task.assignee = Some(agent.id.clone());
             task.note(GLCODE, format!("Started by {}.", agent.name));
+            let took = app.t_args("team-feed-took", &[("title", &task.title)]);
+            drop(board);
+            self.feed(&agent.name, Some(&key), &took);
         }
         self.save();
         self.phases
@@ -803,7 +1096,7 @@ impl TeamWindow {
                 let (dir, branch) = match res {
                     Ok(v) => v,
                     Err(e) => {
-                        w.fail_task(&key, &e);
+                        w.fail_task(app, &key, &e);
                         w.after_change(app);
                         return;
                     }
@@ -852,13 +1145,14 @@ impl TeamWindow {
             .task(&key)
             .and_then(|t| t.worktree.clone());
         let Some(dir) = dir else {
-            self.fail_task(&key, "the task has no worktree to review");
+            self.fail_task(app, &key, "the task has no worktree to review");
             self.save();
             return;
         };
         if let Some(t) = self.board.borrow_mut().task_mut(&key) {
             t.note(GLCODE, format!("Review by {}.", reviewer.name));
         }
+        self.feed(&reviewer.name, Some(&key), &app.t("team-feed-reviewing"));
         self.phases.borrow_mut().insert(key.clone(), Phase::Diff);
         self.reserved.borrow_mut().insert(reviewer.id.clone());
         let d = dir.clone();
@@ -876,7 +1170,7 @@ impl TeamWindow {
                 let diff = match diff {
                     Ok(d) => d,
                     Err(e) => {
-                        w.fail_task(&key, &e);
+                        w.fail_task(app, &key, &e);
                         w.after_change(app);
                         return;
                     }
@@ -911,22 +1205,20 @@ impl TeamWindow {
                 t.cli_session = Some(id.clone());
             }
         }
+        if let Some(line) = feed_line(app, event) {
+            let name = self.runs.borrow().get(agent_id).map(|r| r.name.clone());
+            self.feed(name.as_deref().unwrap_or(agent_id), job.task(), &line);
+        }
         let Some(text) = activity_of(app, event) else {
             return;
         };
         if let Some(r) = self.runs.borrow_mut().get_mut(agent_id) {
             r.activity = text.clone();
         }
-        if let Some(l) = self.agent_activity.borrow().get(agent_id) {
-            let what = job
-                .task()
-                .map_or_else(|| now_label(app, "team-job-plan"), str::to_string);
-            l.set_text(&format!("● {what}: {text}"));
+        if let Some(r) = self.runs.borrow().get(agent_id) {
+            self.show_run(app, agent_id, r);
         }
         if let Some(key) = job.task() {
-            if let Some(l) = self.card_activity.borrow().get(key) {
-                l.set_text(&text);
-            }
             let mut logs = self.logs.borrow_mut();
             let log = logs.entry(key.to_string()).or_default();
             log.push(text);
@@ -958,23 +1250,31 @@ impl TeamWindow {
     }
 
     fn plan_finished(&self, app: &App, lead: &str, outcome: RunOutcome) {
-        if outcome.stopped {
-            self.set_status(&app.t("ai-chat-stopped"));
-            return;
-        }
-        if let Some(e) = outcome.error {
-            self.set_status(&format!("{lead}: {e}"));
-            return;
-        }
-        match parse_plan(&outcome.text) {
+        let result = if outcome.stopped {
+            Err(app.t("ai-chat-stopped"))
+        } else if let Some(e) = outcome.error {
+            Err(e)
+        } else {
+            parse_plan(&outcome.text).map_err(|e| e.to_string())
+        };
+        match result {
             Ok(plan) => {
-                let keys = self.board.borrow_mut().add_plan(&plan);
-                self.set_status(&app.t_args(
-                    "team-planned",
-                    &[("lead", lead), ("count", &keys.len().to_string())],
-                ));
+                let count = self.board.borrow_mut().add_plan(&plan).len().to_string();
+                self.set_status(&app.t_args("team-planned", &[("lead", lead), ("count", &count)]));
+                self.feed(
+                    lead,
+                    None,
+                    &app.t_args("team-feed-planned", &[("count", &count)]),
+                );
             }
-            Err(e) => self.set_status(&format!("{lead}: {e}")),
+            Err(e) => {
+                self.set_status(&format!("{lead}: {e}"));
+                self.feed(lead, None, &e);
+                // Start was waiting for this plan: nothing to do, and the error stays visible.
+                if !self.has_open_tasks() {
+                    self.active.set(false);
+                }
+            }
         }
     }
 
@@ -987,7 +1287,7 @@ impl TeamWindow {
             return;
         }
         if let Some(e) = outcome.error {
-            self.fail_task(&key, &format!("{dev}: {e}"));
+            self.fail_task(app, &key, &format!("{dev}: {e}"));
             return;
         }
         let found = self
@@ -1001,6 +1301,7 @@ impl TeamWindow {
         }
         self.phases.borrow_mut().insert(key.clone(), Phase::Commit);
         let k = key.clone();
+        let dev = dev.to_string();
         let this = Rc::clone(self);
         super::bg::run(
             app,
@@ -1021,8 +1322,9 @@ impl TeamWindow {
                                 t.note(GLCODE, "No changes to commit.");
                             }
                         }
+                        w.feed(&dev, Some(&key), &app.t("team-feed-to-review"));
                     }
-                    Err(e) => w.fail_task(&key, &e),
+                    Err(e) => w.fail_task(app, &key, &e),
                 }
                 w.after_change(app);
             },
@@ -1041,7 +1343,7 @@ impl TeamWindow {
         }
         if let Some(e) = outcome.error {
             // Reviewed again by the next scheduling round, up to the attempt limit.
-            self.fail_task(&key, &format!("{reviewer}: {e}"));
+            self.fail_task(app, &key, &format!("{reviewer}: {e}"));
             if let Some(t) = self.board.borrow_mut().task_mut(&key) {
                 if t.status != TaskStatus::Failed {
                     t.status = TaskStatus::Review;
@@ -1054,9 +1356,16 @@ impl TeamWindow {
                 if let Some(t) = self.board.borrow_mut().task_mut(&key) {
                     t.note(reviewer, "Approved.");
                 }
+                self.feed(reviewer, Some(&key), &app.t("team-feed-approved"));
                 self.merge(app, key, Some(reviewer.to_string()));
             }
             Verdict::Changes(comments) => {
+                let first = comments.first().map(String::as_str).unwrap_or_default();
+                self.feed(
+                    reviewer,
+                    Some(&key),
+                    &app.t_args("team-feed-changes", &[("comment", first)]),
+                );
                 let mut board = self.board.borrow_mut();
                 let Some(t) = board.task_mut(&key) else {
                     return;
@@ -1113,13 +1422,15 @@ impl TeamWindow {
                             let by = reviewer.as_deref().unwrap_or("no reviewer");
                             t.note(GLCODE, format!("Merged into {TEAM_BRANCH} ({by})."));
                         }
+                        let merged = app.t_args("team-feed-merged", &[("branch", TEAM_BRANCH)]);
+                        w.feed(GLCODE, Some(&key), &merged);
                     }
                     Err(e) => {
                         let ask = format!(
                             "Merging into {TEAM_BRANCH} failed ({e}). Merge {TEAM_BRANCH} into \
                              your branch, resolve the conflicts and finish the task."
                         );
-                        w.fail_task(&key, &ask);
+                        w.fail_task(app, &key, &ask);
                         if let Some(t) = w.board.borrow_mut().task_mut(&key) {
                             t.review_comments = vec![ask];
                         }
@@ -1131,7 +1442,7 @@ impl TeamWindow {
     }
 
     /// Counts a failed attempt: the task goes back to To do, or to Failed after the limit.
-    fn fail_task(&self, key: &str, reason: &str) {
+    fn fail_task(&self, app: &App, key: &str, reason: &str) {
         {
             let mut board = self.board.borrow_mut();
             let Some(t) = board.task_mut(key) else { return };
@@ -1144,7 +1455,41 @@ impl TeamWindow {
             };
         }
         self.set_status(&format!("{key}: {reason}"));
+        self.feed(
+            GLCODE,
+            Some(key),
+            &app.t_args("team-feed-failed", &[("reason", reason)]),
+        );
     }
+}
+
+/// A spinner and the activity label next to it.
+fn live_row(text: &str) -> (gtk::Box, gtk::Label) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let spinner = gtk::Spinner::new();
+    spinner.start();
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    add_class(&label, "glc-team-activity");
+    row.pack_start(&spinner, false, false, 0);
+    row.pack_start(&label, true, true, 0);
+    (row, label)
+}
+
+/// The card shown in To do while the lead plans.
+fn plan_card(title: &str, line: &str) -> (gtk::Box, gtk::Label) {
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    add_class(&body, "glc-team-card");
+    add_class(&body, "glc-team-card-running");
+    let title = gtk::Label::new(Some(title));
+    title.set_xalign(0.0);
+    title.set_line_wrap(true);
+    add_class(&title, "glc-bold");
+    let (live, label) = live_row(line);
+    body.pack_start(&title, false, false, 0);
+    body.pack_start(&live, false, false, 0);
+    (body, label)
 }
 
 fn role_class(role: Role) -> &'static str {
@@ -1167,6 +1512,21 @@ fn activity_of(app: &App, event: &AgentEvent) -> Option<String> {
         AgentEvent::TextDelta { .. } | AgentEvent::Text { .. } => l10n.t("ai-chat-writing"),
         _ => return None,
     })
+}
+
+/// The activity feed's line for `event`: the agent's actions and the first line of what it
+/// says (not a message that is the JSON of a plan or a review).
+fn feed_line(app: &App, event: &AgentEvent) -> Option<String> {
+    match event {
+        AgentEvent::ToolStart { .. } => activity_of(app, event),
+        AgentEvent::Text { text } => text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .filter(|l| !l.starts_with(['{', '[', '`']))
+            .map(|l| l.chars().take(200).collect()),
+        _ => None,
+    }
 }
 
 /// Delivers a run's events on the main loop until it finishes.
