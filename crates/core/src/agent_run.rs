@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1098,11 +1098,13 @@ fn one_line(s: &str) -> String {
     }
 }
 
-/// `path` relative to `cwd` when it lies inside it. Compared by components, so a path that
-/// has no drive letter on Windows (as CLIs running in WSL or Git Bash print them) still works.
+/// `path` relative to `cwd` when it lies inside it, also for a path without a drive letter on
+/// Windows (as CLIs running in WSL or Git Bash print them).
 fn rel_path(path: &str, cwd: &Path) -> String {
-    if !cwd.as_os_str().is_empty() {
-        if let Ok(rel) = Path::new(path).strip_prefix(cwd) {
+    let p = Path::new(path);
+    // `has_root`, not `is_absolute`: true for `/work/a.txt` on Windows too.
+    if p.has_root() && !cwd.as_os_str().is_empty() {
+        if let Ok(rel) = p.strip_prefix(cwd) {
             let s = rel.to_string_lossy();
             return if s.is_empty() { ".".into() } else { s.into() };
         }
@@ -1336,13 +1338,13 @@ fn spawn_run(
         stopped: Arc::clone(&stopped),
     };
 
-    // The parser and the `finished` flag are shared by the stdout reader and the thread that
-    // ends the run; under the parser's lock, no event is sent after `Finished`.
-    let parser = Arc::new(Mutex::new(parser));
-    let finished = Arc::new(AtomicBool::new(false));
+    // The parser and the only sender, shared by the stdout reader and the thread that ends
+    // the run. That thread takes them out to send `Finished`, so nothing can follow it and the
+    // channel closes even while a leftover process keeps stdout open.
+    let stream = Arc::new(Mutex::new(Some((parser, tx))));
     let (stdout_done_tx, stdout_done) = mpsc::channel::<()>();
     {
-        let (tx, parser, finished) = (tx.clone(), Arc::clone(&parser), Arc::clone(&finished));
+        let stream = Arc::clone(&stream);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
@@ -1351,12 +1353,15 @@ fn spawn_run(
                 match reader.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let Ok(mut parser) = parser.lock() else { break };
-                        // After `Finished` the pipe is still drained, so whoever holds it
-                        // never blocks on a full pipe.
-                        if finished.load(Ordering::SeqCst) {
-                            continue;
-                        }
+                        let Ok(mut guard) = stream.lock() else { break };
+                        let Some((parser, tx)) = guard.as_mut() else {
+                            // The run has ended: drain the pipe, so whoever still writes to
+                            // it never blocks on a full pipe.
+                            drop(guard);
+                            drop(buf);
+                            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                            return;
+                        };
                         for event in parser.line(&String::from_utf8_lossy(&buf)) {
                             // The receiver may be gone (window closed): keep draining.
                             let _ = tx.send(event);
@@ -1408,10 +1413,9 @@ fn spawn_run(
             .lock()
             .map(|t| String::from_utf8_lossy(&t).into_owned())
             .unwrap_or_default();
-        let Ok(mut parser) = parser.lock() else {
+        let Some((mut parser, tx)) = stream.lock().ok().and_then(|mut s| s.take()) else {
             return;
         };
-        finished.store(true, Ordering::SeqCst);
         let mut outcome = parser.finish(code, &stderr);
         if stopped.load(Ordering::SeqCst) {
             outcome.stopped = true;
@@ -1425,38 +1429,40 @@ fn spawn_run(
 /// How long the pipes may stay open after the CLI exited before the run ends without them.
 const PIPE_LINGER: Duration = Duration::from_secs(2);
 
-/// Waits until `stdout_done` reports the end of the output or the CLI has been gone for
-/// [`PIPE_LINGER`], and returns its exit code and whether the output ended. The lock is held
-/// only briefly, so [`AgentRun::stop`] can still reach the process; the reaped child is taken
-/// out. The code is unknown when a stop took the child first.
+/// Waits until the CLI has exited and `stdout_done` reports the end of its output, or for
+/// [`PIPE_LINGER`] after the exit when the output does not end; returns the exit code and
+/// whether the output ended. The lock is held only briefly, so [`AgentRun::stop`] can still
+/// reach the process; the reaped child is taken out. The code is unknown when a stop took the
+/// child first.
 fn wait_for_output_or_exit(
     child: &Mutex<Option<Child>>,
     stdout_done: &mpsc::Receiver<()>,
 ) -> (Option<i32>, bool) {
-    let mut exited: Option<(Instant, Option<i32>)> = None;
+    // `Ok` or `Disconnected`: the reader has finished.
+    let ended = |r: Result<(), mpsc::RecvTimeoutError>| r != Err(mpsc::RecvTimeoutError::Timeout);
+    let mut output_done = false;
     loop {
-        let output_done = !matches!(
-            stdout_done.recv_timeout(Duration::from_millis(20)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
-        if exited.is_none() {
-            let Ok(mut guard) = child.lock() else {
-                return (None, output_done);
-            };
-            let status = match guard.as_mut().map(Child::try_wait) {
-                Some(Ok(None)) => None,
-                Some(Ok(Some(status))) => Some(status.code()),
-                Some(Err(_)) | None => Some(None),
-            };
-            if let Some(code) = status {
-                *guard = None;
-                exited = Some((Instant::now(), code));
+        let Ok(mut guard) = child.lock() else {
+            return (None, output_done);
+        };
+        let exited = match guard.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => None,
+            Some(Ok(Some(status))) => Some(status.code()),
+            Some(Err(_)) | None => Some(None),
+        };
+        if let Some(code) = exited {
+            *guard = None;
+            drop(guard);
+            if !output_done {
+                output_done = ended(stdout_done.recv_timeout(PIPE_LINGER));
             }
+            return (code, output_done);
         }
-        match exited {
-            Some((_, code)) if output_done => return (code, true),
-            Some((at, code)) if at.elapsed() >= PIPE_LINGER => return (code, false),
-            _ => {}
+        drop(guard);
+        if output_done {
+            thread::sleep(Duration::from_millis(20));
+        } else {
+            output_done = ended(stdout_done.recv_timeout(Duration::from_millis(20)));
         }
     }
 }
@@ -1982,6 +1988,25 @@ mod tests {
             }
             other => panic!("expected Finished, got {other:?}"),
         }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the channel closes after Finished"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_closed_before_exit_still_ends_the_run() {
+        // stdout closes first; the CLI exits a moment later.
+        let script = r#"echo '{"thread_id":"x","type":"thread.started"}'; exec >&-; sleep 0.3"#;
+        let (_run, rx) = script_run(script, HarnessKind::CodexCli);
+        let events: Vec<AgentEvent> = rx.iter().collect();
+        assert_eq!(
+            events.first(),
+            Some(&AgentEvent::Session { id: "x".into() })
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::Finished(o)) if o.error.is_none()));
     }
 
     #[cfg(unix)]
