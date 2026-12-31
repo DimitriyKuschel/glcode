@@ -935,7 +935,8 @@ fn unix_socket_http_get(socket_path: &Path, path: &str, timeout: Duration) -> Do
         format!("/{path}")
     };
     let request = format!(
-        "GET {req_path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: glcode-docker/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {req_path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: glcode-docker/{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
     );
     stream.write_all(request.as_bytes())?;
     stream.flush()?;

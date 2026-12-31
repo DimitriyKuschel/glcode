@@ -1,9 +1,9 @@
 # GLCode Plugin SDK Reference
 
-> Concise technical specification for `glcode-plugin-api` (`0.1.0`) and `glcode-plugin-host`.
+> Concise technical specification for `glcode-plugin-api` (API `0.1.0`) and `glcode-plugin-host`.
 > For step-by-step tutorials and best practices, see the **[Plugin Development Guide](PLUGIN_DEVELOPMENT.md)**.
 
-> **Implementation status (`0.1.x`):** the plugin contract, manifest validation, capability consent, and the archive installer are implemented, and the desktop app can install, enable, and disable plugins. The app does **not** yet apply plugin contributions (themes, snippets, keymaps, LSP/DAP registrations, commands), has **no WebAssembly runtime** (Tier 2 modules are validated but never executed), and does **not** launch Tier 3 external processes. This document describes the contract plugins are written against; behaviour marked as sandbox enforcement applies once the corresponding runtime ships.
+> **Implementation status (`0.2.x`):** the plugin contract, manifest validation, capability consent, and the archive installer are implemented, and the desktop app can install, enable, and disable plugins. The app does **not** yet apply plugin contributions (themes, snippets, keymaps, LSP/DAP registrations, commands), has **no WebAssembly runtime** (Tier 2 modules are validated but never executed), and does **not** launch Tier 3 external processes. This document describes the contract plugins are written against; behaviour marked as sandbox enforcement applies once the corresponding runtime ships.
 
 ---
 
