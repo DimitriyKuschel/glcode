@@ -10,13 +10,16 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use glcode_core::agent_run::find_harness;
 use glcode_core::agents::HarnessKind;
 use glcode_core::integrations::{
-    build_ai_review_prompt, parse_ai_review_report, AiReviewComment, AiReviewReport, GitLabClient,
-    GitLabMrDiffFile, GitLabMrDiffRefs, GitLabMrRecord, IntegrationsConfig, PublishReviewResult,
+    build_ai_review_prompt, build_review_fix_prompt, parse_ai_review_report, AiReviewComment,
+    AiReviewReport, GitLabClient, GitLabMrDiffFile, GitLabMrDiffRefs, GitLabMrRecord,
+    IntegrationsConfig, PublishReviewResult,
 };
 use gtk::prelude::*;
 
+use super::agent_chat::ChatTarget;
 use super::style::{add_class, set_class};
 use super::terminal::TerminalView;
 use super::App;
@@ -118,6 +121,84 @@ pub(crate) fn show_mr_review_dialog(app: &Rc<App>, mr: GitLabMrRecord) {
     open_review_window(app, ReviewTarget::MergeRequest { mr: Box::new(mr) });
 }
 
+/// The reviewed change as the agent prompts name it.
+fn target_label(target: &ReviewTarget) -> String {
+    match target {
+        ReviewTarget::Commit {
+            short_sha, subject, ..
+        } => format!("Git commit {short_sha} (`{subject}`)"),
+        ReviewTarget::MergeRequest { mr } => format!(
+            "GitLab Merge Request !{}: `{}` (`{}` -> `{}`)",
+            mr.mr.iid, mr.mr.title, mr.mr.source_branch, mr.mr.target_branch
+        ),
+    }
+}
+
+/// Fills the "Fix with Agent" menu: a new chat with each installed CLI, then the chats that
+/// can take a message now. Each sends the checked findings; `status` tells when none is.
+fn fill_fix_menu(
+    app: &Rc<App>,
+    menu: &gtk::Menu,
+    state: &Rc<RefCell<ReviewDialogState>>,
+    status: &gtk::Label,
+) {
+    for child in menu.children() {
+        menu.remove(&child);
+    }
+    let chat = &app.panels.agents_panel.chat;
+    chat.ensure_loaded(app);
+    let mut targets: Vec<(String, ChatTarget)> = HarnessKind::ALL
+        .into_iter()
+        .filter(|h| find_harness(*h).is_some())
+        .map(|h| {
+            let label = app.t_args("rev-fix-new-chat", &[("cli", h.display_name())]);
+            (label, ChatTarget::New(h))
+        })
+        .collect();
+    let new_count = targets.len();
+    targets.extend(
+        chat.idle_chats()
+            .into_iter()
+            .take(10)
+            .map(|(id, label)| (label, ChatTarget::Existing(id))),
+    );
+    if targets.is_empty() {
+        let item = gtk::MenuItem::with_label(&app.t("rev-fix-none"));
+        item.set_sensitive(false);
+        menu.append(&item);
+    }
+    for (i, (label, target)) in targets.into_iter().enumerate() {
+        if i == new_count && new_count > 0 {
+            menu.append(&gtk::SeparatorMenuItem::new());
+        }
+        let item = gtk::MenuItem::with_label(&label);
+        let (app, state, status) = (Rc::clone(app), Rc::clone(state), status.clone());
+        item.connect_activate(move |_| {
+            let (label, selected) = {
+                let st = state.borrow();
+                let selected: Vec<AiReviewComment> = st
+                    .comment_checks
+                    .iter()
+                    .filter(|(_, chk)| chk.is_active())
+                    .map(|(c, _)| c.clone())
+                    .collect();
+                (target_label(&st.target), selected)
+            };
+            if selected.is_empty() {
+                status.set_text(&app.t("rev-fix-select"));
+                return;
+            }
+            let prompt = build_review_fix_prompt(&label, &selected);
+            app.panels
+                .agents_panel
+                .send_to_chat(&app, target.clone(), &prompt);
+            app.window.present();
+        });
+        menu.append(&item);
+    }
+    menu.show_all();
+}
+
 fn format_mr_diff_files(files: &[GitLabMrDiffFile]) -> String {
     let mut out = String::new();
     for f in files {
@@ -130,6 +211,8 @@ fn format_mr_diff_files(files: &[GitLabMrDiffFile]) -> String {
 }
 
 fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
+    // Fix with Agent lists the project's chats: load them while the review runs.
+    app.panels.agents_panel.chat.ensure_loaded(app);
     let root = app.state.borrow().workspace_root.clone();
     let cfg = IntegrationsConfig::load(&root);
     let stamp = SystemTime::now()
@@ -258,6 +341,15 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
     publish_btn.set_can_focus(false);
     publish_btn.set_sensitive(false);
 
+    // Sends the checked findings to an agent chat for a fix.
+    let fix_menu = gtk::Menu::new();
+    add_class(&fix_menu, "glc-context-menu");
+    fix_menu.set_reserve_toggle_size(false);
+    let fix_btn = gtk::Button::with_label(&app.t("rev-fix-btn"));
+    add_class(&fix_btn, "glc-btn-sm");
+    fix_btn.set_can_focus(false);
+    fix_btn.set_sensitive(false);
+
     let spinner = gtk::Spinner::new();
     let status_lbl = gtk::Label::new(Some("Loading diff…"));
     status_lbl.set_halign(gtk::Align::Start);
@@ -270,6 +362,7 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
     btn_row.pack_start(&spinner, false, false, 4);
     btn_row.pack_start(&status_lbl, true, true, 2);
     btn_row.pack_end(&publish_btn, false, false, 0);
+    btn_row.pack_end(&fix_btn, false, false, 0);
 
     // ---- Summary + findings container ----
     let summary_view = gtk::TextView::new();
@@ -319,6 +412,7 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
         let summary_view = summary_view.clone();
         let findings_box = findings_box.clone();
         let publish_btn = publish_btn.clone();
+        let fix_btn = fix_btn.clone();
         let status_lbl = status_lbl.clone();
         Rc::new(move |rep: AiReviewReport| {
             if let Some(buf) = summary_view.buffer() {
@@ -410,8 +504,19 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
                 st.comment_checks = checks;
             }
             publish_btn.set_sensitive(gitlab_configured && has_content);
+            fix_btn.set_sensitive(!state_rc.borrow().comment_checks.is_empty());
         })
     };
+    {
+        // Built when opened: the installed CLIs and the idle chats change meanwhile.
+        let (app, state) = (Rc::clone(app), Rc::clone(&state));
+        let menu = fix_menu.clone();
+        let status = status_lbl.clone();
+        fix_btn.connect_clicked(move |b| {
+            fill_fix_menu(&app, &menu, &state, &status);
+            menu.popup_at_widget(b, gdk::Gravity::SouthWest, gdk::Gravity::NorthWest, None);
+        });
+    }
 
     // Helper: publish selected comments & summary to GitLab asynchronously
     let do_publish = {
@@ -748,15 +853,7 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
                     return;
                 }
                 st.running = true;
-                let target_lbl = match &st.target {
-                    ReviewTarget::Commit {
-                        short_sha, subject, ..
-                    } => format!("Git commit {short_sha} (`{subject}`)"),
-                    ReviewTarget::MergeRequest { mr } => format!(
-                        "GitLab Merge Request !{}: `{}` (`{}` -> `{}`)",
-                        mr.mr.iid, mr.mr.title, mr.mr.source_branch, mr.mr.target_branch
-                    ),
-                };
+                let target_lbl = target_label(&st.target);
                 let rel_diff = st
                     .diff_file_path
                     .strip_prefix(&cwd)
@@ -886,15 +983,7 @@ fn open_review_window(app: &Rc<App>, target: ReviewTarget) {
             };
             let (prompt, tab_title, rel_out) = {
                 let st = state_rc.borrow();
-                let target_lbl = match &st.target {
-                    ReviewTarget::Commit {
-                        short_sha, subject, ..
-                    } => format!("Git commit {short_sha} (`{subject}`)"),
-                    ReviewTarget::MergeRequest { mr } => format!(
-                        "GitLab Merge Request !{}: `{}` (`{}` -> `{}`)",
-                        mr.mr.iid, mr.mr.title, mr.mr.source_branch, mr.mr.target_branch
-                    ),
-                };
+                let target_lbl = target_label(&st.target);
                 let rel_diff = st
                     .diff_file_path
                     .strip_prefix(&cwd)

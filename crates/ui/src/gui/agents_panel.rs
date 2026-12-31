@@ -1167,6 +1167,13 @@ impl AgentsPanel {
         }
     }
 
+    /// Shows the Chat page and sends `prompt` to `target` there.
+    pub fn send_to_chat(&self, app: &Rc<App>, target: super::agent_chat::ChatTarget, prompt: &str) {
+        app.show_bottom(super::BottomTool::Agents, false);
+        self.show_page(app, true);
+        self.chat.send_prompt(app, target, prompt);
+    }
+
     /// Called when the tool window is shown.
     pub fn shown(&self, app: &Rc<App>) {
         self.refresh_harnesses_strip(app);

@@ -1125,6 +1125,48 @@ pub fn parse_ai_review_report(raw: &str) -> AiReviewReport {
     }
 }
 
+/// Asks an agent to fix `comments` that a code review of `target_label` found: one numbered
+/// item per finding with its location, severity, explanation and suggested change.
+pub fn build_review_fix_prompt(target_label: &str, comments: &[AiReviewComment]) -> String {
+    let mut prompt = format!(
+        "Fix these findings from a code review of {target_label}. Work in the current \
+         checkout; if it does not contain the reviewed change, say so and stop. Make the \
+         smallest change that resolves each finding and leave unrelated code alone. If a \
+         finding is wrong, keep the code and say why. Finish with what you did for each \
+         finding, by number.\n"
+    );
+    let indented = |prompt: &mut String, text: &str| {
+        for line in text.lines() {
+            prompt.push_str("   ");
+            prompt.push_str(line);
+            prompt.push('\n');
+        }
+    };
+    for (i, c) in comments.iter().enumerate() {
+        let location = match (c.path.is_empty(), c.line) {
+            (false, Some(line)) => format!("{}:{line}", c.path),
+            (false, None) => c.path.clone(),
+            (true, _) => "general".into(),
+        };
+        prompt.push_str(&format!("\n{}. [{}] {location}\n", i + 1, c.severity));
+        indented(&mut prompt, c.body.trim());
+        // Only surrounding line breaks go: the first line's indentation is code.
+        let suggestion = c
+            .suggestion
+            .as_deref()
+            .map(|s| s.trim_matches(['\r', '\n']));
+        if let Some(s) = suggestion.filter(|s| !s.trim().is_empty()) {
+            // A fence longer than any run of backticks in the suggestion.
+            let longest = s.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(longest.max(2) + 1);
+            prompt.push_str(&format!("   Suggested change:\n   {fence}\n"));
+            indented(&mut prompt, s);
+            prompt.push_str(&format!("   {fence}\n"));
+        }
+    }
+    prompt
+}
+
 /// Constructs a structured code-review prompt for any CLI AI agent (`agy`, `claude`, `codex`).
 pub fn build_ai_review_prompt(
     target_label: &str,
@@ -2113,6 +2155,49 @@ pub fn parse_asana_stories_json(body: &str) -> Result<Vec<AsanaStory>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_fix_prompt_lists_each_finding() {
+        let comments = [
+            AiReviewComment {
+                path: "src/app.rs".into(),
+                line: Some(42),
+                severity: "critical".into(),
+                body: "Unwrap on user input\npanics on empty text.".into(),
+                suggestion: Some("let n = s.parse().ok()?;".into()),
+            },
+            AiReviewComment {
+                path: String::new(),
+                line: None,
+                severity: "nit".into(),
+                body: "Name the constant.".into(),
+                suggestion: Some("  ".into()),
+            },
+        ];
+        let p = build_review_fix_prompt("Git commit abc123 (`Fix login`)", &comments);
+        assert!(p.starts_with("Fix these findings from a code review of Git commit abc123"));
+        assert!(p.contains(
+            "\n1. [critical] src/app.rs:42\n   Unwrap on user input\n   panics on empty text.\n   Suggested change:\n   ```\n   let n = s.parse().ok()?;\n   ```\n"
+        ));
+        assert!(
+            p.ends_with("\n2. [nit] general\n   Name the constant.\n"),
+            "{p}"
+        );
+
+        let nested = [AiReviewComment {
+            path: "README.md".into(),
+            line: Some(3),
+            severity: "suggestion".into(),
+            body: "Show an example.".into(),
+            suggestion: Some("\n    indented();\n```rust\nfn main() {}\n```\n".into()),
+        }];
+        let p = build_review_fix_prompt("x", &nested);
+        assert!(
+            p.contains("   Suggested change:\n   ````\n       indented();\n   ```rust\n"),
+            "{p}"
+        );
+        assert!(p.ends_with("   ```\n   ````\n"), "{p}");
+    }
 
     #[test]
     fn detects_gitlab_urls_across_ssh_scp_and_https() {
