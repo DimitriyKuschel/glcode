@@ -972,6 +972,7 @@ impl MarkdownView {
                 workspace_root: &workspace_root,
                 doc_dir: &doc_dir,
                 scale: self.preview_content.scale_factor(),
+                edits_document: true,
             };
             for block in &doc.blocks {
                 let w = build_preview_block(block, &ctx);
@@ -2385,6 +2386,52 @@ struct PreviewCtx<'a> {
     workspace_root: &'a Path,
     doc_dir: &'a Path,
     scale: i32,
+    /// Task checkboxes edit the active document: only in its own preview.
+    edits_document: bool,
+}
+
+/// `text` rendered like the Markdown preview, for chat messages (read-only: task checkboxes
+/// do not edit anything); relative image paths resolve against `base`.
+pub(crate) fn markdown_widget(app: &Rc<App>, text: &str, base: &Path) -> gtk::Box {
+    let (theme, l10n) = {
+        let wb = app.state.borrow();
+        (wb.theme.clone(), wb.l10n.clone())
+    };
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let ctx = PreviewCtx {
+        app,
+        theme: &theme,
+        l10n: &l10n,
+        workspace_root: base,
+        doc_dir: base,
+        scale: root.scale_factor(),
+        edits_document: false,
+    };
+    for block in &parse_markdown(&keep_line_breaks(text)).blocks {
+        root.pack_start(&build_preview_block(block, &ctx), false, false, 0);
+    }
+    root
+}
+
+/// Agents write line by line and expect the breaks to stay, as chat views keep them; Markdown
+/// would join the lines of a paragraph. Every line outside code fences and tables ends with a
+/// hard break (two trailing spaces).
+fn keep_line_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 16);
+    let mut in_fence = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        let fence = t.starts_with("```") || t.starts_with("~~~");
+        if fence {
+            in_fence = !in_fence;
+        }
+        out.push_str(line);
+        if !fence && !in_fence && !t.is_empty() && !t.starts_with('|') {
+            out.push_str("  ");
+        }
+        out.push('\n');
+    }
+    out
 }
 
 fn build_preview_block(block: &MdBlock, ctx: &PreviewCtx<'_>) -> gtk::Widget {
@@ -2561,9 +2608,14 @@ fn build_preview_block(block: &MdBlock, ctx: &PreviewCtx<'_>) -> gtk::Widget {
                     let chk = gtk::CheckButton::new();
                     chk.set_active(checked);
                     chk.set_valign(gtk::Align::Start);
+                    chk.set_sensitive(ctx.edits_document);
                     let app_c = Rc::clone(ctx.app);
                     let src_line = item.source_line;
+                    let edits_document = ctx.edits_document;
                     chk.connect_toggled(move |_| {
+                        if !edits_document {
+                            return;
+                        }
                         let app_inner = Rc::clone(&app_c);
                         glib::idle_add_local_once(move || {
                             if app_inner
@@ -3157,6 +3209,15 @@ fn prompt_two_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_text_keeps_line_breaks_outside_code_and_tables() {
+        let text = "one\ntwo\n\n```\ncode\n```\n| a | b |\n";
+        assert_eq!(
+            keep_line_breaks(text),
+            "one  \ntwo  \n\n```\ncode\n```\n| a | b |\n"
+        );
+    }
     use glcode_core::themes::builtin_themes;
 
     fn assert_all_blocks_valid_pango(md: &str, theme: &Theme) {
