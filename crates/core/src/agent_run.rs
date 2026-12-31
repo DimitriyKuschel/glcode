@@ -509,10 +509,13 @@ impl StreamParser for ClaudeParser {
                 }
             }
             Some("assistant") => {
+                // An API error (unknown model, overload) comes as a synthetic assistant message
+                // and again as the failed result: shown once, as the run's error.
+                let api_error = d.get("error").is_some_and(|e| !e.is_null());
                 let blocks = d["message"]["content"].as_array().cloned();
                 for c in blocks.unwrap_or_default() {
                     match str_of(&c, "type") {
-                        Some("text") if !sub_agent => {
+                        Some("text") if !sub_agent && !api_error => {
                             let text = str_of(&c, "text").unwrap_or_default();
                             if !text.trim().is_empty() {
                                 self.last_text = text.into();
@@ -1490,6 +1493,69 @@ pub fn find_harness(harness: HarnessKind) -> Option<PathBuf> {
     glcode_common::find_executable(harness.binary_name(), &harness_search_dirs())
 }
 
+/// Model ids to offer for `harness`: Claude Code's aliases, the models in Codex's cache, or
+/// what `agy models` and `opencode models` print. Runs the CLI (`program`), which may take a
+/// few seconds: call it off the UI thread. Empty when nothing is known.
+pub fn list_models(harness: HarnessKind, program: Option<&Path>) -> Vec<String> {
+    let run = |args: &[&str]| -> String {
+        program
+            .and_then(|p| {
+                Command::new(p)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .ok()
+            })
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    match harness {
+        HarnessKind::ClaudeCode => ["opus", "sonnet", "haiku", "fable"]
+            .map(String::from)
+            .to_vec(),
+        HarnessKind::CodexCli => dirs::home_dir()
+            .and_then(|h| std::fs::read(h.join(".codex/models_cache.json")).ok())
+            .map(|json| codex_models(&json))
+            .unwrap_or_default(),
+        HarnessKind::AntigravityCli => agy_models(&run(&["models"])),
+        HarnessKind::OpenCode => opencode_models(&run(&["models"])),
+    }
+}
+
+/// Listed models of Codex's `models_cache.json` (`{"models": [{"slug", "visibility"}]}`).
+fn codex_models(json: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<Value>(json) else {
+        return Vec::new();
+    };
+    v["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| str_of(m, "visibility") != Some("hide"))
+        .filter_map(|m| str_of(m, "slug"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `agy models` prints `id<TAB>name` lines after a progress line.
+fn agy_models(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.split_once('\t').map(|(id, _)| id.trim()))
+        .filter(|id| !id.is_empty() && !id.contains(' '))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `opencode models` prints one `provider/model` per line.
+fn opencode_models(out: &str) -> Vec<String> {
+    out.lines()
+        .map(str::trim)
+        .filter(|l| l.contains('/') && !l.contains(char::is_whitespace))
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1665,6 +1731,23 @@ mod tests {
         assert_eq!(outcome.usage.tokens_in, 154);
         assert_eq!(outcome.usage.tokens_out, 98);
         assert_eq!(outcome.usage.cost_usd, Some(0.005));
+    }
+
+    #[test]
+    fn claude_api_error_is_reported_once() {
+        let lines = [
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"There's an issue with the selected model (x)."}]},"parent_tool_use_id":null,"error":"model_not_found"}"#,
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"There's an issue with the selected model (x).","usage":{}}"#,
+        ];
+        let (events, outcome) = finish(HarnessKind::ClaudeCode, &lines, Some(1), "");
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Text { .. })),
+            "{events:?}"
+        );
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("There's an issue with the selected model (x).")
+        );
     }
 
     #[test]
@@ -1899,6 +1982,22 @@ mod tests {
         );
         assert_eq!(clean_command("/bin/bash -lc 'ls -la'"), "ls -la");
         assert_eq!(one_line(&"a ".repeat(200)).chars().count(), 160);
+    }
+
+    #[test]
+    fn reads_model_lists() {
+        let cache = br#"{"models":[{"slug":"gpt-a","visibility":"list"},{"slug":"gpt-hidden","visibility":"hide"},{"slug":"gpt-b"}]}"#;
+        assert_eq!(codex_models(cache), ["gpt-a", "gpt-b"]);
+        assert!(codex_models(b"not json").is_empty());
+        let agy = "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-low\tGemini Neon (Low)\n";
+        assert_eq!(agy_models(agy), ["gemini-4-neon-high", "gemini-4-neon-low"]);
+        let oc = "anthropic/claude-sonnet\nopenai/gpt-6\n\nsome warning text\n";
+        assert_eq!(
+            opencode_models(oc),
+            ["anthropic/claude-sonnet", "openai/gpt-6"]
+        );
+        assert_eq!(list_models(HarnessKind::ClaudeCode, None)[0], "opus");
+        assert!(list_models(HarnessKind::OpenCode, None).is_empty());
     }
 
     #[test]

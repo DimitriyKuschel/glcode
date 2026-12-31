@@ -15,6 +15,7 @@
 //! - Project view context menu with file operations (see `project_menu`) and drag and drop
 //!   (see `project_dnd`).
 
+mod agent_chat;
 mod agents_panel;
 mod ai_review_dialog;
 mod assets;
@@ -1988,6 +1989,7 @@ fn run_ide_window(
                 return glib::Propagation::Stop;
             }
             let _ = app.run_proc.stop();
+            app.panels.agents_panel.chat.stop_all_now();
             editor_menu::cleanup_menus();
             terminal::cleanup_menus();
             tab_groups::clear_active_menu(&ACTIVE_TOOL_MENU);
@@ -4946,6 +4948,7 @@ impl App {
                 self.reload_tool_layout();
                 self.terminal.reset_for_workspace(self, &root);
                 self.panels.agents_panel.refresh_harnesses_strip(self);
+                self.panels.agents_panel.chat.project_changed(self);
                 self.panels.integrations_panel.reload_for_workspace(self);
                 self.banner_dismissed.set(false);
                 self.apply_icons();
@@ -5304,10 +5307,7 @@ impl App {
             BottomTool::Docker => {
                 self.panels.docker_panel.ensure_loaded(self);
             }
-            BottomTool::Agents => {
-                self.panels.agents_panel.refresh_harnesses_strip(self);
-                self.panels.agents_panel.refresh_diff_async(self);
-            }
+            BottomTool::Agents => self.panels.agents_panel.shown(self),
             BottomTool::Integrations => {
                 self.panels.integrations_panel.ensure_loaded(self);
             }

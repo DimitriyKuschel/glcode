@@ -2387,6 +2387,49 @@ struct PreviewCtx<'a> {
     scale: i32,
 }
 
+/// `text` rendered like the Markdown preview, for chat messages; relative links and images
+/// resolve against `base`.
+pub(crate) fn markdown_widget(app: &Rc<App>, text: &str, base: &Path) -> gtk::Box {
+    let (theme, l10n) = {
+        let wb = app.state.borrow();
+        (wb.theme.clone(), wb.l10n.clone())
+    };
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let ctx = PreviewCtx {
+        app,
+        theme: &theme,
+        l10n: &l10n,
+        workspace_root: base,
+        doc_dir: base,
+        scale: root.scale_factor(),
+    };
+    for block in &parse_markdown(&keep_line_breaks(text)).blocks {
+        root.pack_start(&build_preview_block(block, &ctx), false, false, 0);
+    }
+    root
+}
+
+/// Agents write line by line and expect the breaks to stay, as chat views keep them; Markdown
+/// would join the lines of a paragraph. Every line outside code fences and tables ends with a
+/// hard break (two trailing spaces).
+fn keep_line_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 16);
+    let mut in_fence = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        let fence = t.starts_with("```") || t.starts_with("~~~");
+        if fence {
+            in_fence = !in_fence;
+        }
+        out.push_str(line);
+        if !fence && !in_fence && !t.is_empty() && !t.starts_with('|') {
+            out.push_str("  ");
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn build_preview_block(block: &MdBlock, ctx: &PreviewCtx<'_>) -> gtk::Widget {
     match block {
         MdBlock::Heading { level, inlines, .. } => {
@@ -3157,6 +3200,15 @@ fn prompt_two_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_text_keeps_line_breaks_outside_code_and_tables() {
+        let text = "one\ntwo\n\n```\ncode\n```\n| a | b |\n";
+        assert_eq!(
+            keep_line_breaks(text),
+            "one  \ntwo  \n\n```\ncode\n```\n| a | b |\n"
+        );
+    }
     use glcode_core::themes::builtin_themes;
 
     fn assert_all_blocks_valid_pango(md: &str, theme: &Theme) {

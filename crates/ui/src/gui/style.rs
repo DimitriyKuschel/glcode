@@ -1157,6 +1157,22 @@ textview.glc-md-wysiwyg, textview.glc-md-wysiwyg text {{
     border-radius: 0 5px 5px 0;
     padding: 6px 12px;
 }}
+.glc-chat-scroll {{ background-color: @glc_editor; }}
+.glc-chat-user {{
+    background-color: alpha(@glc_accent, 0.10);
+    border-left: 3px solid @glc_accent;
+    border-radius: 6px;
+    padding: 6px 10px;
+}}
+.glc-chat-error {{
+    color: @glc_error;
+    background-color: alpha(@glc_error, 0.10);
+    border-radius: 6px;
+    padding: 6px 10px;
+}}
+.glc-chat-tool-status {{ color: @glc_muted; min-width: 12px; }}
+.glc-chat-tool-status.glc-chat-tool-failed {{ color: @glc_error; }}
+.glc-chat-tool-output {{ color: @glc_muted; }}
 .glc-md-alert-note {{
     background-color: alpha(@glc_info, 0.10);
     border-left: 3px solid @glc_info;

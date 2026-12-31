@@ -12,7 +12,7 @@ use glcode_index::search::{IndexState, SearchScope};
 use glcode_index::trigram::FindOptions;
 use glcode_index::WorkspaceIndex;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HarnessKind {
     ClaudeCode,
     CodexCli,

@@ -1,5 +1,8 @@
 //! Dedicated AI Agents tool window:
 //!
+//! - **Chat** page (`agent_chat`): conversations with the agent CLIs run headless, shown as
+//!   messages and tool calls.
+//! - **Terminal** page:
 //! - Auto-detects installed CLI agent harnesses (`Claude Code`, `Codex CLI`, `Antigravity CLI`,
 //!   `OpenCode`) with on-demand parallel `--version` probe.
 //! - Multi-session launcher supporting optional Git Worktree isolation (`.glcode/worktrees/<slug>`
@@ -23,6 +26,7 @@ use glcode_core::integrations::branch_name_from_task;
 use glcode_vcs::GitRepo;
 use gtk::prelude::*;
 
+use super::agent_chat::AgentChat;
 use super::style::{add_class, set_class};
 use super::terminal::TerminalView;
 use super::App;
@@ -36,14 +40,14 @@ struct PendingLaunch {
     initial_prompt: String,
 }
 
-enum WorktreeSetupError {
+pub(super) enum WorktreeSetupError {
     NotARepo,
     Git(String),
 }
 
 /// Creates `.glcode/worktrees/<slug>` on a new `agent/<slug>` branch for an agent task.
 /// Returns `(directory, branch)`. Runs on a worker thread.
-fn create_agent_worktree(
+pub(super) fn create_agent_worktree(
     root: &std::path::Path,
     task_title: &str,
 ) -> Result<(PathBuf, String), WorktreeSetupError> {
@@ -76,6 +80,10 @@ struct GuiAgentSession {
 
 pub(crate) struct AgentsPanel {
     pub root: gtk::Box,
+    pub chat: AgentChat,
+    pages: gtk::Stack,
+    chat_page_btn: gtk::Button,
+    terminal_page_btn: gtk::Button,
 
     // Top bar
     harnesses_box: gtk::Box,
@@ -119,7 +127,7 @@ pub(crate) struct AgentsPanel {
     probing_versions: Cell<bool>,
 }
 
-fn disable_combo_scroll(combo: &gtk::ComboBoxText) {
+pub(super) fn disable_combo_scroll(combo: &gtk::ComboBoxText) {
     combo.connect_scroll_event(|c, _| {
         c.stop_signal_emission_by_name("scroll-event");
         glib::Propagation::Proceed
@@ -154,6 +162,20 @@ impl AgentsPanel {
         let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         add_class(&top_bar, "glc-subbar");
 
+        // Chat | Terminal
+        let page_group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        add_class(&page_group, "glc-md-mode-group");
+        let chat_page_btn = gtk::Button::with_label("Chat");
+        let terminal_page_btn = gtk::Button::with_label("Terminal");
+        for b in [&chat_page_btn, &terminal_page_btn] {
+            add_class(b, "glc-md-mode-btn");
+            b.set_relief(gtk::ReliefStyle::None);
+            b.set_can_focus(false);
+            page_group.pack_start(b, false, false, 0);
+        }
+        add_class(&chat_page_btn, "glc-active");
+        top_bar.pack_start(&page_group, false, false, 2);
+
         let harnesses_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let detect_btn = gtk::Button::with_label("Detect Versions");
         add_class(&detect_btn, "glc-btn-sm");
@@ -166,10 +188,18 @@ impl AgentsPanel {
         let offline_check = gtk::CheckButton::with_label("AI Offline Mode");
         offline_check.set_can_focus(false);
 
-        top_bar.pack_start(&harnesses_box, true, true, 0);
         top_bar.pack_end(&offline_check, false, false, 2);
-        top_bar.pack_end(&mcp_btn, false, false, 2);
-        top_bar.pack_end(&detect_btn, false, false, 2);
+
+        // The installed CLIs, their versions and the MCP setup belong to the Terminal page;
+        // the chat picks its CLI itself.
+        let strip_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        add_class(&strip_bar, "glc-subbar");
+        let harnesses_sw = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        harnesses_sw.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        harnesses_sw.add(&harnesses_box);
+        strip_bar.pack_start(&harnesses_sw, true, true, 0);
+        strip_bar.pack_end(&mcp_btn, false, false, 2);
+        strip_bar.pack_end(&detect_btn, false, false, 2);
 
         // ---- Master-detail paned ----
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -366,11 +396,27 @@ impl AgentsPanel {
         paned.pack1(&left_box, false, false);
         paned.pack2(&right_box, true, false);
 
+        let terminal_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        terminal_page.pack_start(&strip_bar, false, false, 0);
+        terminal_page.pack_start(&paned, true, true, 0);
+        let chat = AgentChat::new();
+        let pages = gtk::Stack::new();
+        // As wide as the shown page: the chat fits a narrow right panel, the terminal page
+        // (launcher next to the session) does not.
+        pages.set_hhomogeneous(false);
+        pages.add_named(&chat.root, "chat");
+        pages.add_named(&terminal_page, "terminal");
+        pages.set_visible_child_name("chat");
+
         root.pack_start(&top_bar, false, false, 0);
-        root.pack_start(&paned, true, true, 0);
+        root.pack_start(&pages, true, true, 0);
 
         Self {
             root,
+            chat,
+            pages,
+            chat_page_btn,
+            terminal_page_btn,
             harnesses_box,
             detect_btn,
             mcp_btn,
@@ -406,6 +452,9 @@ impl AgentsPanel {
     }
 
     pub fn apply_labels(&self, app: &App) {
+        self.chat_page_btn.set_label(&app.t("ai-page-chat"));
+        self.terminal_page_btn.set_label(&app.t("ai-page-terminal"));
+        self.chat.apply_labels(app);
         self.detect_btn.set_label(&app.t("ai-detect-versions"));
         self.mcp_btn.set_label(&app.t("ai-mcp-config"));
         self.offline_check.set_label(&app.t("ai-offline-mode"));
@@ -490,6 +539,7 @@ impl AgentsPanel {
         self.task_entry.set_text(title);
         self.set_prompt_text(prompt);
         app.show_bottom(super::BottomTool::Agents, false);
+        self.show_page(app, false);
         app.set_status_notice(&format!(
             "Task «{title}» loaded into AI Agents — click Launch Agent or Send to Active Session"
         ));
@@ -1105,7 +1155,38 @@ impl AgentsPanel {
         app.window.present();
     }
 
+    /// Shows the Chat or the Terminal page.
+    fn show_page(&self, app: &Rc<App>, chat: bool) {
+        self.pages
+            .set_visible_child_name(if chat { "chat" } else { "terminal" });
+        set_class(&self.chat_page_btn, "glc-active", chat);
+        set_class(&self.terminal_page_btn, "glc-active", !chat);
+        if chat {
+            self.chat.ensure_loaded(app);
+        }
+    }
+
+    /// Called when the tool window is shown.
+    pub fn shown(&self, app: &Rc<App>) {
+        self.refresh_harnesses_strip(app);
+        self.refresh_diff_async(app);
+        if self.pages.visible_child_name().as_deref() == Some("chat") {
+            self.chat.ensure_loaded(app);
+        }
+    }
+
     pub fn connect(&self, app: &Rc<App>) {
+        self.chat.connect(app);
+        {
+            let app_rc = Rc::clone(app);
+            self.chat_page_btn
+                .connect_clicked(move |_| app_rc.panels.agents_panel.show_page(&app_rc, true));
+        }
+        {
+            let app_rc = Rc::clone(app);
+            self.terminal_page_btn
+                .connect_clicked(move |_| app_rc.panels.agents_panel.show_page(&app_rc, false));
+        }
         {
             let app_rc = Rc::clone(app);
             self.detect_btn
@@ -1212,20 +1293,24 @@ impl AgentsPanel {
                 };
                 let Some(wt) = s.worktree_path else { return };
                 let root = app_rc.state.borrow().workspace_root.clone();
-                // Never force-remove silently: uncommitted agent work in the worktree would be
-                // destroyed. Count local changes (off the UI thread: `git status` walks the
-                // whole checkout) and ask when there are any.
-                let wt_status = wt.clone();
-                super::bg::run(
-                    &app_rc,
-                    move || {
-                        GitRepo::open(&wt_status)
-                            .and_then(|r| r.run_git(&["status", "--porcelain"]))
-                            .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count())
-                            .unwrap_or(0)
-                    },
-                    move |app, dirty| confirm_and_remove_worktree(app, s.id, root, wt, dirty),
-                );
+                let session_id = s.id;
+                remove_worktree_after_confirm(&app_rc, root.clone(), wt, move |app| {
+                    let panel = &app.panels.agents_panel;
+                    for item in panel.sessions.borrow_mut().iter_mut() {
+                        if item.id == session_id {
+                            item.worktree_path = None;
+                            item.branch_name = None;
+                            item.cwd = root.clone();
+                        }
+                    }
+                    for item in app.state.borrow_mut().ai_sessions.sessions.iter_mut() {
+                        if item.id == session_id {
+                            item.worktree_path = None;
+                        }
+                    }
+                    panel.rebuild_sessions_list(app);
+                    panel.sync_selected_session(app);
+                });
             });
         }
         {
@@ -1275,14 +1360,37 @@ impl AgentsPanel {
     }
 }
 
+/// Removes the agent worktree `wt` of the project at `root` after asking, then calls
+/// `on_removed`. Never silently: uncommitted agent work in the worktree would be destroyed, so
+/// the question counts local changes (off the UI thread: `git status` walks the whole
+/// checkout).
+pub(super) fn remove_worktree_after_confirm(
+    app: &Rc<App>,
+    root: PathBuf,
+    wt: PathBuf,
+    on_removed: impl FnOnce(&Rc<App>) + 'static,
+) {
+    let wt_status = wt.clone();
+    super::bg::run(
+        app,
+        move || {
+            GitRepo::open(&wt_status)
+                .and_then(|r| r.run_git(&["status", "--porcelain"]))
+                .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0)
+        },
+        move |app, dirty| confirm_and_remove_worktree(app, root, wt, dirty, on_removed),
+    );
+}
+
 /// Asks before removing an agent's worktree (`dirty` uncommitted changes are destroyed), then
-/// runs `git worktree remove` off the UI thread and detaches the session from it.
+/// runs `git worktree remove` off the UI thread.
 fn confirm_and_remove_worktree(
     app: &Rc<App>,
-    session_id: String,
     root: PathBuf,
     wt: PathBuf,
     dirty: usize,
+    on_removed: impl FnOnce(&Rc<App>) + 'static,
 ) {
     let detail = if dirty > 0 {
         app.state.borrow().l10n.t_args(
@@ -1304,28 +1412,13 @@ fn confirm_and_remove_worktree(
     ) {
         return;
     }
-    let repo_root = root.clone();
     super::bg::run(
         app,
-        move || GitRepo::open(&repo_root).and_then(|r| r.remove_worktree(&wt, dirty > 0)),
+        move || GitRepo::open(&root).and_then(|r| r.remove_worktree(&wt, dirty > 0)),
         move |app, res| match res {
             Ok(()) => {
-                let panel = &app.panels.agents_panel;
-                for item in panel.sessions.borrow_mut().iter_mut() {
-                    if item.id == session_id {
-                        item.worktree_path = None;
-                        item.branch_name = None;
-                        item.cwd = root.clone();
-                    }
-                }
-                for item in app.state.borrow_mut().ai_sessions.sessions.iter_mut() {
-                    if item.id == session_id {
-                        item.worktree_path = None;
-                    }
-                }
                 app.set_status_notice(&app.t("agent-wt-removed"));
-                panel.rebuild_sessions_list(app);
-                panel.sync_selected_session(app);
+                on_removed(app);
             }
             Err(e) => {
                 let msg = app
