@@ -138,6 +138,11 @@ fn title_from(text: &str) -> String {
     }
 }
 
+/// Short stable name of the project at `root` for its files in GLCode's data directory.
+pub(crate) fn project_key(root: &Path) -> String {
+    hex::encode(&Sha256::digest(root.to_string_lossy().as_bytes())[..8])
+}
+
 /// The saved conversations of one project: a JSON file per conversation in the user's data
 /// directory, outside the project so nothing ends up in its repository.
 #[derive(Debug, Clone)]
@@ -148,9 +153,8 @@ pub struct ChatStore {
 impl ChatStore {
     /// The store of the project at `root`, under `data_dir/agent-chats/`.
     pub fn for_project(data_dir: &Path, root: &Path) -> Self {
-        let key = hex::encode(&Sha256::digest(root.to_string_lossy().as_bytes())[..8]);
         Self {
-            dir: data_dir.join("agent-chats").join(key),
+            dir: data_dir.join("agent-chats").join(project_key(root)),
         }
     }
 
