@@ -7,6 +7,7 @@
 //! [`AgentEvent::Finished`]. A conversation continues in a new run that resumes the CLI's own
 //! session ([`RunSpec::resume`] set to the id from [`AgentEvent::Session`]).
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -99,7 +100,8 @@ pub struct RunSpec {
     pub access: Access,
     /// The CLI's own session id to continue, from an earlier run's [`AgentEvent::Session`].
     pub resume: Option<String>,
-    /// More directories the agent may use besides `cwd`.
+    /// More directories the agent may use besides `cwd`. OpenCode has no such option and
+    /// ignores them.
     pub add_dirs: Vec<PathBuf>,
 }
 
@@ -128,7 +130,9 @@ pub struct Invocation {
 }
 
 /// Tools a read-only Claude Code run may use without asking (`--permission-mode dontAsk`
-/// refuses everything else).
+/// refuses everything else). A `Bash(cmd:*)` rule allows any arguments, so commands whose
+/// arguments alone run programs or write files stay out: `find` (`-exec`, `-delete`), `rg`
+/// (`--pre`), `git diff`/`log`/`show` (`--output`).
 const CLAUDE_READ_ONLY_TOOLS: &[&str] = &[
     "Read",
     "Glob",
@@ -137,18 +141,13 @@ const CLAUDE_READ_ONLY_TOOLS: &[&str] = &[
     "WebFetch",
     "WebSearch",
     "TodoWrite",
-    "Bash(git log:*)",
-    "Bash(git diff:*)",
-    "Bash(git show:*)",
     "Bash(git status:*)",
     "Bash(ls:*)",
     "Bash(cat:*)",
     "Bash(head:*)",
     "Bash(tail:*)",
     "Bash(wc:*)",
-    "Bash(find:*)",
     "Bash(grep:*)",
-    "Bash(rg:*)",
 ];
 
 /// Builds the command line for `spec`.
@@ -559,16 +558,27 @@ impl StreamParser for ClaudeParser {
                     tokens_out: u64_of(u, "output_tokens"),
                     cost_usd: d.get("total_cost_usd").and_then(Value::as_f64),
                 };
-                let text = str_of(&d, "result").map_or_else(|| self.last_text.clone(), Into::into);
+                let result = str_of(&d, "result")
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty());
                 let failed = d.get("is_error").and_then(Value::as_bool) == Some(true)
                     || str_of(&d, "subtype").is_some_and(|s| s != "success");
+                // A failed turn explains itself in `result` or `errors`; the agent's last
+                // message is no reason.
                 let error = failed.then(|| {
-                    Some(text.trim())
-                        .filter(|t| !t.is_empty())
-                        .or(str_of(&d, "subtype"))
-                        .unwrap_or("error")
-                        .to_string()
+                    let errors = d["errors"]
+                        .as_array()
+                        .map(|e| e.iter().map(content_text).collect::<Vec<_>>().join("\n"));
+                    result
+                        .map(str::to_string)
+                        .or(errors.filter(|e| !e.trim().is_empty()))
+                        .or(str_of(&d, "subtype").map(str::to_string))
+                        .unwrap_or_else(|| "error".into())
                 });
+                let text = match result {
+                    Some(r) if !failed => r.to_string(),
+                    _ => self.last_text.clone(),
+                };
                 out.push(AgentEvent::Usage(usage));
                 self.result = Some(RunOutcome {
                     text,
@@ -664,10 +674,11 @@ impl StreamParser for CodexParser {
                 Some("command_execution") => out.push(AgentEvent::ToolEnd {
                     id: item_id(),
                     output: str_of(item, "aggregated_output").unwrap_or_default().into(),
-                    error: item
-                        .get("exit_code")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|c| c != 0),
+                    error: str_of(item, "status") == Some("failed")
+                        || item
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|c| c != 0),
                 }),
                 Some("file_change") => {
                     let changes = item["changes"].as_array().cloned().unwrap_or_default();
@@ -746,8 +757,10 @@ impl StreamParser for CodexParser {
 #[derive(Default)]
 struct AntigravityParser {
     cwd: PathBuf,
+    /// Tool steps already announced: a long tool may report `ACTIVE` more than once.
+    tools_started: HashSet<u64>,
     /// Text of the agent response being streamed, by step index.
-    streaming: std::collections::HashMap<u64, String>,
+    streaming: HashMap<u64, String>,
     last_text: String,
     usage: Usage,
     result: Option<RunOutcome>,
@@ -795,7 +808,7 @@ impl StreamParser for AntigravityParser {
                             .unwrap_or("tool");
                         let id = format!("step-{idx}");
                         match state {
-                            "ACTIVE" => {
+                            "ACTIVE" if self.tools_started.insert(idx) => {
                                 let input = info.get("parameters").cloned().unwrap_or(Value::Null);
                                 let (verb, target) = describe_tool(name, &input, &self.cwd);
                                 out.push(AgentEvent::ToolStart {
@@ -807,6 +820,7 @@ impl StreamParser for AntigravityParser {
                                 });
                             }
                             "DONE" | "ERROR" | "FAILED" => {
+                                self.tools_started.remove(&idx);
                                 let output = info
                                     .get("output")
                                     .filter(|o| !o.is_null())
@@ -825,7 +839,8 @@ impl StreamParser for AntigravityParser {
                     _ => {}
                 }
                 if let Some(u) = s.get("usage") {
-                    self.usage.tokens_in += u64_of(u, "input_tokens");
+                    self.usage.tokens_in +=
+                        u64_of(u, "input_tokens") + u64_of(u, "cache_read_tokens");
                     self.usage.tokens_out += u64_of(u, "output_tokens");
                     out.push(AgentEvent::Usage(self.usage));
                 }
@@ -911,10 +926,10 @@ fn headless_denial(stderr: &str, denied_actions: &[String]) -> Option<String> {
         "Antigravity refused the \"{permission}\" permission: a headless run cannot ask for \
          approval, so the agent stopped without finishing."
     );
-    if let Some(reason) = stderr
-        .lines()
-        .find_map(|l| l.split_once("is not available ").map(|(_, r)| r))
-    {
+    if let Some(reason) = stderr.lines().find_map(|l| {
+        l.split_once("--mode auto is not available ")
+            .map(|(_, r)| r)
+    }) {
         let reason = reason.split(';').next().unwrap_or(reason).trim();
         msg.push_str(&format!(
             " agy could not use --mode auto ({reason}) and ran in the mode that asks first."
@@ -927,6 +942,8 @@ fn headless_denial(stderr: &str, denied_actions: &[String]) -> Option<String> {
 #[derive(Default)]
 struct OpenCodeParser {
     cwd: PathBuf,
+    /// Tool calls already announced: a call may be reported again as it runs.
+    tools_started: HashSet<String>,
     session_sent: bool,
     message_id: String,
     message_text: String,
@@ -974,17 +991,20 @@ impl StreamParser for OpenCodeParser {
                     .or(str_of(p, "id"))
                     .unwrap_or_default()
                     .to_string();
-                let input = st.get("input").cloned().unwrap_or(Value::Null);
-                let (verb, target) = describe_tool(name, &input, &self.cwd);
-                out.push(AgentEvent::ToolStart {
-                    id: id.clone(),
-                    name: name.into(),
-                    verb,
-                    target,
-                    input,
-                });
+                if self.tools_started.insert(id.clone()) {
+                    let input = st.get("input").cloned().unwrap_or(Value::Null);
+                    let (verb, target) = describe_tool(name, &input, &self.cwd);
+                    out.push(AgentEvent::ToolStart {
+                        id: id.clone(),
+                        name: name.into(),
+                        verb,
+                        target,
+                        input,
+                    });
+                }
                 let status = str_of(st, "status");
                 if matches!(status, Some("completed" | "error")) {
+                    self.tools_started.remove(&id);
                     let output = st
                         .get("output")
                         .filter(|o| !o.is_null())
@@ -1000,7 +1020,8 @@ impl StreamParser for OpenCodeParser {
             }
             Some("step_finish") => {
                 let t = &p["tokens"];
-                self.usage.tokens_in += u64_of(t, "input");
+                self.usage.tokens_in +=
+                    u64_of(t, "input") + u64_of(&t["cache"], "read") + u64_of(&t["cache"], "write");
                 self.usage.tokens_out += u64_of(t, "output");
                 if let Some(cost) = p.get("cost").and_then(Value::as_f64) {
                     *self.usage.cost_usd.get_or_insert(0.0) += cost;
@@ -1161,9 +1182,10 @@ pub fn describe_tool(name: &str, input: &Value, cwd: &Path) -> (ToolVerb, String
     if has(&["todo", "plan"]) {
         return (ToolVerb::Plan, String::new());
     }
-    if ["task", "agent", "subagent", "delegate"]
+    if ["task", "agent", "delegate"]
         .iter()
         .any(|p| n.starts_with(p))
+        || has(&["subagent"])
     {
         return (
             ToolVerb::Delegate,
@@ -1216,26 +1238,46 @@ pub fn describe_tool(name: &str, input: &Value, cwd: &Path) -> (ToolVerb, String
 /// Bytes of stderr kept for [`StreamParser::finish`].
 const STDERR_TAIL_BYTES: usize = 16 * 1024;
 
+/// The CLI's process; `None` once it has exited and been reaped, when its id may already
+/// name another process and nothing must signal it.
+type SharedChild = Arc<Mutex<Option<Child>>>;
+
 /// A running agent. Dropping it does not stop the process; call [`AgentRun::stop`].
 pub struct AgentRun {
-    child: Arc<Mutex<Child>>,
+    child: SharedChild,
+    stop_requested: AtomicBool,
+    /// Set once the process was actually terminated, read when the run ends.
     stopped: Arc<AtomicBool>,
 }
 
 impl AgentRun {
     /// Stops the agent and every process it started. The run still ends with
-    /// [`AgentEvent::Finished`], marked `stopped`. Returns at once; the processes get two
-    /// seconds to exit before they are killed.
+    /// [`AgentEvent::Finished`], marked `stopped` unless it had ended already. Returns at
+    /// once; the processes get two seconds to exit before they are killed.
     pub fn stop(&self) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
+        if self.stop_requested.swap(true, Ordering::SeqCst) {
             return;
         }
         let child = Arc::clone(&self.child);
-        thread::spawn(move || {
-            if let Ok(mut child) = child.lock() {
-                glcode_common::process::terminate_tree(&mut child, Duration::from_secs(2));
-            }
-        });
+        let stopped = Arc::clone(&self.stopped);
+        thread::spawn(move || terminate(&child, &stopped, Duration::from_secs(2)));
+    }
+
+    /// Kills the agent and every process it started at once, without a grace period, and
+    /// waits for that: for when GLCode exits.
+    pub fn terminate(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        terminate(&self.child, &self.stopped, Duration::ZERO);
+    }
+}
+
+fn terminate(child: &Mutex<Option<Child>>, stopped: &AtomicBool, grace: Duration) {
+    if let Ok(mut guard) = child.lock() {
+        if let Some(c) = guard.as_mut() {
+            // Set under the lock: the run's thread reads it after it took the exited child.
+            stopped.store(true, Ordering::SeqCst);
+            glcode_common::process::terminate_tree(c, grace);
+        }
     }
 }
 
@@ -1282,34 +1324,34 @@ fn spawn_run(
         });
     }
     let stdout = child.stdout.take().expect("stdout is piped");
-    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    // Kept as bytes and decoded once: a character may be split between two reads.
     let stderr_thread = child.stderr.take().map(|mut stderr| {
-        let tail = Arc::clone(&stderr_tail);
         thread::spawn(move || {
+            let mut tail = Vec::new();
             let mut buf = [0u8; 4096];
-            while let Ok(n) = stderr.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut t) = tail.lock() {
-                    t.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if t.len() > STDERR_TAIL_BYTES {
-                        let mut cut = t.len() - STDERR_TAIL_BYTES;
-                        while !t.is_char_boundary(cut) {
-                            cut += 1;
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        tail.extend_from_slice(&buf[..n]);
+                        if tail.len() > STDERR_TAIL_BYTES {
+                            tail.drain(..tail.len() - STDERR_TAIL_BYTES);
                         }
-                        t.drain(..cut);
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
                 }
             }
+            String::from_utf8_lossy(&tail).into_owned()
         })
     });
 
-    let child = Arc::new(Mutex::new(child));
+    let child: SharedChild = Arc::new(Mutex::new(Some(child)));
     let stopped = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let run = AgentRun {
         child: Arc::clone(&child),
+        stop_requested: AtomicBool::new(false),
         stopped: Arc::clone(&stopped),
     };
     thread::spawn(move || {
@@ -1329,10 +1371,9 @@ fn spawn_run(
             }
         }
         let code = wait_for_exit(&child);
-        if let Some(t) = stderr_thread {
-            let _ = t.join();
-        }
-        let stderr = stderr_tail.lock().map(|t| t.clone()).unwrap_or_default();
+        let stderr = stderr_thread
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default();
         let mut outcome = parser.finish(code, &stderr);
         if stopped.load(Ordering::SeqCst) {
             outcome.stopped = true;
@@ -1344,17 +1385,22 @@ fn spawn_run(
 }
 
 /// Waits for the CLI to exit without holding the lock, so [`AgentRun::stop`] can still reach
-/// it (a CLI may close stdout before it exits).
-fn wait_for_exit(child: &Mutex<Child>) -> Option<i32> {
+/// it (a CLI may close stdout before it exits), then takes the reaped child out.
+fn wait_for_exit(child: &Mutex<Option<Child>>) -> Option<i32> {
     loop {
-        match child.lock() {
-            Ok(mut c) => match c.try_wait() {
-                Ok(Some(status)) => return status.code(),
-                Ok(None) => {}
-                Err(_) => return None,
-            },
-            Err(_) => return None,
+        let Ok(mut guard) = child.lock() else {
+            return None;
+        };
+        let status = match guard.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => None,
+            Some(Ok(Some(status))) => Some(status.code()),
+            Some(Err(_)) | None => Some(None),
+        };
+        if let Some(code) = status {
+            *guard = None;
+            return code;
         }
+        drop(guard);
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1420,7 +1466,9 @@ mod tests {
         );
         assert!(a.contains("--model opus --effort high --resume abc"));
         assert!(a.contains("--permission-mode dontAsk --allowedTools Read Glob"));
-        assert!(!a.contains("Bash(rm"), "read-only must not allow writes");
+        for risky in ["Bash(rm", "Bash(find", "Bash(rg", "Bash(git diff"] {
+            assert!(!a.contains(risky), "read-only must not allow {risky}");
+        }
         assert_eq!(inv.stdin.as_deref(), Some("fix it"));
 
         s.access = Access::Full;
@@ -1569,9 +1617,14 @@ mod tests {
             outcome.error.as_deref(),
             Some("claude exited with code 1: Error: Invalid API key")
         );
+        let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"I'll inspect foo.rs."}]},"parent_tool_use_id":null}"#;
         let err = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"usage":{}}"#;
-        let (_, outcome) = finish(HarnessKind::ClaudeCode, &[err], Some(0), "");
+        let (_, outcome) = finish(HarnessKind::ClaudeCode, &[said, err], Some(0), "");
         assert_eq!(outcome.error.as_deref(), Some("error_max_turns"));
+        assert_eq!(outcome.text, "I'll inspect foo.rs.");
+        let err = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 overloaded"],"usage":{}}"#;
+        let (_, outcome) = finish(HarnessKind::ClaudeCode, &[said, err], Some(1), "");
+        assert_eq!(outcome.error.as_deref(), Some("API Error: 529 overloaded"));
     }
 
     #[test]
@@ -1622,6 +1675,7 @@ mod tests {
             r#"{"event":"init","conversation_id":"c-1","init":{"cwd":"/work/proj"}}"#,
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100,"output_tokens":10}}}"#,
             r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/proj/a.txt"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/proj/a.txt"}}}}"#,
             r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/proj/a.txt"},"output":"1 lines, 6 bytes"}}}"#,
             r#"{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"agent_response","text_delta":"I have read "}}"#,
             r#"{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"a.txt.\n","usage":{"input_tokens":20,"output_tokens":5}}}"#,
@@ -1629,6 +1683,14 @@ mod tests {
         ];
         let (events, outcome) = finish(HarnessKind::AntigravityCli, &lines, Some(0), "");
         assert_eq!(events[0], AgentEvent::Session { id: "c-1".into() });
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::ToolStart { .. }))
+                .count(),
+            1,
+            "a tool step reported ACTIVE twice is one tool: {events:?}"
+        );
         assert!(
             matches!(&events[2], AgentEvent::ToolStart { verb: ToolVerb::Read, target, id, .. } if target == "a.txt" && id == "step-2")
         );
@@ -1668,9 +1730,10 @@ mod tests {
     fn parses_opencode_stream() {
         let lines = [
             r#"{"type":"step_start","sessionID":"ses_1","part":{"type":"step-start"}}"#,
+            r#"{"type":"tool_use","sessionID":"ses_1","part":{"callID":"c1","tool":"read","state":{"status":"running","input":{"filePath":"/work/proj/a.txt"}}}}"#,
             r#"{"type":"tool_use","sessionID":"ses_1","part":{"callID":"c1","tool":"read","state":{"status":"completed","input":{"filePath":"/work/proj/a.txt"},"output":"hello"}}}"#,
             r#"{"type":"text","sessionID":"ses_1","part":{"messageID":"m1","text":"It says hello."}}"#,
-            r#"{"type":"step_finish","sessionID":"ses_1","part":{"tokens":{"input":10,"output":4},"cost":0.001}}"#,
+            r#"{"type":"step_finish","sessionID":"ses_1","part":{"tokens":{"input":10,"output":4,"cache":{"read":5,"write":1}},"cost":0.001}}"#,
         ];
         let (events, outcome) = finish(HarnessKind::OpenCode, &lines, Some(0), "");
         assert_eq!(events[0], AgentEvent::Session { id: "ses_1".into() });
@@ -1678,7 +1741,16 @@ mod tests {
             matches!(&events[1], AgentEvent::ToolStart { verb: ToolVerb::Read, target, .. } if target == "a.txt")
         );
         assert!(matches!(&events[2], AgentEvent::ToolEnd { output, .. } if output == "hello"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::ToolStart { .. }))
+                .count(),
+            1,
+            "a running call reported again is one tool: {events:?}"
+        );
         assert_eq!(outcome.text, "It says hello.");
+        assert_eq!(outcome.usage.tokens_in, 16);
         assert_eq!(outcome.usage.cost_usd, Some(0.001));
 
         let lines = [
@@ -1759,6 +1831,10 @@ mod tests {
             d("mystery", Value::Null),
             (ToolVerb::Other, "mystery".into())
         );
+        assert_eq!(
+            d("invoke_subagent", serde_json::json!({"task": "x"})).0,
+            ToolVerb::Delegate
+        );
         assert_eq!(clean_command("/bin/bash -lc 'ls -la'"), "ls -la");
         assert_eq!(one_line(&"a ".repeat(200)).chars().count(), 160);
     }
@@ -1815,6 +1891,19 @@ mod tests {
             }
             other => panic!("expected Finished, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_finished_run_changes_nothing() {
+        let (run, rx) = script_run("read p; echo done", HarnessKind::CodexCli);
+        let events: Vec<AgentEvent> = rx.iter().collect();
+        assert!(matches!(events.last(), Some(AgentEvent::Finished(o)) if !o.stopped));
+        // The child is reaped: neither call may signal its (possibly reused) id.
+        assert!(run.child.lock().unwrap().is_none());
+        run.stop();
+        run.terminate();
+        assert!(!run.stopped.load(Ordering::SeqCst));
     }
 
     #[cfg(unix)]
