@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1301,7 +1301,7 @@ fn spawn_run(
     program: &Path,
     inv: &Invocation,
     cwd: &Path,
-    mut parser: Box<dyn StreamParser>,
+    parser: Box<dyn StreamParser>,
 ) -> std::io::Result<(AgentRun, mpsc::Receiver<AgentEvent>)> {
     let mut cmd = Command::new(program);
     cmd.args(&inv.args)
@@ -1326,28 +1326,7 @@ fn spawn_run(
         });
     }
     let stdout = child.stdout.take().expect("stdout is piped");
-    // Kept as bytes and decoded once: a character may be split between two reads.
-    let stderr_thread = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
-            let mut tail = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match stderr.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        tail.extend_from_slice(&buf[..n]);
-                        if tail.len() > STDERR_TAIL_BYTES {
-                            tail.drain(..tail.len() - STDERR_TAIL_BYTES);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
-            String::from_utf8_lossy(&tail).into_owned()
-        })
-    });
-
+    let stderr = child.stderr.take().expect("stderr is piped");
     let child: SharedChild = Arc::new(Mutex::new(Some(child)));
     let stopped = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
@@ -1356,26 +1335,83 @@ fn spawn_run(
         stop_requested: AtomicBool::new(false),
         stopped: Arc::clone(&stopped),
     };
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    for event in parser.line(&String::from_utf8_lossy(&buf)) {
-                        // The receiver may be gone (window closed): keep draining so the CLI
+
+    // The parser and the `finished` flag are shared by the stdout reader and the thread that
+    // ends the run; under the parser's lock, no event is sent after `Finished`.
+    let parser = Arc::new(Mutex::new(parser));
+    let finished = Arc::new(AtomicBool::new(false));
+    let (stdout_done_tx, stdout_done) = mpsc::channel::<()>();
+    {
+        let (tx, parser, finished) = (tx.clone(), Arc::clone(&parser), Arc::clone(&finished));
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let Ok(mut parser) = parser.lock() else { break };
+                        // After `Finished` the pipe is still drained, so whoever holds it
                         // never blocks on a full pipe.
-                        let _ = tx.send(event);
+                        if finished.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        for event in parser.line(&String::from_utf8_lossy(&buf)) {
+                            // The receiver may be gone (window closed): keep draining.
+                            let _ = tx.send(event);
+                        }
                     }
                 }
             }
-        }
-        let code = wait_for_exit(&child);
-        let stderr = stderr_thread
-            .and_then(|t| t.join().ok())
+            let _ = stdout_done_tx.send(());
+        });
+    }
+    // Kept as bytes and decoded once: a character may be split between two reads.
+    let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+    let (stderr_done_tx, stderr_done) = mpsc::channel::<()>();
+    {
+        let tail = Arc::clone(&stderr_tail);
+        thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let Ok(mut tail) = tail.lock() else { break };
+                        tail.extend_from_slice(&buf[..n]);
+                        if tail.len() > STDERR_TAIL_BYTES {
+                            let excess = tail.len() - STDERR_TAIL_BYTES;
+                            tail.drain(..excess);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = stderr_done_tx.send(());
+        });
+    }
+
+    thread::spawn(move || {
+        // Ends when the output is read to its end, or `PIPE_LINGER` after the CLI exited: a
+        // process it left behind (a dev server started with `&`) may keep the pipes open.
+        let (code, output_done) = wait_for_output_or_exit(&child, &stdout_done);
+        // stderr closes with stdout, unless the leftover process holds it too.
+        let _ = stderr_done.recv_timeout(if output_done {
+            PIPE_LINGER
+        } else {
+            Duration::from_millis(100)
+        });
+        let stderr = stderr_tail
+            .lock()
+            .map(|t| String::from_utf8_lossy(&t).into_owned())
             .unwrap_or_default();
+        let Ok(mut parser) = parser.lock() else {
+            return;
+        };
+        finished.store(true, Ordering::SeqCst);
         let mut outcome = parser.finish(code, &stderr);
         if stopped.load(Ordering::SeqCst) {
             outcome.stopped = true;
@@ -1386,25 +1422,42 @@ fn spawn_run(
     Ok((run, rx))
 }
 
-/// Waits for the CLI to exit without holding the lock, so [`AgentRun::stop`] can still reach
-/// it (a CLI may close stdout before it exits), then takes the reaped child out. The exit code
-/// is unknown when a stop took the child first.
-fn wait_for_exit(child: &Mutex<Option<Child>>) -> Option<i32> {
+/// How long the pipes may stay open after the CLI exited before the run ends without them.
+const PIPE_LINGER: Duration = Duration::from_secs(2);
+
+/// Waits until `stdout_done` reports the end of the output or the CLI has been gone for
+/// [`PIPE_LINGER`], and returns its exit code and whether the output ended. The lock is held
+/// only briefly, so [`AgentRun::stop`] can still reach the process; the reaped child is taken
+/// out. The code is unknown when a stop took the child first.
+fn wait_for_output_or_exit(
+    child: &Mutex<Option<Child>>,
+    stdout_done: &mpsc::Receiver<()>,
+) -> (Option<i32>, bool) {
+    let mut exited: Option<(Instant, Option<i32>)> = None;
     loop {
-        let Ok(mut guard) = child.lock() else {
-            return None;
-        };
-        let status = match guard.as_mut().map(Child::try_wait) {
-            Some(Ok(None)) => None,
-            Some(Ok(Some(status))) => Some(status.code()),
-            Some(Err(_)) | None => Some(None),
-        };
-        if let Some(code) = status {
-            *guard = None;
-            return code;
+        let output_done = !matches!(
+            stdout_done.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        if exited.is_none() {
+            let Ok(mut guard) = child.lock() else {
+                return (None, output_done);
+            };
+            let status = match guard.as_mut().map(Child::try_wait) {
+                Some(Ok(None)) => None,
+                Some(Ok(Some(status))) => Some(status.code()),
+                Some(Err(_)) | None => Some(None),
+            };
+            if let Some(code) = status {
+                *guard = None;
+                exited = Some((Instant::now(), code));
+            }
         }
-        drop(guard);
-        thread::sleep(Duration::from_millis(20));
+        match exited {
+            Some((_, code)) if output_done => return (code, true),
+            Some((at, code)) if at.elapsed() >= PIPE_LINGER => return (code, false),
+            _ => {}
+        }
     }
 }
 
@@ -1907,6 +1960,28 @@ mod tests {
         run.stop();
         run.terminate();
         assert!(!run.stopped.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_left_holding_the_pipe_does_not_keep_the_run_open() {
+        // The CLI exits at once; the background `sleep` it leaves keeps stdout open.
+        let script = r#"sleep 6 & echo '{"thread_id":"x","type":"thread.started"}'"#;
+        let (_run, rx) = script_run(script, HarnessKind::CodexCli);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            AgentEvent::Session { id: "x".into() }
+        );
+        match rx
+            .recv_timeout(PIPE_LINGER + Duration::from_secs(2))
+            .unwrap()
+        {
+            AgentEvent::Finished(o) => {
+                assert!(!o.stopped);
+                assert_eq!(o.error, None);
+            }
+            other => panic!("expected Finished, got {other:?}"),
+        }
     }
 
     #[cfg(unix)]
